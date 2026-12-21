@@ -1,0 +1,45 @@
+================================================================
+  SCARPLINE v3.0 — SCHNELLSTART FÜR DEINEN MAC
+================================================================
+
+VARIANTE 1 — AM ALLEREINFACHSTEN (keine Apple-Warnung!):
+  Einfach die Datei "Scarpline-Sofortstart.html"
+  doppelklicken. Das Spiel startet sofort in Safari oder Chrome!
+  (Alle echten Sounds, Funksprüche, 3D-Modelle & Texturen sind
+   komplett offline in dieser Datei enthalten!)
+
+VARIANTE 2 — MIT LOKALEM STARTER (für automatisches Speichern):
+  Beim allerersten Start blockiert macOS 15+ eigene Skripte:
+  1. Im Warnfenster auf "Fertig" klicken (NICHT Papierkorb!).
+  2. Systemeinstellungen -> "Datenschutz & Sicherheit" ->
+     ganz unten bei Start-Scarpline.command auf "Dennoch öffnen".
+  Ab dann startet "Start-Scarpline.command" per Doppelklick!
+
+----------------------------------------------------------------
+  NEU IN v3.0 (SOUND, GRAFIK & GLASKLARE ORIENTIERUNG)
+----------------------------------------------------------------
+  - Echte Waffen-/Explosions-Sounds & 10 deutsche Funksprüche
+    (ElevenLabs, durch echten Militär-Funkfilter!)
+  - Echte texturierte 3D-GLB-Modelle (Leopard 2A7V, Bradley,
+    T-90, BMP-3, Nachschub-LKW, Bagger) + fotorealistische
+    Boden-, Asphalt-, Putz-/Backstein- & Dachtexturen (fal.ai)
+  - Einheiten-Porträts auf allen Trupp- & Baukarten
+  - Näherer Start-Zoom + große Schilder über Flaggen (A/B/C)
+    & Basisgebäuden (HQ, Kaserne, Fabrik, Forschung, Lazarett)
+  - Immer sichtbare Ziel-Anzeige oben links ("Nächstes Ziel")
+    mit "Hinfliegen"-Knopf + Live-Funkspruch-Ticker + Warnpfeile
+  - NEU: "Artillerie" (180 Nachschub) — Ziel anklicken,
+    Rauchmarker, Pfeifton & 5-Schuss-Salve mit echten Kratern!
+
+----------------------------------------------------------------
+  SO LERNST DU IN 3 MINUTEN & STEUERST EINFACH:
+----------------------------------------------------------------
+  1. Im Hauptmenü goldenen Knopf klicken:
+     "Bootcamp starten (3 Min. lernen)" (ohne Verlieren!).
+  2. Danach "Gefecht starten" auf "Anfänger" (startet pausiert,
+     75 Sek. Ruhezeit, keine feindlichen Panzer/Drohnen).
+  3. 2-Finger-Wischen / WASD = Karte schwenken
+     Pinch (2 Finger) / Scroll = Zoomen | Q / E = Drehen
+     Space = Pause | Option (Alt) o. V = Deckungslinse
+     F = Etagenschnitt | Esc = FPV / Bau / Dialog beenden
+================================================================

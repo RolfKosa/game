@@ -1,0 +1,2484 @@
+import * as THREE from 'three';
+import {
+  CELL_SIZE,
+  CHUNKS_PER_SIDE,
+  CHUNK_CELLS,
+  GRID_SIZE,
+  MAP_SIZE,
+} from '../sim/constants';
+import type {
+  BuildingState,
+  FlagPoint,
+  FortificationState,
+  RenderSnapshot,
+  TreeState,
+  TrenchSegment,
+  Vec2,
+  WreckState,
+} from '../sim/types';
+import {
+  createBuildingWallTextures,
+  createContactShadowTexture,
+  createCraterDecalTexture,
+  createGroundTextures,
+  createRoadTextures,
+  createWoodSandbagTextures,
+} from './textures';
+
+// Surface IDs matching world-engine convention (fallback if raw surface is absent)
+const SURF_GRASS = 0;
+const SURF_RIDGE = 1;
+const SURF_ROAD = 2;
+const SURF_TRENCH = 3;
+const SURF_CRATER = 4;
+const SURF_MUD = 5;
+const SURF_WATER = 6;
+
+const SUPER_CHUNKS_PER_SIDE = 4; // 4x4 = 16 draw calls for entire terrain
+const CHUNKS_PER_SUPER = CHUNKS_PER_SIDE / SUPER_CHUNKS_PER_SIDE; // 4
+const SUPER_CELLS = CHUNK_CELLS * CHUNKS_PER_SUPER; // 64
+const SUPER_VERTS = SUPER_CELLS + 1; // 65
+
+const MAX_TRENCH_PROPS = 4096;
+const MAX_SANDBAGS = 4096;
+const MAX_NETS = 512;
+const MAX_WIRE_COILS = 1024;
+const MAX_TREES = 1024;
+const MAX_CRATERS = 512;
+const MAX_BUSHES = 1200;
+const MAX_FENCE_POSTS = 640;
+const MAX_FENCE_RAILS = 640;
+const MAX_STONE_WALLS = 256;
+const MAX_BOULDERS = 384;
+const MAX_TELEGRAPH_POLES = 96;
+
+interface TerrainAnchor {
+  x: number;
+  z: number;
+  y: number;
+  weight: number;
+}
+
+interface SuperChunkEntry {
+  mesh: THREE.Mesh;
+  geo: THREE.BufferGeometry;
+  positions: Float32Array;
+  colors: Float32Array;
+  scx: number;
+  scz: number;
+}
+
+interface FlagVisual {
+  group: THREE.Group;
+  banner: THREE.Mesh;
+  bannerMat: THREE.MeshStandardMaterial;
+  ringMat: THREE.MeshBasicMaterial;
+  progressArc: THREE.Mesh;
+  signSprite: THREE.Sprite;
+  signCanvas: HTMLCanvasElement;
+  signCtx: CanvasRenderingContext2D;
+  signTex: THREE.CanvasTexture;
+  signSig: string;
+  lastOwner: string | null;
+}
+
+interface BuildingVisual {
+  group: THREE.Group;
+  kind: BuildingState['kind'];
+  faction: BuildingState['faction'];
+  complete: boolean;
+  progressBucket: number;
+  connected: boolean;
+  turret?: THREE.Object3D;
+  dish?: THREE.Object3D;
+  beacon?: THREE.Mesh;
+  hpFill?: THREE.Mesh;
+  signSprite?: THREE.Sprite;
+  signCanvas?: HTMLCanvasElement;
+  signCtx?: CanvasRenderingContext2D;
+  signTex?: THREE.CanvasTexture;
+  signSig?: string;
+}
+
+function getFlagSignLabel(f: FlagPoint): string {
+  if (f.id === 'A') return 'FLAGGE A · NORDHANG';
+  if (f.id === 'B') return 'FLAGGE B · OSTKAMM';
+  if (f.id === 'C') return 'FLAGGE C · SÜDWEG';
+  return `FLAGGE ${f.id} · ${f.name.toUpperCase()}`;
+}
+
+function getBuildingSignLabel(kind: BuildingState['kind']): string {
+  switch (kind) {
+    case 'HQ':
+      return '★ HQ';
+    case 'BARRACKS':
+      return 'KASERNE';
+    case 'FACTORY':
+      return 'FABRIK';
+    case 'RESEARCH':
+      return 'FORSCHUNG';
+    case 'MEDIC_TENT':
+      return 'LAZARETT';
+    case 'FOB':
+      return 'FOB';
+  }
+}
+
+function roundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+interface FortificationVisual {
+  group: THREE.Group;
+  kind: FortificationState['kind'];
+  complete: boolean;
+  alive: boolean;
+  hasCharges: boolean;
+}
+
+interface WreckVisual {
+  group: THREE.Group;
+  x: number;
+  y: number;
+  z: number;
+}
+
+function hash2D(x: number, z: number): number {
+  const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453123;
+  return n - Math.floor(n);
+}
+
+function createJitteredBlobGeo(radius: number, detail: number, seed: number, scaleY = 1): THREE.DodecahedronGeometry {
+  const geo = new THREE.DodecahedronGeometry(radius, detail);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    // Hash by rounded vertex coords so shared corners displace identically (no seam cracks)
+    const h = hash2D(Math.round(x * 100) * 0.13 + seed, Math.round(z * 100) * 0.17 + Math.round(y * 100) * 0.09);
+    const factor = 0.8 + h * 0.36;
+    pos.setXYZ(i, x * factor, y * factor * scaleY, z * factor);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function distToSegmentSq(
+  px: number,
+  pz: number,
+  x1: number,
+  z1: number,
+  x2: number,
+  z2: number
+): { distSq: number; t: number } {
+  const dx = x2 - x1;
+  const dz = z2 - z1;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-6) {
+    const ex = px - x1;
+    const ez = pz - z1;
+    return { distSq: ex * ex + ez * ez, t: 0 };
+  }
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (pz - z1) * dz) / lenSq));
+  const cx = x1 + dx * t;
+  const cz = z1 + dz * t;
+  const ex = px - cx;
+  const ez = pz - cz;
+  return { distSq: ex * ex + ez * ez, t };
+}
+
+function createNetTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 64, 64);
+    ctx.strokeStyle = 'rgba(86, 102, 58, 0.85)';
+    ctx.lineWidth = 2.2;
+    for (let i = 0; i <= 64; i += 8) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i, 64);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, i);
+      ctx.lineTo(64, i);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(130, 145, 92, 0.45)';
+    ctx.lineWidth = 1;
+    for (let i = -64; i <= 128; i += 16) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i + 64, 64);
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 2);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createRedCrossTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#ddd8c8';
+    ctx.fillRect(0, 0, 128, 128);
+    ctx.fillStyle = '#c42e2e';
+    ctx.fillRect(48, 22, 32, 84);
+    ctx.fillRect(22, 48, 84, 32);
+    ctx.strokeStyle = '#a09b8d';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(2, 2, 124, 124);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export class TerrainMeshManager {
+  public readonly group = new THREE.Group();
+  public readonly terrainMeshes: THREE.Mesh[] = [];
+
+  private readonly superChunks: SuperChunkEntry[] = [];
+  private readonly terrainMat: THREE.MeshStandardMaterial;
+
+  // Height & surface caches (GRID_SIZE x GRID_SIZE)
+  private readonly fallbackHeights = new Float32Array(GRID_SIZE * GRID_SIZE);
+  private readonly fallbackSurface = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  private rawHeights: Float32Array | null = null;
+  private rawSurface: Uint8Array | null = null;
+  private hasInitializedFromSnapshot = false;
+  private lastTrenchSig = '';
+  private lastCraterCount = -1;
+  private lastRoadCount = -1;
+  private lastTreeSig = '';
+  private lastDressingSig = '';
+
+  // Roads
+  private roadMesh: THREE.Mesh | null = null;
+  private readonly roadMat: THREE.MeshStandardMaterial;
+
+  // Procedural cached textures
+  private readonly groundTex = createGroundTextures();
+  private readonly roadTex = createRoadTextures();
+  private readonly wallTex = createBuildingWallTextures();
+  private readonly woodSandTex = createWoodSandbagTextures();
+  private readonly craterTex = createCraterDecalTexture();
+  private readonly contactShadowTex = createContactShadowTexture();
+
+  // Instanced trench & fortification props
+  private readonly timberInst: THREE.InstancedMesh;
+  private readonly sandbagInst: THREE.InstancedMesh;
+  private readonly roofInst: THREE.InstancedMesh;
+  private readonly netPoleInst: THREE.InstancedMesh;
+  private readonly netCanopyInst: THREE.InstancedMesh;
+  private readonly wirePostInst: THREE.InstancedMesh;
+  private readonly wireCoilInst: THREE.InstancedMesh;
+  private readonly netTex: THREE.CanvasTexture;
+  private readonly crossTex: THREE.CanvasTexture;
+
+  // Organic multi-cluster instanced trees (NO cones, NO castShadow on foliage!)
+  private readonly trunkInst: THREE.InstancedMesh;
+  private readonly foliageClusterInst: THREE.InstancedMesh;
+  private readonly treeShadowInst: THREE.InstancedMesh;
+  private readonly stumpInst: THREE.InstancedMesh;
+
+  // Undergrowth bushes & battlefield dressing (all InstancedMesh, lean draw calls!)
+  private readonly bushInst: THREE.InstancedMesh;
+  private readonly fencePostInst: THREE.InstancedMesh;
+  private readonly fenceRailInst: THREE.InstancedMesh;
+  private readonly stoneWallInst: THREE.InstancedMesh;
+  private readonly boulderInst: THREE.InstancedMesh;
+  private readonly telegraphPoleInst: THREE.InstancedMesh;
+  private readonly telegraphArmInst: THREE.InstancedMesh;
+  private telegraphWireLines: THREE.LineSegments | null = null;
+
+  // Feathered crater scorch decals
+  private readonly craterInst: THREE.InstancedMesh;
+
+  // Keyed groups
+  private readonly flagsGroup = new THREE.Group();
+  private readonly buildingsGroup = new THREE.Group();
+  private readonly fortsGroup = new THREE.Group();
+  private readonly wrecksGroup = new THREE.Group();
+
+  private readonly flagVisuals = new Map<string, FlagVisual>();
+  private readonly buildingVisuals = new Map<number, BuildingVisual>();
+  private readonly fortVisuals = new Map<number, FortificationVisual>();
+  private readonly wreckVisuals = new Map<number, WreckVisual>();
+
+  private readonly dummy = new THREE.Object3D();
+  private readonly tempColor = new THREE.Color();
+  private readonly rockColor = new THREE.Color(0x4f4a40);
+  private readonly slateColor = new THREE.Color(0x3f3c37);
+  private readonly borderColor = new THREE.Color(0x424735);
+  private readonly ridgeGrassColor = new THREE.Color(0x6c6549);
+  private animTime = 0;
+
+  constructor() {
+    this.group.name = 'terrain-root';
+
+    // Smooth-shaded textured ground with bump map & vertex color patchwork
+    this.terrainMat = new THREE.MeshStandardMaterial({
+      map: this.groundTex.map,
+      bumpMap: this.groundTex.bumpMap,
+      bumpScale: 0.42,
+      vertexColors: true,
+      roughness: 0.96,
+      metalness: 0.02,
+    });
+
+    this.roadMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.roadTex.map,
+      bumpMap: this.roadTex.bumpMap,
+      bumpScale: 0.28,
+      roughness: 0.92,
+      metalness: 0.04,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
+
+    this.netTex = createNetTexture();
+    this.crossTex = createRedCrossTexture();
+
+    this.initSuperChunks();
+    this.buildFallbackBaseSurface();
+
+    // Trench timber revetments with weathered plank texture
+    const timberGeo = new THREE.BoxGeometry(1, 1, 1);
+    const timberMat = new THREE.MeshStandardMaterial({
+      color: 0x9c866c,
+      map: this.woodSandTex.woodMap,
+      bumpMap: this.woodSandTex.woodMap,
+      bumpScale: 0.14,
+      roughness: 0.94,
+    });
+    this.timberInst = new THREE.InstancedMesh(timberGeo, timberMat, MAX_TRENCH_PROPS);
+    this.timberInst.count = 0;
+    this.timberInst.receiveShadow = true;
+    this.timberInst.castShadow = false;
+    this.timberInst.frustumCulled = false;
+
+    // Sandbags with woven burlap texture
+    const sandGeo = new THREE.BoxGeometry(1, 1, 1);
+    const sandMat = new THREE.MeshStandardMaterial({
+      color: 0xcabca0,
+      map: this.woodSandTex.sandbagMap,
+      bumpMap: this.woodSandTex.sandbagMap,
+      bumpScale: 0.18,
+      roughness: 0.96,
+    });
+    this.sandbagInst = new THREE.InstancedMesh(sandGeo, sandMat, MAX_SANDBAGS);
+    this.sandbagInst.count = 0;
+    this.sandbagInst.receiveShadow = true;
+    this.sandbagInst.castShadow = false;
+    this.sandbagInst.frustumCulled = false;
+
+    // Trench overhead roof slabs
+    const roofGeo = new THREE.BoxGeometry(1, 1, 1);
+    const roofMat = new THREE.MeshStandardMaterial({
+      color: 0x756c58,
+      map: this.woodSandTex.woodMap,
+      bumpMap: this.woodSandTex.woodMap,
+      bumpScale: 0.14,
+      roughness: 0.95,
+    });
+    this.roofInst = new THREE.InstancedMesh(roofGeo, roofMat, MAX_NETS);
+    this.roofInst.count = 0;
+    this.roofInst.receiveShadow = true;
+    this.roofInst.castShadow = false;
+    this.roofInst.frustumCulled = false;
+
+    // Anti-FPV Net poles & translucent canopy
+    const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 1, 6);
+    const poleMat = new THREE.MeshStandardMaterial({
+      color: 0x453b30,
+      map: this.woodSandTex.woodMap,
+      roughness: 0.9,
+    });
+    this.netPoleInst = new THREE.InstancedMesh(poleGeo, poleMat, MAX_NETS * 4);
+    this.netPoleInst.count = 0;
+    this.netPoleInst.castShadow = false;
+    this.netPoleInst.frustumCulled = false;
+
+    const netGeo = new THREE.PlaneGeometry(1, 1);
+    netGeo.rotateX(-Math.PI / 2);
+    const netMat = new THREE.MeshStandardMaterial({
+      map: this.netTex,
+      color: 0x627344,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+      roughness: 0.85,
+      depthWrite: false,
+    });
+    this.netCanopyInst = new THREE.InstancedMesh(netGeo, netMat, MAX_NETS);
+    this.netCanopyInst.count = 0;
+    this.netCanopyInst.castShadow = false;
+    this.netCanopyInst.receiveShadow = false;
+    this.netCanopyInst.frustumCulled = false;
+
+    // Barbed wire posts & coils
+    const postGeo = new THREE.CylinderGeometry(0.04, 0.05, 1.1, 5);
+    this.wirePostInst = new THREE.InstancedMesh(postGeo, poleMat, MAX_WIRE_COILS);
+    this.wirePostInst.count = 0;
+    this.wirePostInst.castShadow = false;
+    this.wirePostInst.frustumCulled = false;
+
+    const coilGeo = new THREE.TorusGeometry(0.42, 0.035, 5, 10);
+    const wireMat = new THREE.MeshStandardMaterial({
+      color: 0x34383b,
+      roughness: 0.62,
+      metalness: 0.68,
+    });
+    this.wireCoilInst = new THREE.InstancedMesh(coilGeo, wireMat, MAX_WIRE_COILS);
+    this.wireCoilInst.count = 0;
+    this.wireCoilInst.castShadow = false;
+    this.wireCoilInst.frustumCulled = false;
+
+    // Organic multi-cluster trees (NO cones, STRICTLY NO castShadow on foliage!)
+    const trunkGeo = new THREE.CylinderGeometry(0.10, 0.27, 1, 7);
+    trunkGeo.translate(0, 0.5, 0);
+    const trunkMat = new THREE.MeshStandardMaterial({
+      color: 0x453427,
+      roughness: 0.96,
+    });
+    this.trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, MAX_TREES * 2);
+    this.trunkInst.count = 0;
+    this.trunkInst.castShadow = false;
+    this.trunkInst.receiveShadow = true;
+    this.trunkInst.frustumCulled = false;
+
+    const stumpGeo = new THREE.CylinderGeometry(0.24, 0.34, 0.68, 7);
+    stumpGeo.translate(0, 0.34, 0);
+    this.stumpInst = new THREE.InstancedMesh(stumpGeo, trunkMat, MAX_TREES);
+    this.stumpInst.count = 0;
+    this.stumpInst.castShadow = false;
+    this.stumpInst.receiveShadow = true;
+    this.stumpInst.frustumCulled = false;
+
+    const folGeo = createJitteredBlobGeo(1.0, 1, 17, 0.86);
+    const folMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.95,
+      metalness: 0.0,
+    });
+    this.foliageClusterInst = new THREE.InstancedMesh(folGeo, folMat, MAX_TREES * 3);
+    this.foliageClusterInst.count = 0;
+    this.foliageClusterInst.castShadow = false;
+    this.foliageClusterInst.receiveShadow = true;
+    this.foliageClusterInst.frustumCulled = false;
+
+    const treeShadowGeo = new THREE.PlaneGeometry(1, 1);
+    treeShadowGeo.rotateX(-Math.PI / 2);
+    this.treeShadowInst = new THREE.InstancedMesh(
+      treeShadowGeo,
+      new THREE.MeshBasicMaterial({
+        map: this.contactShadowTex,
+        transparent: true,
+        opacity: 0.56,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -2,
+      }),
+      MAX_TREES
+    );
+    this.treeShadowInst.count = 0;
+    this.treeShadowInst.castShadow = false;
+    this.treeShadowInst.receiveShadow = false;
+    this.treeShadowInst.frustumCulled = false;
+
+    // Undergrowth bushes (NO castShadow!)
+    const bushGeo = createJitteredBlobGeo(0.75, 1, 53, 0.62);
+    this.bushInst = new THREE.InstancedMesh(bushGeo, folMat, MAX_BUSHES);
+    this.bushInst.count = 0;
+    this.bushInst.castShadow = false;
+    this.bushInst.receiveShadow = true;
+    this.bushInst.frustumCulled = false;
+
+    // Weathered village fences
+    const fPostGeo = new THREE.BoxGeometry(0.14, 1.15, 0.14);
+    fPostGeo.translate(0, 0.55, 0);
+    this.fencePostInst = new THREE.InstancedMesh(fPostGeo, timberMat, MAX_FENCE_POSTS);
+    this.fencePostInst.count = 0;
+    this.fencePostInst.castShadow = false;
+    this.fencePostInst.receiveShadow = true;
+    this.fencePostInst.frustumCulled = false;
+
+    const fRailGeo = new THREE.BoxGeometry(1.0, 0.14, 0.08);
+    this.fenceRailInst = new THREE.InstancedMesh(fRailGeo, timberMat, MAX_FENCE_RAILS);
+    this.fenceRailInst.count = 0;
+    this.fenceRailInst.castShadow = false;
+    this.fenceRailInst.receiveShadow = true;
+    this.fenceRailInst.frustumCulled = false;
+
+    // Low weathered stone walls
+    const sWallGeo = new THREE.BoxGeometry(1, 0.88, 0.44);
+    sWallGeo.translate(0, 0.44, 0);
+    const sWallMat = new THREE.MeshStandardMaterial({
+      color: 0x8a857b,
+      map: this.wallTex.plasterMap,
+      bumpMap: this.wallTex.bumpMap,
+      bumpScale: 0.22,
+      roughness: 0.96,
+    });
+    this.stoneWallInst = new THREE.InstancedMesh(sWallGeo, sWallMat, MAX_STONE_WALLS);
+    this.stoneWallInst.count = 0;
+    this.stoneWallInst.castShadow = true;
+    this.stoneWallInst.receiveShadow = true;
+    this.stoneWallInst.frustumCulled = false;
+
+    // Scattered rocky boulders
+    const boulderGeo = createJitteredBlobGeo(0.9, 0, 91, 0.65);
+    const boulderMat = new THREE.MeshStandardMaterial({
+      color: 0x625f57,
+      bumpMap: this.groundTex.bumpMap,
+      bumpScale: 0.2,
+      roughness: 0.96,
+    });
+    this.boulderInst = new THREE.InstancedMesh(boulderGeo, boulderMat, MAX_BOULDERS);
+    this.boulderInst.count = 0;
+    this.boulderInst.castShadow = false;
+    this.boulderInst.receiveShadow = true;
+    this.boulderInst.frustumCulled = false;
+
+    // Roadside wooden telegraph poles + crossarms
+    const tPoleGeo = new THREE.CylinderGeometry(0.11, 0.16, 7.6, 6);
+    tPoleGeo.translate(0, 3.8, 0);
+    this.telegraphPoleInst = new THREE.InstancedMesh(tPoleGeo, poleMat, MAX_TELEGRAPH_POLES);
+    this.telegraphPoleInst.count = 0;
+    this.telegraphPoleInst.castShadow = true;
+    this.telegraphPoleInst.receiveShadow = true;
+    this.telegraphPoleInst.frustumCulled = false;
+
+    const tArmGeo = new THREE.BoxGeometry(2.1, 0.14, 0.14);
+    this.telegraphArmInst = new THREE.InstancedMesh(tArmGeo, poleMat, MAX_TELEGRAPH_POLES);
+    this.telegraphArmInst.count = 0;
+    this.telegraphArmInst.castShadow = false;
+    this.telegraphArmInst.frustumCulled = false;
+
+    // Feathered crater scorch decals (no hard flat circle!)
+    const craterGeo = new THREE.PlaneGeometry(2.35, 2.35);
+    craterGeo.rotateX(-Math.PI / 2);
+    const craterMat = new THREE.MeshBasicMaterial({
+      map: this.craterTex,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
+    });
+    this.craterInst = new THREE.InstancedMesh(craterGeo, craterMat, MAX_CRATERS);
+    this.craterInst.count = 0;
+    this.craterInst.frustumCulled = false;
+
+    this.group.add(
+      this.timberInst,
+      this.sandbagInst,
+      this.roofInst,
+      this.netPoleInst,
+      this.netCanopyInst,
+      this.wirePostInst,
+      this.wireCoilInst,
+      this.trunkInst,
+      this.stumpInst,
+      this.foliageClusterInst,
+      this.treeShadowInst,
+      this.bushInst,
+      this.fencePostInst,
+      this.fenceRailInst,
+      this.stoneWallInst,
+      this.boulderInst,
+      this.telegraphPoleInst,
+      this.telegraphArmInst,
+      this.craterInst,
+      this.flagsGroup,
+      this.buildingsGroup,
+      this.fortsGroup,
+      this.wrecksGroup
+    );
+  }
+
+  private initSuperChunks(): void {
+    // Shared index buffer across all 16 super-chunks
+    const indices = new Uint32Array(SUPER_CELLS * SUPER_CELLS * 6);
+    let ptr = 0;
+    for (let z = 0; z < SUPER_CELLS; z++) {
+      for (let x = 0; x < SUPER_CELLS; x++) {
+        const a = z * SUPER_VERTS + x;
+        const b = a + 1;
+        const c = a + SUPER_VERTS;
+        const d = c + 1;
+        indices[ptr++] = a;
+        indices[ptr++] = c;
+        indices[ptr++] = b;
+        indices[ptr++] = b;
+        indices[ptr++] = c;
+        indices[ptr++] = d;
+      }
+    }
+    const sharedIndex = new THREE.BufferAttribute(indices, 1);
+
+    for (let scz = 0; scz < SUPER_CHUNKS_PER_SIDE; scz++) {
+      for (let scx = 0; scx < SUPER_CHUNKS_PER_SIDE; scx++) {
+        const positions = new Float32Array(SUPER_VERTS * SUPER_VERTS * 3);
+        const colors = new Float32Array(SUPER_VERTS * SUPER_VERTS * 3);
+        const uvs = new Float32Array(SUPER_VERTS * SUPER_VERTS * 2);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+        geo.setIndex(sharedIndex);
+
+        const baseGx = scx * SUPER_CELLS;
+        const baseGz = scz * SUPER_CELLS;
+        for (let lz = 0; lz < SUPER_VERTS; lz++) {
+          for (let lx = 0; lx < SUPER_VERTS; lx++) {
+            const vi = lz * SUPER_VERTS + lx;
+            const wx = Math.min(GRID_SIZE - 1, baseGx + lx) * CELL_SIZE;
+            const wz = Math.min(GRID_SIZE - 1, baseGz + lz) * CELL_SIZE;
+            positions[vi * 3] = wx;
+            positions[vi * 3 + 1] = 0;
+            positions[vi * 3 + 2] = wz;
+            uvs[vi * 2] = wx / 14;
+            uvs[vi * 2 + 1] = wz / 14;
+            colors[vi * 3] = 0.25;
+            colors[vi * 3 + 1] = 0.28;
+            colors[vi * 3 + 2] = 0.16;
+          }
+        }
+        geo.computeVertexNormals();
+        geo.computeBoundingSphere();
+
+        const mesh = new THREE.Mesh(geo, this.terrainMat);
+        mesh.receiveShadow = true;
+        mesh.castShadow = false;
+        mesh.name = `terrain-sc-${scx}-${scz}`;
+
+        this.superChunks.push({ mesh, geo, positions, colors, scx, scz });
+        this.group.add(mesh);
+        this.terrainMeshes.push(mesh);
+      }
+    }
+  }
+
+  public setRawTerrain(heights: Float32Array, surface: Uint8Array): void {
+    this.rawHeights = heights;
+    this.rawSurface = surface;
+    this.lastCraterCount = -1;
+    this.lastRoadCount = -1;
+    this.lastDressingSig = '';
+    this.rebuildAllChunks();
+  }
+
+  public getHeightAt(x: number, z: number): number {
+    const arr = this.rawHeights ?? this.fallbackHeights;
+    const gx = Math.max(0, Math.min(GRID_SIZE - 1.001, x / CELL_SIZE));
+    const gz = Math.max(0, Math.min(GRID_SIZE - 1.001, z / CELL_SIZE));
+    const x0 = Math.floor(gx);
+    const z0 = Math.floor(gz);
+    const tx = gx - x0;
+    const tz = gz - z0;
+    const i00 = z0 * GRID_SIZE + x0;
+    const h00 = arr[i00];
+    const h10 = arr[i00 + 1];
+    const h01 = arr[i00 + GRID_SIZE];
+    const h11 = arr[i00 + GRID_SIZE + 1];
+    const hx0 = h00 + (h10 - h00) * tx;
+    const hx1 = h01 + (h11 - h01) * tx;
+    return hx0 + (hx1 - hx0) * tz;
+  }
+
+  private buildFallbackBaseSurface(): void {
+    for (let gz = 0; gz < GRID_SIZE; gz++) {
+      const z = gz * CELL_SIZE;
+      for (let gx = 0; gx < GRID_SIZE; gx++) {
+        const x = gx * CELL_SIZE;
+        const idx = gz * GRID_SIZE + gx;
+        // Gentle Ostkamm ridge profile matching central elevation crest
+        const cx = (x - MAP_SIZE * 0.5) / 110;
+        const cz = (z - MAP_SIZE * 0.5) / 150;
+        const ridge = Math.exp(-(cx * cx * 1.45 + cz * cz * 0.6)) * 5.8;
+        const undul =
+          Math.sin(x * 0.032) * Math.cos(z * 0.028) * 1.1 +
+          Math.sin(x * 0.075 + z * 0.04) * 0.35;
+        this.fallbackHeights[idx] = Math.max(0, ridge + undul + 1.4);
+        this.fallbackSurface[idx] = ridge > 2.6 ? SURF_RIDGE : SURF_GRASS;
+      }
+    }
+  }
+
+  private rebuildFallbackFromSnapshot(snapshot: RenderSnapshot): void {
+    const anchors: TerrainAnchor[] = [];
+    for (const f of snapshot.flags) {
+      anchors.push({ x: f.x, z: f.z, y: f.y, weight: 2.0 });
+    }
+    for (const b of snapshot.worldBuildings) {
+      if (!b.collapsed) anchors.push({ x: b.x, z: b.z, y: b.y, weight: 1.5 });
+    }
+    for (const b of snapshot.buildings) {
+      anchors.push({ x: b.x, z: b.z, y: b.y, weight: 1.6 });
+    }
+    for (const t of snapshot.trees) {
+      if (t.standing) anchors.push({ x: t.x, z: t.z, y: t.y, weight: 0.7 });
+    }
+    for (const w of snapshot.wrecks) {
+      anchors.push({ x: w.x, z: w.z, y: w.y, weight: 0.8 });
+    }
+
+    // Subsampled anchor IDW interpolation for smooth, accurate base ground
+    if (anchors.length >= 6) {
+      const step = 4;
+      const smallN = Math.ceil(GRID_SIZE / step) + 1;
+      const smallH = new Float32Array(smallN * smallN);
+      for (let sz = 0; sz < smallN; sz++) {
+        const z = Math.min(GRID_SIZE - 1, sz * step) * CELL_SIZE;
+        for (let sx = 0; sx < smallN; sx++) {
+          const x = Math.min(GRID_SIZE - 1, sx * step) * CELL_SIZE;
+          let sumW = 0;
+          let sumY = 0;
+          for (let i = 0; i < anchors.length; i++) {
+            const a = anchors[i];
+            const dx = x - a.x;
+            const dz = z - a.z;
+            const d2 = dx * dx + dz * dz + 90;
+            if (d2 > 22000) continue;
+            const w = a.weight / (d2 * d2);
+            sumW += w;
+            sumY += w * a.y;
+          }
+          smallH[sz * smallN + sx] = sumW > 0 ? sumY / sumW : 1.5;
+        }
+      }
+      for (let gz = 0; gz < GRID_SIZE; gz++) {
+        const fz = gz / step;
+        const z0 = Math.min(smallN - 2, Math.floor(fz));
+        const tz = fz - z0;
+        for (let gx = 0; gx < GRID_SIZE; gx++) {
+          const fx = gx / step;
+          const x0 = Math.min(smallN - 2, Math.floor(fx));
+          const tx = fx - x0;
+          const i00 = z0 * smallN + x0;
+          const h0 = smallH[i00] + (smallH[i00 + 1] - smallH[i00]) * tx;
+          const h1 = smallH[i00 + smallN] + (smallH[i00 + smallN + 1] - smallH[i00 + smallN]) * tx;
+          const h = h0 + (h1 - h0) * tz;
+          const idx = gz * GRID_SIZE + gx;
+          this.fallbackHeights[idx] = h;
+          this.fallbackSurface[idx] = h > 5.2 ? SURF_RIDGE : SURF_GRASS;
+        }
+      }
+    }
+
+    // Stamp roads
+    for (const poly of snapshot.roadPolylines) {
+      for (let i = 0; i < poly.length - 1; i++) {
+        const p1 = poly[i];
+        const p2 = poly[i + 1];
+        const pad = 5.5;
+        const minX = Math.max(0, Math.floor((Math.min(p1.x, p2.x) - pad) / CELL_SIZE));
+        const maxX = Math.min(GRID_SIZE - 1, Math.ceil((Math.max(p1.x, p2.x) + pad) / CELL_SIZE));
+        const minZ = Math.max(0, Math.floor((Math.min(p1.z, p2.z) - pad) / CELL_SIZE));
+        const maxZ = Math.min(GRID_SIZE - 1, Math.ceil((Math.max(p1.z, p2.z) + pad) / CELL_SIZE));
+        for (let gz = minZ; gz <= maxZ; gz++) {
+          for (let gx = minX; gx <= maxX; gx++) {
+            const { distSq } = distToSegmentSq(gx * CELL_SIZE, gz * CELL_SIZE, p1.x, p1.z, p2.x, p2.z);
+            if (distSq <= 11.5) {
+              this.fallbackSurface[gz * GRID_SIZE + gx] = SURF_ROAD;
+            }
+          }
+        }
+      }
+    }
+
+    this.stampFallbackFeatures(snapshot);
+  }
+
+  private stampFallbackFeatures(snapshot: RenderSnapshot): void {
+    // Carve trenches
+    for (const t of snapshot.trenches) {
+      if (t.progress <= 0.02) continue;
+      const halfW = t.width * 0.52;
+      const outerW = halfW + 1.4;
+      const minX = Math.max(0, Math.floor((Math.min(t.x1, t.x2) - outerW) / CELL_SIZE));
+      const maxX = Math.min(GRID_SIZE - 1, Math.ceil((Math.max(t.x1, t.x2) + outerW) / CELL_SIZE));
+      const minZ = Math.max(0, Math.floor((Math.min(t.z1, t.z2) - outerW) / CELL_SIZE));
+      const maxZ = Math.min(GRID_SIZE - 1, Math.ceil((Math.max(t.z1, t.z2) + outerW) / CELL_SIZE));
+      const depth = t.depth * Math.min(1, t.progress) * (t.collapsed ? 0.55 : 1.0);
+      for (let gz = minZ; gz <= maxZ; gz++) {
+        for (let gx = minX; gx <= maxX; gx++) {
+          const { distSq } = distToSegmentSq(gx * CELL_SIZE, gz * CELL_SIZE, t.x1, t.z1, t.x2, t.z2);
+          const d = Math.sqrt(distSq);
+          const idx = gz * GRID_SIZE + gx;
+          if (d <= halfW) {
+            this.fallbackHeights[idx] -= depth * (1 - (d / halfW) * 0.25);
+            this.fallbackSurface[idx] = SURF_TRENCH;
+          } else if (d <= outerW && this.fallbackSurface[idx] !== SURF_TRENCH) {
+            const lip = 1 - (d - halfW) / (outerW - halfW);
+            this.fallbackHeights[idx] += 0.28 * lip * Math.min(1, t.progress);
+            this.fallbackSurface[idx] = SURF_MUD;
+          }
+        }
+      }
+    }
+
+    // Carve craters
+    for (const c of snapshot.craters) {
+      const r = c.radius;
+      const outer = r * 1.35;
+      const minX = Math.max(0, Math.floor((c.x - outer) / CELL_SIZE));
+      const maxX = Math.min(GRID_SIZE - 1, Math.ceil((c.x + outer) / CELL_SIZE));
+      const minZ = Math.max(0, Math.floor((c.z - outer) / CELL_SIZE));
+      const maxZ = Math.min(GRID_SIZE - 1, Math.ceil((c.z + outer) / CELL_SIZE));
+      for (let gz = minZ; gz <= maxZ; gz++) {
+        for (let gx = minX; gx <= maxX; gx++) {
+          const dx = gx * CELL_SIZE - c.x;
+          const dz = gz * CELL_SIZE - c.z;
+          const d = Math.sqrt(dx * dx + dz * dz);
+          const idx = gz * GRID_SIZE + gx;
+          if (d < r) {
+            const f = 1 - (d / r) * (d / r);
+            this.fallbackHeights[idx] -= c.depth * f;
+            this.fallbackSurface[idx] = SURF_CRATER;
+          } else if (d < outer) {
+            const f = 1 - (d - r) / (outer - r);
+            this.fallbackHeights[idx] += c.depth * 0.18 * f;
+          }
+        }
+      }
+    }
+  }
+
+  private getColorForCell(gx: number, gz: number, h: number, surf: number, slope: number): void {
+    const wx = gx * CELL_SIZE;
+    const wz = gz * CELL_SIZE;
+    const micro = (hash2D(gx * 0.73, gz * 0.73) - 0.5) * 0.08;
+    const macro = Math.sin(wx * 0.022 + wz * 0.015) * Math.cos(wz * 0.019 - wx * 0.012);
+    const ny = 1 / Math.hypot(1, slope);
+
+    if (surf === SURF_ROAD) {
+      this.tempColor.setHex(0x49453c);
+    } else if (surf === SURF_TRENCH) {
+      this.tempColor.setHex(0x3f3224);
+      this.tempColor.multiplyScalar(0.95 + micro * 1.3);
+    } else if (surf === SURF_CRATER) {
+      this.tempColor.setHex(0x2a221b);
+      this.tempColor.multiplyScalar(0.92 + micro * 1.2);
+    } else if (surf === SURF_MUD) {
+      this.tempColor.setHex(0x634d36);
+      this.tempColor.multiplyScalar(0.95 + micro * 1.4);
+    } else if (surf === SURF_WATER) {
+      this.tempColor.setHex(0x3a5251);
+      this.tempColor.multiplyScalar(0.98 + micro * 0.8);
+    } else {
+      // Deterministic rotated Eastern European agricultural field patchwork
+      const cosR = 0.928; // ~21.8 deg
+      const sinR = 0.371;
+      const warpX = Math.sin(wz * 0.016) * 4.2;
+      const warpZ = Math.cos(wx * 0.014) * 3.8;
+      const rx = (wx + warpX) * cosR - (wz + warpZ) * sinR;
+      const rz = (wx + warpX) * sinR + (wz + warpZ) * cosR;
+
+      const fw = 58;
+      const fd = 44;
+      const fx = Math.floor(rx / fw);
+      const fz = Math.floor(rz / fd);
+      const fid = hash2D(fx * 3.17 + 7.1, fz * 5.23 + 1.9);
+
+      const uInField = ((rx % fw) + fw) % fw;
+      const vInField = ((rz % fd) + fd) % fd;
+      const edgeDist = Math.min(uInField, fw - uInField, vInField, fd - vInField);
+
+      if (fid < 0.28) {
+        // Natural autumn olive grass
+        this.tempColor.setHex(0x7a8559);
+      } else if (fid < 0.54) {
+        // Dry autumn straw-ochre meadow
+        this.tempColor.setHex(0xa38e63);
+      } else if (fid < 0.78) {
+        // Plowed brown soil with subtle parallel furrow stripes
+        this.tempColor.setHex(0x745d45);
+        const furrow = Math.sin(uInField * 1.45) * 0.06;
+        this.tempColor.multiplyScalar(1.0 + furrow);
+      } else {
+        // Sage pasture
+        this.tempColor.setHex(0x717d56);
+      }
+
+      // Subtle dark hedgerow / drainage edge along field boundaries
+      if (edgeDist < 2.6) {
+        const hedgeT = (1 - edgeDist / 2.6) * 0.36;
+        this.tempColor.lerp(this.borderColor, hedgeT);
+        this.tempColor.multiplyScalar(0.9 + micro * 0.9);
+      }
+
+      // Subtle ridge crest drying into ochre-mossy stone-grass
+      if (surf === SURF_RIDGE || h > 4.6) {
+        const rt = Math.min(0.58, Math.max(0.16, (h - 3.6) * 0.16));
+        this.tempColor.lerp(this.ridgeGrassColor, rt);
+      }
+
+      this.tempColor.multiplyScalar(1.04 + macro * 0.06 + micro);
+    }
+
+    // Rocky brownish-slate ridge slopes driven by real surface normal ny
+    if (ny < 0.975 && surf !== SURF_ROAD && surf !== SURF_WATER) {
+      const screeT = Math.min(0.76, (0.975 - ny) / 0.18);
+      this.tempColor.lerp(this.rockColor, screeT * 0.78);
+      if (ny < 0.88) {
+        this.tempColor.lerp(this.slateColor, Math.min(0.54, (0.88 - ny) * 3.2));
+      }
+    }
+
+    // Soft border vignette blending into olive apron
+    const edgeM = Math.min(wx, wz, MAP_SIZE - wx, MAP_SIZE - wz);
+    if (edgeM < 18 && surf !== SURF_ROAD) {
+      const bt = (1 - Math.max(0, edgeM) / 18) * 0.62;
+      this.tempColor.lerp(this.borderColor, bt);
+    }
+  }
+
+  private rebuildChunk(chunkIndex: number): void {
+    const cx = chunkIndex % CHUNKS_PER_SIDE;
+    const cz = Math.floor(chunkIndex / CHUNKS_PER_SIDE);
+    const scx = Math.floor(cx / CHUNKS_PER_SUPER);
+    const scz = Math.floor(cz / CHUNKS_PER_SUPER);
+    const sc = this.superChunks[scz * SUPER_CHUNKS_PER_SIDE + scx];
+    if (!sc) return;
+
+    const heights = this.rawHeights ?? this.fallbackHeights;
+    const surface = this.rawSurface ?? this.fallbackSurface;
+
+    const startGx = cx * CHUNK_CELLS;
+    const startGz = cz * CHUNK_CELLS;
+    const endGx = Math.min(GRID_SIZE - 1, startGx + CHUNK_CELLS);
+    const endGz = Math.min(GRID_SIZE - 1, startGz + CHUNK_CELLS);
+    const superBaseGx = scx * SUPER_CELLS;
+    const superBaseGz = scz * SUPER_CELLS;
+
+    for (let gz = startGz; gz <= endGz; gz++) {
+      const lz = gz - superBaseGz;
+      const gzUp = Math.max(0, gz - 1);
+      const gzDn = Math.min(GRID_SIZE - 1, gz + 1);
+      for (let gx = startGx; gx <= endGx; gx++) {
+        const lx = gx - superBaseGx;
+        const idx = gz * GRID_SIZE + gx;
+        const h = heights[idx];
+        const gxL = Math.max(0, gx - 1);
+        const gxR = Math.min(GRID_SIZE - 1, gx + 1);
+        const slopeX = Math.abs(heights[gz * GRID_SIZE + gxR] - heights[gz * GRID_SIZE + gxL]) / (2 * CELL_SIZE);
+        const slopeZ = Math.abs(heights[gzDn * GRID_SIZE + gx] - heights[gzUp * GRID_SIZE + gx]) / (2 * CELL_SIZE);
+        const slope = Math.hypot(slopeX, slopeZ);
+
+        this.getColorForCell(gx, gz, h, surface[idx], slope);
+
+        const vi = (lz * SUPER_VERTS + lx) * 3;
+        sc.positions[vi + 1] = h;
+        sc.colors[vi] = this.tempColor.r;
+        sc.colors[vi + 1] = this.tempColor.g;
+        sc.colors[vi + 2] = this.tempColor.b;
+      }
+    }
+
+    (sc.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (sc.geo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    sc.geo.computeVertexNormals();
+  }
+
+  public rebuildAllChunks(): void {
+    const total = CHUNKS_PER_SIDE * CHUNKS_PER_SIDE;
+    const heights = this.rawHeights ?? this.fallbackHeights;
+    const surface = this.rawSurface ?? this.fallbackSurface;
+
+    for (const sc of this.superChunks) {
+      const baseGx = sc.scx * SUPER_CELLS;
+      const baseGz = sc.scz * SUPER_CELLS;
+      for (let lz = 0; lz < SUPER_VERTS; lz++) {
+        const gz = Math.min(GRID_SIZE - 1, baseGz + lz);
+        const gzUp = Math.max(0, gz - 1);
+        const gzDn = Math.min(GRID_SIZE - 1, gz + 1);
+        for (let lx = 0; lx < SUPER_VERTS; lx++) {
+          const gx = Math.min(GRID_SIZE - 1, baseGx + lx);
+          const idx = gz * GRID_SIZE + gx;
+          const h = heights[idx];
+          const gxL = Math.max(0, gx - 1);
+          const gxR = Math.min(GRID_SIZE - 1, gx + 1);
+          const slopeX = Math.abs(heights[gz * GRID_SIZE + gxR] - heights[gz * GRID_SIZE + gxL]) / (2 * CELL_SIZE);
+          const slopeZ = Math.abs(heights[gzDn * GRID_SIZE + gx] - heights[gzUp * GRID_SIZE + gx]) / (2 * CELL_SIZE);
+          this.getColorForCell(gx, gz, h, surface[idx], Math.hypot(slopeX, slopeZ));
+          const vi = (lz * SUPER_VERTS + lx) * 3;
+          sc.positions[vi + 1] = h;
+          sc.colors[vi] = this.tempColor.r;
+          sc.colors[vi + 1] = this.tempColor.g;
+          sc.colors[vi + 2] = this.tempColor.b;
+        }
+      }
+      (sc.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (sc.geo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+      sc.geo.computeVertexNormals();
+      sc.geo.computeBoundingSphere();
+    }
+    void total;
+  }
+
+  public update(snapshot: RenderSnapshot, dtSec: number, fpvActive = false): void {
+    this.animTime += dtSec;
+
+    // Build initial terrain heightmap from snapshot if raw arrays were not bound
+    if (!this.hasInitializedFromSnapshot) {
+      this.hasInitializedFromSnapshot = true;
+      if (!this.rawHeights) {
+        this.rebuildFallbackFromSnapshot(snapshot);
+      }
+      this.rebuildAllChunks();
+      this.rebuildRoads(snapshot.roadPolylines);
+      this.lastRoadCount = snapshot.roadPolylines.length;
+      this.lastCraterCount = snapshot.craters.length;
+      this.lastTrenchSig = this.computeTrenchSig(snapshot.trenches);
+      this.updateTrenchProps(snapshot.trenches);
+      this.updateCraters(snapshot.craters);
+      this.updateTrees(snapshot.trees);
+      this.lastTreeSig = this.computeTreeSig(snapshot.trees);
+      this.buildBattlefieldDressing(snapshot);
+      this.lastDressingSig = `${snapshot.roadPolylines.length}|${snapshot.worldBuildings.length}|${snapshot.trees.length}`;
+    } else {
+      const trenchSig = this.computeTrenchSig(snapshot.trenches);
+      const cratersChanged = snapshot.craters.length !== this.lastCraterCount;
+      const trenchesChanged = trenchSig !== this.lastTrenchSig;
+
+      if (snapshot.dirtyChunkIndices.length > 0) {
+        if (!this.rawHeights && (cratersChanged || trenchesChanged)) {
+          this.rebuildFallbackFromSnapshot(snapshot);
+        }
+        const unique = new Set(snapshot.dirtyChunkIndices);
+        for (const ci of unique) {
+          this.rebuildChunk(ci);
+        }
+      } else if (!this.rawHeights && (cratersChanged || trenchesChanged)) {
+        this.rebuildFallbackFromSnapshot(snapshot);
+        this.rebuildAllChunks();
+      }
+
+      if (trenchesChanged) {
+        this.lastTrenchSig = trenchSig;
+        this.updateTrenchProps(snapshot.trenches);
+      }
+      if (cratersChanged) {
+        this.lastCraterCount = snapshot.craters.length;
+        this.updateCraters(snapshot.craters);
+      }
+      if (snapshot.roadPolylines.length !== this.lastRoadCount) {
+        this.lastRoadCount = snapshot.roadPolylines.length;
+        this.rebuildRoads(snapshot.roadPolylines);
+      }
+      const treeSig = this.computeTreeSig(snapshot.trees);
+      if (treeSig !== this.lastTreeSig) {
+        this.lastTreeSig = treeSig;
+        this.updateTrees(snapshot.trees);
+      }
+      const dressSig = `${snapshot.roadPolylines.length}|${snapshot.worldBuildings.length}|${snapshot.trees.length}`;
+      if (dressSig !== this.lastDressingSig) {
+        this.lastDressingSig = dressSig;
+        this.buildBattlefieldDressing(snapshot);
+      }
+    }
+
+    this.updateFlags(snapshot.flags, fpvActive);
+    this.updateBuildings(snapshot.buildings, snapshot.playerFaction, fpvActive);
+    this.updateFortifications(snapshot.fortifications);
+    this.updateWrecks(snapshot.wrecks);
+  }
+
+  private computeTrenchSig(trenches: TrenchSegment[]): string {
+    let s = `${trenches.length}:`;
+    for (let i = 0; i < trenches.length; i++) {
+      const t = trenches[i];
+      s += `${t.id},${Math.round(t.progress * 10)},${t.collapsed ? 1 : 0},${t.hasRoof ? 1 : 0},${t.hasAntiFpvNet && t.antiFpvCharges > 0 ? 1 : 0}|`;
+    }
+    return s;
+  }
+
+  private computeTreeSig(trees: TreeState[]): string {
+    let standing = 0;
+    let angleSum = 0;
+    for (let i = 0; i < trees.length; i++) {
+      if (trees[i].standing) standing++;
+      else angleSum += Math.round(trees[i].fallAngle * 10);
+    }
+    return `${trees.length}:${standing}:${angleSum}`;
+  }
+
+  private rebuildRoads(polylines: Vec2[][]): void {
+    if (this.roadMesh) {
+      this.group.remove(this.roadMesh);
+      this.roadMesh.geometry.dispose();
+      this.roadMesh = null;
+    }
+
+    const pos: number[] = [];
+    const uvs: number[] = [];
+    const idx: number[] = [];
+    const halfWidth = 3.25;
+
+    for (const poly of polylines) {
+      if (poly.length < 2) continue;
+
+      // 1. Clean consecutive duplicates and build vertex list
+      const clean: Vec2[] = [poly[0]];
+      for (let i = 1; i < poly.length; i++) {
+        const prev = clean[clean.length - 1];
+        if (Math.hypot(poly[i].x - prev.x, poly[i].z - prev.z) >= 0.2) {
+          clean.push(poly[i]);
+        }
+      }
+      if (clean.length < 2) continue;
+
+      // 2. Compute per-segment unit normals
+      const segNormals: Vec2[] = [];
+      for (let i = 0; i < clean.length - 1; i++) {
+        const dx = clean[i + 1].x - clean[i].x;
+        const dz = clean[i + 1].z - clean[i].z;
+        const len = Math.hypot(dx, dz) || 1;
+        segNormals.push({ x: -dz / len, z: dx / len });
+      }
+
+      // 3. Compute clamped miter offsets at each original vertex
+      const leftPts: Vec2[] = [];
+      const rightPts: Vec2[] = [];
+      for (let i = 0; i < clean.length; i++) {
+        const p = clean[i];
+        let mx: number;
+        let mz: number;
+        let scale = halfWidth;
+
+        if (i === 0) {
+          mx = segNormals[0].x;
+          mz = segNormals[0].z;
+        } else if (i === clean.length - 1) {
+          const last = segNormals[segNormals.length - 1];
+          mx = last.x;
+          mz = last.z;
+        } else {
+          const n0 = segNormals[i - 1];
+          const n1 = segNormals[i];
+          const bx = n0.x + n1.x;
+          const bz = n0.z + n1.z;
+          const blen = Math.hypot(bx, bz);
+          if (blen < 1e-4) {
+            mx = n1.x;
+            mz = n1.z;
+          } else {
+            mx = bx / blen;
+            mz = bz / blen;
+            const cosHalf = Math.max(0.55, mx * n0.x + mz * n0.z);
+            scale = halfWidth / cosHalf;
+          }
+        }
+        leftPts.push({ x: p.x + mx * scale, z: p.z + mz * scale });
+        rightPts.push({ x: p.x - mx * scale, z: p.z - mz * scale });
+      }
+
+      // 4. Emit connected UV-mapped quad strips subdivided along terrain height
+      let cumDist = 0;
+      for (let i = 0; i < clean.length - 1; i++) {
+        const cA = clean[i];
+        const cB = clean[i + 1];
+        const segLen = Math.hypot(cB.x - cA.x, cB.z - cA.z);
+        const steps = Math.max(1, Math.ceil(segLen / 3.5));
+
+        const lA = leftPts[i];
+        const lB = leftPts[i + 1];
+        const rA = rightPts[i];
+        const rB = rightPts[i + 1];
+
+        for (let s = 0; s < steps; s++) {
+          const t0 = s / steps;
+          const t1 = (s + 1) / steps;
+          const v0 = (cumDist + segLen * t0) / 14;
+          const v1 = (cumDist + segLen * t1) / 14;
+
+          const l1x = lA.x + (lB.x - lA.x) * t0;
+          const l1z = lA.z + (lB.z - lA.z) * t0;
+          const r1x = rA.x + (rB.x - rA.x) * t0;
+          const r1z = rA.z + (rB.z - rA.z) * t0;
+          const l2x = lA.x + (lB.x - lA.x) * t1;
+          const l2z = lA.z + (lB.z - lA.z) * t1;
+          const r2x = rA.x + (rB.x - rA.x) * t1;
+          const r2z = rA.z + (rB.z - rA.z) * t1;
+
+          const baseV = pos.length / 3;
+          pos.push(
+            l1x, this.getHeightAt(l1x, l1z) + 0.08, l1z,
+            r1x, this.getHeightAt(r1x, r1z) + 0.08, r1z,
+            l2x, this.getHeightAt(l2x, l2z) + 0.08, l2z,
+            r2x, this.getHeightAt(r2x, r2z) + 0.08, r2z
+          );
+          uvs.push(0, v0, 1, v0, 0, v1, 1, v1);
+          idx.push(baseV, baseV + 2, baseV + 1, baseV + 1, baseV + 2, baseV + 3);
+        }
+        cumDist += segLen;
+      }
+    }
+
+    if (pos.length > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(idx);
+      geo.computeVertexNormals();
+      this.roadMesh = new THREE.Mesh(geo, this.roadMat);
+      this.roadMesh.receiveShadow = true;
+      this.roadMesh.castShadow = false;
+      this.group.add(this.roadMesh);
+    }
+  }
+
+  private updateTrenchProps(trenches: TrenchSegment[]): void {
+    let timberN = 0;
+    let bagN = 0;
+    let roofN = 0;
+    let poleN = 0;
+    let netN = 0;
+
+    for (const t of trenches) {
+      if (t.progress <= 0.05) continue;
+      const dx = t.x2 - t.x1;
+      const dz = t.z2 - t.z1;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.5) continue;
+      const yaw = Math.atan2(dx, dz);
+      const ux = dx / len;
+      const uz = dz / len;
+      const nx = -uz;
+      const nz = ux;
+      const mx = (t.x1 + t.x2) * 0.5;
+      const mz = (t.z1 + t.z2) * 0.5;
+      const baseY = this.getHeightAt(mx, mz);
+      const halfW = t.width * 0.5;
+      const wallH = (t.collapsed ? 0.6 : 1.05) * Math.min(1, t.progress);
+
+      // Left and right timber revetment plank walls
+      for (const side of [-1, 1]) {
+        if (timberN >= MAX_TRENCH_PROPS) break;
+        const wx = mx + nx * side * (halfW - 0.1);
+        const wz = mz + nz * side * (halfW - 0.1);
+        this.dummy.position.set(wx, baseY + wallH * 0.45, wz);
+        this.dummy.rotation.set(0, yaw, side * (t.collapsed ? 0.28 : 0.06));
+        this.dummy.scale.set(0.14, wallH, len);
+        this.dummy.updateMatrix();
+        this.timberInst.setMatrixAt(timberN++, this.dummy.matrix);
+      }
+
+      // Sandbag parapet along facing side (or both sides slightly)
+      const faceDot = t.facingX * nx + t.facingZ * nz;
+      const fSide = faceDot >= 0 ? 1 : -1;
+      const bagSteps = Math.max(2, Math.floor(len / 1.45));
+      for (let i = 0; i < bagSteps && bagN < MAX_SANDBAGS; i++) {
+        const s = ((i + 0.5) / bagSteps - 0.5) * len;
+        const bx = mx + ux * s + nx * fSide * (halfW + 0.35);
+        const bz = mz + uz * s + nz * fSide * (halfW + 0.35);
+        const by = this.getHeightAt(bx, bz);
+        this.dummy.position.set(bx, by + 0.18 * Math.min(1, t.progress), bz);
+        this.dummy.rotation.set(0, yaw + (hash2D(bx, bz) - 0.5) * 0.2, 0);
+        this.dummy.scale.set(0.55, 0.32, 1.05);
+        this.dummy.updateMatrix();
+        this.sandbagInst.setMatrixAt(bagN++, this.dummy.matrix);
+      }
+
+      // Duckboard wooden floor planks
+      if (timberN < MAX_TRENCH_PROPS && !t.collapsed) {
+        this.dummy.position.set(mx, baseY + 0.04, mz);
+        this.dummy.rotation.set(0, yaw, 0);
+        this.dummy.scale.set(t.width * 0.62, 0.07, len * 0.94);
+        this.dummy.updateMatrix();
+        this.timberInst.setMatrixAt(timberN++, this.dummy.matrix);
+      }
+
+      // Overhead timber roof cover
+      if (t.hasRoof && !t.collapsed && roofN < MAX_NETS) {
+        this.dummy.position.set(mx, baseY + 1.55, mz);
+        this.dummy.rotation.set(0, yaw, 0);
+        this.dummy.scale.set(t.width + 0.85, 0.32, Math.min(len, 5.2));
+        this.dummy.updateMatrix();
+        this.roofInst.setMatrixAt(roofN++, this.dummy.matrix);
+      }
+
+      // Anti-FPV Drone Net overhead canopy
+      if (t.hasAntiFpvNet && t.antiFpvCharges > 0 && netN < MAX_NETS) {
+        const netY = baseY + 2.65;
+        this.dummy.position.set(mx, netY, mz);
+        this.dummy.rotation.set(0, yaw, 0);
+        this.dummy.scale.set(t.width + 1.8, 1, len + 0.6);
+        this.dummy.updateMatrix();
+        this.netCanopyInst.setMatrixAt(netN++, this.dummy.matrix);
+
+        const corners: [number, number][] = [
+          [-1, -1],
+          [1, -1],
+          [-1, 1],
+          [1, 1],
+        ];
+        for (const [cx, cz] of corners) {
+          if (poleN >= MAX_NETS * 4) break;
+          const px = mx + nx * cx * (halfW + 0.85) + ux * cz * (len * 0.46);
+          const pz = mz + nz * cx * (halfW + 0.85) + uz * cz * (len * 0.46);
+          const py = this.getHeightAt(px, pz);
+          this.dummy.position.set(px, py + 1.35, pz);
+          this.dummy.rotation.set(0, 0, 0);
+          this.dummy.scale.set(1, 2.75, 1);
+          this.dummy.updateMatrix();
+          this.netPoleInst.setMatrixAt(poleN++, this.dummy.matrix);
+        }
+      }
+    }
+
+    this.timberInst.count = timberN;
+    this.timberInst.instanceMatrix.needsUpdate = true;
+    this.sandbagInst.count = bagN;
+    this.sandbagInst.instanceMatrix.needsUpdate = true;
+    this.roofInst.count = roofN;
+    this.roofInst.instanceMatrix.needsUpdate = true;
+    this.netCanopyInst.count = netN;
+    this.netCanopyInst.instanceMatrix.needsUpdate = true;
+    this.netPoleInst.count = poleN;
+    this.netPoleInst.instanceMatrix.needsUpdate = true;
+  }
+
+  private updateTrees(trees: TreeState[]): void {
+    let trunkN = 0;
+    let folN = 0;
+    let shadN = 0;
+    let stumpN = 0;
+
+    for (let i = 0; i < trees.length; i++) {
+      const t = trees[i];
+      const seedA = hash2D(t.x * 1.13, t.z * 0.91);
+      const seedB = hash2D(t.z * 0.77, t.x * 1.37);
+
+      if (t.standing) {
+        if (trunkN >= MAX_TREES * 2 || folN >= MAX_TREES * 3 - 3 || shadN >= MAX_TREES) continue;
+
+        // Slightly tilted crooked dark-bark tapering trunk
+        const trunkH = t.height * (0.48 + seedA * 0.14);
+        const tiltX = (seedA - 0.5) * 0.11;
+        const tiltZ = (seedB - 0.5) * 0.11;
+        this.dummy.position.set(t.x, t.y - 0.12, t.z);
+        this.dummy.rotation.set(tiltX, seedA * Math.PI * 2, tiltZ);
+        this.dummy.scale.set(t.radius * 1.18, trunkH, t.radius * 1.18);
+        this.dummy.updateMatrix();
+        this.trunkInst.setMatrixAt(trunkN++, this.dummy.matrix);
+
+        // Ground contact shadow disc right beneath every standing tree
+        const shRad = t.radius * (8.4 + seedB * 2.2);
+        this.dummy.position.set(t.x, t.y + 0.08, t.z);
+        this.dummy.rotation.set(0, seedA * Math.PI, 0);
+        this.dummy.scale.set(shRad, 1, shRad);
+        this.dummy.updateMatrix();
+        this.treeShadowInst.setMatrixAt(shadN++, this.dummy.matrix);
+
+        // Rich varied species palette: deep pine, muted olive, autumn russet/ochre
+        const species = seedA;
+        let baseHex: number;
+        if (species < 0.42) {
+          baseHex = seedB < 0.5 ? 0x2e3c26 : 0x36462d; // deep pine
+        } else if (species < 0.78) {
+          baseHex = seedB < 0.5 ? 0x46512c : 0x525d33; // muted olive
+        } else {
+          baseHex = seedB < 0.5 ? 0x6c4e2e : 0x7d6134; // autumn russet / ochre
+        }
+        const shadeVar = 0.84 + seedB * 0.3;
+
+        // 3 overlapping jittered DodecahedronGeometry(1, 1) foliage clusters (NO cones, NO castShadow!)
+        const topX = t.x + Math.sin(tiltZ) * trunkH * 0.35;
+        const topZ = t.z + Math.sin(tiltX) * trunkH * 0.35;
+        const baseY = t.y + trunkH * 0.82;
+        const rBase = Math.max(1.35, t.radius * 4.4);
+
+        const clusterSpecs = [
+          { ox: -rBase * 0.28, oy: -t.height * 0.02, oz: rBase * 0.16, sx: rBase * 0.92, sy: rBase * 0.78, sz: rBase * 0.88, bright: 0.84 },
+          { ox: rBase * 0.30, oy: t.height * 0.07, oz: -rBase * 0.22, sx: rBase * 0.86, sy: rBase * 0.74, sz: rBase * 0.82, bright: 0.98 },
+          { ox: (seedB - 0.5) * rBase * 0.25, oy: t.height * 0.21, oz: (seedA - 0.5) * rBase * 0.25, sx: rBase * 0.72, sy: rBase * 0.76, sz: rBase * 0.70, bright: 1.12 },
+        ];
+
+        for (let c = 0; c < 3; c++) {
+          const cs = clusterSpecs[c];
+          const rotAng = seedA * 6.28 + c * 2.1;
+          const rx = cs.ox * Math.cos(rotAng) - cs.oz * Math.sin(rotAng);
+          const rz = cs.ox * Math.sin(rotAng) + cs.oz * Math.cos(rotAng);
+          this.dummy.position.set(topX + rx, baseY + cs.oy, topZ + rz);
+          this.dummy.rotation.set(c * 0.65 + seedB, rotAng, c * 0.42);
+          this.dummy.scale.set(cs.sx, cs.sy, cs.sz);
+          this.dummy.updateMatrix();
+          this.foliageClusterInst.setMatrixAt(folN, this.dummy.matrix);
+          this.tempColor.setHex(baseHex).multiplyScalar(shadeVar * cs.bright);
+          this.foliageClusterInst.setColorAt(folN, this.tempColor);
+          folN++;
+        }
+      } else {
+        if (stumpN < MAX_TREES) {
+          this.dummy.position.set(t.x, t.y - 0.05, t.z);
+          this.dummy.rotation.set(0, t.fallDir, 0);
+          this.dummy.scale.set(t.radius * 1.25, 1, t.radius * 1.25);
+          this.dummy.updateMatrix();
+          this.stumpInst.setMatrixAt(stumpN++, this.dummy.matrix);
+        }
+        // Fallen splintered log lying on ground
+        if (t.fallAngle > 0.2 && trunkN < MAX_TREES * 2) {
+          this.dummy.position.set(t.x, t.y + t.radius * 0.28, t.z);
+          this.dummy.rotation.set(Math.PI * 0.48, t.fallDir, 0);
+          this.dummy.scale.set(t.radius * 0.95, t.height * 0.65, t.radius * 0.95);
+          this.dummy.updateMatrix();
+          this.trunkInst.setMatrixAt(trunkN++, this.dummy.matrix);
+        }
+      }
+    }
+
+    this.trunkInst.count = trunkN;
+    this.trunkInst.instanceMatrix.needsUpdate = true;
+    this.foliageClusterInst.count = folN;
+    this.foliageClusterInst.instanceMatrix.needsUpdate = true;
+    if (this.foliageClusterInst.instanceColor) this.foliageClusterInst.instanceColor.needsUpdate = true;
+    this.treeShadowInst.count = shadN;
+    this.treeShadowInst.instanceMatrix.needsUpdate = true;
+    this.stumpInst.count = stumpN;
+    this.stumpInst.instanceMatrix.needsUpdate = true;
+  }
+
+  private isNearRoad(x: number, z: number, polylines: Vec2[][], minDist: number): boolean {
+    const minSq = minDist * minDist;
+    for (const poly of polylines) {
+      for (let i = 0; i < poly.length - 1; i++) {
+        const { distSq } = distToSegmentSq(x, z, poly[i].x, poly[i].z, poly[i + 1].x, poly[i + 1].z);
+        if (distSq < minSq) return true;
+      }
+    }
+    return false;
+  }
+
+  private isInsideBuilding(x: number, z: number, snapshot: RenderSnapshot, pad: number): boolean {
+    for (const wb of snapshot.worldBuildings) {
+      const dx = x - wb.x;
+      const dz = z - wb.z;
+      const r = Math.hypot(wb.width, wb.depth) * 0.52 + pad;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    for (const b of snapshot.buildings) {
+      const dx = x - b.x;
+      const dz = z - b.z;
+      const r = b.radius + pad + 2;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
+  private buildBattlefieldDressing(snapshot: RenderSnapshot): void {
+    const roads = snapshot.roadPolylines;
+    let bushN = 0;
+    let fPostN = 0;
+    let fRailN = 0;
+    let wallN = 0;
+    let boulderN = 0;
+    let tPoleN = 0;
+    const wireVerts: number[] = [];
+
+    // 1. Undergrowth bushes clustered organically near woodlines & hedgerows
+    const bushPalette = [0x334124, 0x454f2a, 0x574c2c, 0x3b4827];
+    for (let i = 0; i < snapshot.trees.length && bushN < MAX_BUSHES; i++) {
+      const t = snapshot.trees[i];
+      if (!t.standing) continue;
+      const h0 = hash2D(t.x * 2.1, t.z * 1.9);
+      const count = h0 > 0.48 ? 2 : 1;
+      for (let k = 0; k < count && bushN < MAX_BUSHES; k++) {
+        const ang = hash2D(t.x + k * 7.3, t.z - k * 3.1) * Math.PI * 2;
+        const dist = 2.2 + hash2D(t.z + k * 2.9, t.x + k * 5.7) * 4.8;
+        const bx = t.x + Math.cos(ang) * dist;
+        const bz = t.z + Math.sin(ang) * dist;
+        if (bx < 8 || bx > MAP_SIZE - 8 || bz < 8 || bz > MAP_SIZE - 8) continue;
+        if (this.isNearRoad(bx, bz, roads, 4.6) || this.isInsideBuilding(bx, bz, snapshot, 1.5)) continue;
+
+        const by = this.getHeightAt(bx, bz);
+        const s = 0.72 + hash2D(bx, bz) * 0.92;
+        this.dummy.position.set(bx, by + 0.16 * s, bz);
+        this.dummy.rotation.set(0, ang, 0);
+        this.dummy.scale.set(s * 1.15, s * 0.78, s * 0.96);
+        this.dummy.updateMatrix();
+        this.bushInst.setMatrixAt(bushN, this.dummy.matrix);
+        const colHex = bushPalette[Math.floor(hash2D(bx * 0.5, bz * 0.5) * bushPalette.length) % bushPalette.length];
+        this.tempColor.setHex(colHex).multiplyScalar(0.85 + hash2D(bz, bx) * 0.28);
+        this.bushInst.setColorAt(bushN, this.tempColor);
+        bushN++;
+      }
+    }
+
+    // 2. Scattered rocky boulders along ridges & wooded slopes
+    for (let i = 0; i < 220 && boulderN < MAX_BOULDERS; i++) {
+      const bx = 18 + hash2D(i * 13.7, 5.1) * (MAP_SIZE - 36);
+      const bz = 18 + hash2D(7.3, i * 19.3) * (MAP_SIZE - 36);
+      const by = this.getHeightAt(bx, bz);
+      if (by < 3.6 && hash2D(bx, bz) < 0.72) continue;
+      if (this.isNearRoad(bx, bz, roads, 5.5) || this.isInsideBuilding(bx, bz, snapshot, 2.5)) continue;
+
+      const s = 0.45 + hash2D(i * 3.1, bz) * 1.05;
+      this.dummy.position.set(bx, by + s * 0.14, bz);
+      this.dummy.rotation.set(hash2D(bx, i) * 0.5, hash2D(bz, i) * 6.28, hash2D(i, bx) * 0.4);
+      this.dummy.scale.set(s * 1.25, s * 0.72, s);
+      this.dummy.updateMatrix();
+      this.boulderInst.setMatrixAt(boulderN++, this.dummy.matrix);
+    }
+
+    // 3. Weathered wooden fences & low stone walls bordering village buildings
+    for (let i = 0; i < snapshot.worldBuildings.length; i++) {
+      const wb = snapshot.worldBuildings[i];
+      const cosR = Math.cos(wb.rotation);
+      const sinR = Math.sin(wb.rotation);
+      const useStone = wb.id % 3 === 0;
+      const side = wb.id % 2 === 0 ? 1 : -1;
+      const halfSpan = wb.width * 0.5 + 3.2;
+      const offZ = side * (wb.depth * 0.5 + 3.2);
+
+      // Build run along back/side edge of building yard
+      const segs = 4;
+      const segLen = (halfSpan * 1.8) / segs;
+      for (let s = 0; s < segs; s++) {
+        const lx = -halfSpan * 0.9 + (s + 0.5) * segLen;
+        const wx = wb.x + lx * cosR - offZ * sinR;
+        const wz = wb.z + lx * sinR + offZ * cosR;
+        if (wx < 10 || wx > MAP_SIZE - 10 || wz < 10 || wz > MAP_SIZE - 10) continue;
+        if (this.isNearRoad(wx, wz, roads, 4.4)) continue;
+        const wy = this.getHeightAt(wx, wz);
+
+        if (useStone && wallN < MAX_STONE_WALLS) {
+          this.dummy.position.set(wx, wy - 0.04, wz);
+          this.dummy.rotation.set(0, wb.rotation, 0);
+          this.dummy.scale.set(segLen * 0.96, 0.85 + hash2D(wx, wz) * 0.3, 1);
+          this.dummy.updateMatrix();
+          this.stoneWallInst.setMatrixAt(wallN++, this.dummy.matrix);
+        } else if (fPostN < MAX_FENCE_POSTS && fRailN < MAX_FENCE_RAILS - 2) {
+          const lx0 = lx - segLen * 0.5;
+          const px = wb.x + lx0 * cosR - offZ * sinR;
+          const pz = wb.z + lx0 * sinR + offZ * cosR;
+          if (!this.isNearRoad(px, pz, roads, 4.2)) {
+            this.dummy.position.set(px, this.getHeightAt(px, pz) - 0.05, pz);
+            this.dummy.rotation.set(0, wb.rotation + (hash2D(px, pz) - 0.5) * 0.08, (hash2D(pz, px) - 0.5) * 0.06);
+            this.dummy.scale.set(1, 1, 1);
+            this.dummy.updateMatrix();
+            this.fencePostInst.setMatrixAt(fPostN++, this.dummy.matrix);
+          }
+          // Twin horizontal fence rails
+          for (const ry of [0.38, 0.78]) {
+            this.dummy.position.set(wx, wy + ry, wz);
+            this.dummy.rotation.set(0, wb.rotation, 0);
+            this.dummy.scale.set(segLen, 1, 1);
+            this.dummy.updateMatrix();
+            this.fenceRailInst.setMatrixAt(fRailN++, this.dummy.matrix);
+          }
+        }
+      }
+    }
+
+    // 4. Roadside wooden telegraph poles + sagging catenary wires along main road polylines
+    const mainPoly = roads[0];
+    if (mainPoly && mainPoly.length >= 2) {
+      let acc = 14;
+      const spacing = 30;
+      let prevPole: { x: number; y: number; z: number; nx: number; nz: number } | null = null;
+
+      for (let i = 0; i < mainPoly.length - 1 && tPoleN < MAX_TELEGRAPH_POLES; i++) {
+        const a = mainPoly[i];
+        const b = mainPoly[i + 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.5) continue;
+        const nx = -dz / len;
+        const nz = dx / len;
+        const yaw = Math.atan2(dx, dz);
+
+        let d = spacing - acc;
+        while (d < len && tPoleN < MAX_TELEGRAPH_POLES) {
+          const t = d / len;
+          const px = a.x + dx * t + nx * 4.8;
+          const pz = a.z + dz * t + nz * 4.8;
+          if (!this.isInsideBuilding(px, pz, snapshot, 1.8) && !this.isNearRoad(px, pz, roads.slice(1), 3.6)) {
+            const py = this.getHeightAt(px, pz);
+            this.dummy.position.set(px, py - 0.15, pz);
+            this.dummy.rotation.set(0, yaw, (hash2D(px, pz) - 0.5) * 0.05);
+            this.dummy.scale.set(1, 1, 1);
+            this.dummy.updateMatrix();
+            this.telegraphPoleInst.setMatrixAt(tPoleN, this.dummy.matrix);
+
+            this.dummy.position.set(px, py + 6.9, pz);
+            this.dummy.rotation.set(0, yaw, 0);
+            this.dummy.scale.set(1, 1, 1);
+            this.dummy.updateMatrix();
+            this.telegraphArmInst.setMatrixAt(tPoleN, this.dummy.matrix);
+            tPoleN++;
+
+            const cur = { x: px, y: py + 6.9, z: pz, nx, nz };
+            if (prevPole && Math.hypot(cur.x - prevPole.x, cur.z - prevPole.z) < 42) {
+              // Dual sagging catenary wires between adjacent telegraph poles
+              for (const wireOff of [-0.78, 0.78]) {
+                const segs = 5;
+                for (let s = 0; s < segs; s++) {
+                  const u0 = s / segs;
+                  const u1 = (s + 1) / segs;
+                  const sag0 = Math.sin(u0 * Math.PI) * 0.95;
+                  const sag1 = Math.sin(u1 * Math.PI) * 0.95;
+                  wireVerts.push(
+                    prevPole.x + prevPole.nx * wireOff + (cur.x + cur.nx * wireOff - (prevPole.x + prevPole.nx * wireOff)) * u0,
+                    prevPole.y + (cur.y - prevPole.y) * u0 - sag0,
+                    prevPole.z + prevPole.nz * wireOff + (cur.z + cur.nz * wireOff - (prevPole.z + prevPole.nz * wireOff)) * u0,
+                    prevPole.x + prevPole.nx * wireOff + (cur.x + cur.nx * wireOff - (prevPole.x + prevPole.nx * wireOff)) * u1,
+                    prevPole.y + (cur.y - prevPole.y) * u1 - sag1,
+                    prevPole.z + prevPole.nz * wireOff + (cur.z + cur.nz * wireOff - (prevPole.z + prevPole.nz * wireOff)) * u1
+                  );
+                }
+              }
+            }
+            prevPole = cur;
+          }
+          d += spacing;
+        }
+        acc = (acc + len) % spacing;
+      }
+    }
+
+    this.bushInst.count = bushN;
+    this.bushInst.instanceMatrix.needsUpdate = true;
+    if (this.bushInst.instanceColor) this.bushInst.instanceColor.needsUpdate = true;
+    this.boulderInst.count = boulderN;
+    this.boulderInst.instanceMatrix.needsUpdate = true;
+    this.fencePostInst.count = fPostN;
+    this.fencePostInst.instanceMatrix.needsUpdate = true;
+    this.fenceRailInst.count = fRailN;
+    this.fenceRailInst.instanceMatrix.needsUpdate = true;
+    this.stoneWallInst.count = wallN;
+    this.stoneWallInst.instanceMatrix.needsUpdate = true;
+    this.telegraphPoleInst.count = tPoleN;
+    this.telegraphPoleInst.instanceMatrix.needsUpdate = true;
+    this.telegraphArmInst.count = tPoleN;
+    this.telegraphArmInst.instanceMatrix.needsUpdate = true;
+
+    if (this.telegraphWireLines) {
+      this.group.remove(this.telegraphWireLines);
+      this.telegraphWireLines.geometry.dispose();
+      (this.telegraphWireLines.material as THREE.Material).dispose();
+      this.telegraphWireLines = null;
+    }
+    if (wireVerts.length > 0) {
+      const wg = new THREE.BufferGeometry();
+      wg.setAttribute('position', new THREE.Float32BufferAttribute(wireVerts, 3));
+      this.telegraphWireLines = new THREE.LineSegments(
+        wg,
+        new THREE.LineBasicMaterial({ color: 0x1c1e20, transparent: true, opacity: 0.72 })
+      );
+      this.group.add(this.telegraphWireLines);
+    }
+  }
+
+  private updateCraters(craters: RenderSnapshot['craters']): void {
+    let n = 0;
+    const start = Math.max(0, craters.length - MAX_CRATERS);
+    for (let i = start; i < craters.length; i++) {
+      const c = craters[i];
+      const y = this.getHeightAt(c.x, c.z) + 0.08;
+      this.dummy.position.set(c.x, y, c.z);
+      this.dummy.rotation.set(0, hash2D(c.x, c.z) * Math.PI * 2, 0);
+      this.dummy.scale.set(c.radius * 1.18, 1, c.radius * 1.18);
+      this.dummy.updateMatrix();
+      this.craterInst.setMatrixAt(n++, this.dummy.matrix);
+    }
+    this.craterInst.count = n;
+    this.craterInst.instanceMatrix.needsUpdate = true;
+  }
+
+  private drawFlagSign(vis: FlagVisual, f: FlagPoint): void {
+    const ctx = vis.signCtx;
+    const cw = vis.signCanvas.width;
+    const ch = vis.signCanvas.height;
+    ctx.clearRect(0, 0, cw, ch);
+
+    const borderCol =
+      f.owner === 'WEST' ? '#3d9eff' : f.owner === 'EAST' ? '#ef4a4a' : '#e8c547';
+    const fillBg =
+      f.owner === 'WEST'
+        ? 'rgba(12, 34, 62, 0.90)'
+        : f.owner === 'EAST'
+          ? 'rgba(64, 16, 16, 0.90)'
+          : 'rgba(16, 20, 22, 0.88)';
+
+    const x = 8;
+    const y = 10;
+    const w = cw - 16;
+    const h = ch - 20;
+    roundRectPath(ctx, x, y, w, h, 16);
+    ctx.fillStyle = fillBg;
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = borderCol;
+    ctx.stroke();
+
+    // Small flag icon badge + uppercase label
+    ctx.fillStyle = borderCol;
+    ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('⚑', x + 20, y + 40);
+
+    ctx.fillStyle = '#f5f2e8';
+    ctx.font = '800 30px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(getFlagSignLabel(f), cw * 0.5 + 14, y + 40);
+
+    // Live capture progress bar inside bottom of billboard
+    const bx = x + 20;
+    const by = y + h - 28;
+    const bw = w - 40;
+    const bh = 14;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(bx, by, bw, bh);
+
+    const p = Math.max(-1, Math.min(1, f.captureProgress));
+    const fillW = Math.abs(p) * bw;
+    if (fillW > 1) {
+      ctx.fillStyle = p >= 0 ? '#3d9eff' : '#ef4a4a';
+      if (p >= 0) {
+        ctx.fillRect(bx, by, fillW, bh);
+      } else {
+        ctx.fillRect(bx + (bw - fillW), by, fillW, bh);
+      }
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(bx, by, bw, bh);
+
+    vis.signTex.needsUpdate = true;
+  }
+
+  private updateFlags(flags: FlagPoint[], fpvActive: boolean): void {
+    for (const f of flags) {
+      let vis = this.flagVisuals.get(f.id);
+      if (!vis) {
+        const group = new THREE.Group();
+        const baseGeo = new THREE.CylinderGeometry(1.1, 1.35, 0.35, 10);
+        const baseMat = new THREE.MeshStandardMaterial({ color: 0x67655e, roughness: 0.9 });
+        const base = new THREE.Mesh(baseGeo, baseMat);
+        base.position.y = 0.17;
+        base.receiveShadow = true;
+        group.add(base);
+
+        const mastGeo = new THREE.CylinderGeometry(0.11, 0.14, 10.5, 8);
+        const mastMat = new THREE.MeshStandardMaterial({ color: 0x454a50, metalness: 0.7, roughness: 0.4 });
+        const mast = new THREE.Mesh(mastGeo, mastMat);
+        mast.position.y = 5.25;
+        mast.castShadow = true;
+        group.add(mast);
+
+        const bannerGeo = new THREE.PlaneGeometry(3.8, 2.1, 4, 1);
+        bannerGeo.translate(1.9, 0, 0);
+        const bannerMat = new THREE.MeshStandardMaterial({
+          color: 0xd9d2c0,
+          side: THREE.DoubleSide,
+          roughness: 0.8,
+        });
+        const banner = new THREE.Mesh(bannerGeo, bannerMat);
+        banner.position.set(0.08, 9.2, 0);
+        group.add(banner);
+
+        const ringGeo = new THREE.RingGeometry(f.radius - 0.55, f.radius, 40);
+        ringGeo.rotateX(-Math.PI / 2);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0xded6be,
+          transparent: true,
+          opacity: 0.55,
+          depthWrite: false,
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.position.y = 0.25;
+        group.add(ring);
+
+        const arcGeo = new THREE.CircleGeometry(f.radius - 0.7, 32);
+        arcGeo.rotateX(-Math.PI / 2);
+        const arcMat = new THREE.MeshBasicMaterial({
+          color: 0x3b8eea,
+          transparent: true,
+          opacity: 0.12,
+          depthWrite: false,
+        });
+        const progressArc = new THREE.Mesh(arcGeo, arcMat);
+        progressArc.position.y = 0.2;
+        group.add(progressArc);
+
+        // Prominent high-DPI 3D floating flag signpost
+        const signCanvas = document.createElement('canvas');
+        signCanvas.width = 512;
+        signCanvas.height = 128;
+        const signCtx = signCanvas.getContext('2d')!;
+        const signTex = new THREE.CanvasTexture(signCanvas);
+        signTex.colorSpace = THREE.SRGBColorSpace;
+        const signSprite = new THREE.Sprite(
+          new THREE.SpriteMaterial({ map: signTex, transparent: true, depthTest: false })
+        );
+        signSprite.position.set(0, 13.0, 0);
+        signSprite.scale.set(12.8, 3.2, 1);
+        signSprite.renderOrder = 11;
+        group.add(signSprite);
+
+        this.flagsGroup.add(group);
+        vis = {
+          group,
+          banner,
+          bannerMat,
+          ringMat,
+          progressArc,
+          signSprite,
+          signCanvas,
+          signCtx,
+          signTex,
+          signSig: '',
+          lastOwner: null,
+        };
+        this.flagVisuals.set(f.id, vis);
+      }
+
+      vis.group.position.set(f.x, f.y, f.z);
+      vis.signSprite.visible = !fpvActive;
+      vis.signSprite.position.y = 12.6 + Math.sin(this.animTime * 1.8 + f.x * 0.05) * 0.22;
+
+      const sig = `${f.owner ?? 'N'}|${Math.round(f.captureProgress * 40)}`;
+      if (vis.signSig !== sig) {
+        vis.signSig = sig;
+        this.drawFlagSign(vis, f);
+      }
+
+      // Animate banner flutter
+      vis.banner.rotation.y = Math.sin(this.animTime * 2.4 + f.x * 0.1) * 0.22 + 0.35;
+      vis.banner.position.y = 6.5 + Math.abs(f.captureProgress) * 2.7;
+
+      const neutralCol = new THREE.Color(0xe8c547);
+      const westCol = new THREE.Color(0x3d9eff);
+      const eastCol = new THREE.Color(0xef4a4a);
+      if (f.captureProgress >= 0) {
+        this.tempColor.copy(neutralCol).lerp(westCol, Math.min(1, f.captureProgress));
+      } else {
+        this.tempColor.copy(neutralCol).lerp(eastCol, Math.min(1, -f.captureProgress));
+      }
+      vis.bannerMat.color.copy(this.tempColor);
+      vis.ringMat.color.copy(this.tempColor);
+
+      const arcMat = vis.progressArc.material as THREE.MeshBasicMaterial;
+      arcMat.color.copy(this.tempColor);
+      arcMat.opacity = 0.08 + Math.abs(f.captureProgress) * 0.14;
+      vis.lastOwner = f.owner;
+    }
+  }
+
+  private buildBaseBuildingMesh(b: BuildingState): BuildingVisual {
+    const group = new THREE.Group();
+    const isWest = b.faction === 'WEST';
+    const factionColor = isWest ? 0x3b8eea : 0xd93e3e;
+    const baseWallColor = isWest ? 0x6f7556 : 0x4d564f;
+    const roofColor = isWest ? 0x565a47 : 0x3a403d;
+
+    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x76746b, roughness: 0.92, flatShading: true });
+    const wallMat = new THREE.MeshStandardMaterial({ color: baseWallColor, roughness: 0.85, flatShading: true });
+    const roofMat = new THREE.MeshStandardMaterial({ color: roofColor, roughness: 0.82, flatShading: true });
+    const facMat = new THREE.MeshStandardMaterial({ color: factionColor, roughness: 0.6 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x26292b, roughness: 0.8 });
+
+    // Concrete foundation pad
+    const pad = new THREE.Mesh(
+      new THREE.CylinderGeometry(b.radius * 0.92, b.radius * 0.98, 0.4, 8),
+      concreteMat
+    );
+    pad.position.y = 0.2;
+    pad.receiveShadow = true;
+    group.add(pad);
+
+    let turret: THREE.Object3D | undefined;
+    let dish: THREE.Object3D | undefined;
+    let beacon: THREE.Mesh | undefined;
+
+    const bodyScale = b.complete ? 1.0 : Math.max(0.22, b.progress);
+    const bodyGroup = new THREE.Group();
+    bodyGroup.scale.set(1, bodyScale, 1);
+
+    if (b.kind === 'HQ') {
+      const main = new THREE.Mesh(new THREE.BoxGeometry(8.2, 3.6, 7.2), wallMat);
+      main.position.y = 2.0;
+      main.castShadow = true;
+      main.receiveShadow = true;
+      bodyGroup.add(main);
+
+      const upper = new THREE.Mesh(new THREE.BoxGeometry(5.6, 1.8, 4.8), roofMat);
+      upper.position.set(-0.6, 4.7, -0.5);
+      upper.castShadow = true;
+      bodyGroup.add(upper);
+
+      // Faction stripe
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(8.35, 0.45, 7.35), facMat);
+      stripe.position.y = 3.2;
+      bodyGroup.add(stripe);
+
+      // Rotating C-RAM Phalanx turret on HQ roof
+      const cram = new THREE.Group();
+      cram.position.set(2.2, 4.1, 1.8);
+      const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.8, 0.8, 8), darkMat);
+      cram.add(ped);
+      const dome = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.48, 0.58, 1.65, 8),
+        new THREE.MeshStandardMaterial({ color: 0xd8d8d2, roughness: 0.45 })
+      );
+      dome.position.y = 1.1;
+      cram.add(dome);
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 1.9, 6), darkMat);
+      barrel.rotation.x = Math.PI / 2 - 0.35;
+      barrel.position.set(0, 0.85, 1.0);
+      cram.add(barrel);
+      bodyGroup.add(cram);
+      turret = cram;
+    } else if (b.kind === 'FOB') {
+      const container = new THREE.Mesh(new THREE.BoxGeometry(6.4, 2.8, 4.2), wallMat);
+      container.position.set(0, 1.6, 0);
+      container.castShadow = true;
+      container.receiveShadow = true;
+      bodyGroup.add(container);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.35, 4.6), roofMat);
+      roof.position.y = 3.1;
+      bodyGroup.add(roof);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.55, 0.35, 4.35), facMat);
+      stripe.position.y = 2.6;
+      bodyGroup.add(stripe);
+      const crateMat = new THREE.MeshStandardMaterial({ color: 0x9b8250, roughness: 0.85 });
+      for (const ox of [-1.6, -0.4, 0.8]) {
+        const crate = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.75, 0.95), crateMat);
+        crate.position.set(ox, 0.65, 3.0);
+        bodyGroup.add(crate);
+      }
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 6.2, 6), darkMat);
+      mast.position.set(-2.6, 3.4, -1.6);
+      bodyGroup.add(mast);
+    } else if (b.kind === 'BARRACKS') {
+      for (const oz of [-1.8, 1.8]) {
+        const tent = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.9, 6.2, 6), wallMat);
+        tent.rotation.z = Math.PI / 2;
+        tent.position.set(0, 1.35, oz);
+        tent.castShadow = true;
+        tent.receiveShadow = true;
+        bodyGroup.add(tent);
+      }
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(6.4, 0.35, 0.6), facMat);
+      bar.position.set(0, 2.75, 0);
+      bodyGroup.add(bar);
+    } else if (b.kind === 'FACTORY') {
+      const hangar = new THREE.Mesh(new THREE.BoxGeometry(9.2, 4.2, 7.6), roofMat);
+      hangar.position.y = 2.3;
+      hangar.castShadow = true;
+      hangar.receiveShadow = true;
+      bodyGroup.add(hangar);
+      const door = new THREE.Mesh(new THREE.BoxGeometry(5.2, 3.1, 0.4), darkMat);
+      door.position.set(0, 1.8, 3.72);
+      bodyGroup.add(door);
+      const hazard = new THREE.Mesh(
+        new THREE.BoxGeometry(5.8, 0.4, 0.5),
+        new THREE.MeshStandardMaterial({ color: 0xd4a42a, roughness: 0.6 })
+      );
+      hazard.position.set(0, 3.55, 3.74);
+      bodyGroup.add(hazard);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(9.3, 0.45, 0.45), facMat);
+      stripe.position.set(0, 3.9, -3.7);
+      bodyGroup.add(stripe);
+    } else if (b.kind === 'RESEARCH') {
+      const lab = new THREE.Mesh(new THREE.BoxGeometry(6.2, 3.0, 5.2), new THREE.MeshStandardMaterial({ color: 0x454e56, roughness: 0.68 }));
+      lab.position.y = 1.7;
+      lab.castShadow = true;
+      lab.receiveShadow = true;
+      bodyGroup.add(lab);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.35, 0.35, 5.35), facMat);
+      stripe.position.y = 2.9;
+      bodyGroup.add(stripe);
+      const dishPivot = new THREE.Group();
+      dishPivot.position.set(0, 3.4, 0);
+      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.32, 1.6, 6), darkMat);
+      stem.position.y = 0.8;
+      dishPivot.add(stem);
+      const dishMesh = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.1, 0.35, 0.75, 10),
+        new THREE.MeshStandardMaterial({ color: 0xcbd2d8, roughness: 0.4, metalness: 0.3 })
+      );
+      dishMesh.position.set(0, 2.0, 0.35);
+      dishMesh.rotation.x = Math.PI * 0.32;
+      dishPivot.add(dishMesh);
+      bodyGroup.add(dishPivot);
+      dish = dishPivot;
+    } else {
+      // MEDIC_TENT with prominent Red Cross
+      const tentBody = new THREE.Mesh(
+        new THREE.BoxGeometry(5.6, 2.4, 4.4),
+        new THREE.MeshStandardMaterial({ color: 0xdcd7c8, roughness: 0.9 })
+      );
+      tentBody.position.y = 1.4;
+      tentBody.castShadow = true;
+      tentBody.receiveShadow = true;
+      bodyGroup.add(tentBody);
+
+      const roofCrossMat = new THREE.MeshStandardMaterial({ map: this.crossTex, roughness: 0.85 });
+      const topPanel = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.3, 3.2), roofCrossMat);
+      topPanel.position.y = 2.75;
+      bodyGroup.add(topPanel);
+
+      const frontCross = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 1.8), roofCrossMat);
+      frontCross.position.set(0, 1.6, 2.25);
+      bodyGroup.add(frontCross);
+      const backCross = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 1.8), roofCrossMat);
+      backCross.position.set(0, 1.6, -2.25);
+      backCross.rotation.y = Math.PI;
+      bodyGroup.add(backCross);
+    }
+
+    group.add(bodyGroup);
+
+    // Cut-off / supply warning beacon
+    const beaconMat = new THREE.MeshBasicMaterial({ color: 0xff9b28 });
+    beacon = new THREE.Mesh(new THREE.SphereGeometry(0.45, 8, 6), beaconMat);
+    beacon.position.set(b.radius * 0.55, 5.2, b.radius * 0.55);
+    beacon.visible = false;
+    group.add(beacon);
+
+    // Compact world HP bar
+    const hpBg = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.4, 0.55),
+      new THREE.MeshBasicMaterial({ color: 0x101315, transparent: true, opacity: 0.72, side: THREE.DoubleSide })
+    );
+    hpBg.position.set(0, 6.2, 0);
+    hpBg.rotation.x = -Math.PI / 4;
+    hpBg.visible = false;
+    const hpFill = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.1, 0.34),
+      new THREE.MeshBasicMaterial({ color: factionColor, side: THREE.DoubleSide })
+    );
+    hpFill.position.z = 0.02;
+    hpBg.add(hpFill);
+    group.add(hpBg);
+
+    return {
+      group,
+      kind: b.kind,
+      faction: b.faction,
+      complete: b.complete,
+      progressBucket: Math.floor(b.progress * 10),
+      connected: b.connectedToDepot,
+      turret,
+      dish,
+      beacon,
+      hpFill,
+    };
+  }
+
+  private drawBuildingSign(vis: BuildingVisual, b: BuildingState): void {
+    const ctx = vis.signCtx;
+    const canvas = vis.signCanvas;
+    const tex = vis.signTex;
+    if (!ctx || !canvas || !tex) return;
+
+    const cw = canvas.width;
+    const ch = canvas.height;
+    ctx.clearRect(0, 0, cw, ch);
+
+    const isWest = b.faction === 'WEST';
+    const accent = !b.complete ? '#f2c94c' : !b.connectedToDepot && b.kind !== 'HQ' ? '#ff9b28' : isWest ? '#3d9eff' : '#ef4a4a';
+    const bg = isWest ? 'rgba(12, 24, 42, 0.86)' : 'rgba(42, 16, 16, 0.86)';
+
+    const x = 8;
+    const y = 10;
+    const w = cw - 16;
+    const h = ch - 20;
+    roundRectPath(ctx, x, y, w, h, 14);
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = accent;
+    ctx.stroke();
+
+    // Crisp left accent bar inside pill
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = accent;
+    ctx.fillRect(x, y, 12, h);
+    ctx.restore();
+
+    const baseLabel = getBuildingSignLabel(b.kind);
+    const label = !b.complete ? `${baseLabel} ${Math.round(b.progress * 100)}%` : baseLabel;
+
+    ctx.fillStyle = b.kind === 'HQ' ? '#ffd866' : '#f0efe6';
+    ctx.font = '800 32px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, cw * 0.5 + 6, y + h * 0.5);
+
+    tex.needsUpdate = true;
+  }
+
+  private updateBuildings(buildings: BuildingState[], playerFaction: BuildingState['faction'], fpvActive: boolean): void {
+    const aliveIds = new Set<number>();
+    for (const b of buildings) {
+      if (!b.alive) continue;
+      aliveIds.add(b.id);
+      let vis = this.buildingVisuals.get(b.id);
+      const bucket = Math.floor(b.progress * 10);
+      if (
+        !vis ||
+        vis.kind !== b.kind ||
+        vis.faction !== b.faction ||
+        vis.complete !== b.complete ||
+        (!b.complete && vis.progressBucket !== bucket)
+      ) {
+        if (vis) {
+          this.buildingsGroup.remove(vis.group);
+          if (vis.signTex) vis.signTex.dispose();
+          if (vis.signSprite) (vis.signSprite.material as THREE.SpriteMaterial).dispose();
+        }
+        vis = this.buildBaseBuildingMesh(b);
+        if (b.faction === playerFaction) {
+          const signCanvas = document.createElement('canvas');
+          signCanvas.width = 320;
+          signCanvas.height = 84;
+          const signCtx = signCanvas.getContext('2d')!;
+          const signTex = new THREE.CanvasTexture(signCanvas);
+          signTex.colorSpace = THREE.SRGBColorSpace;
+          const signSprite = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: signTex, transparent: true, depthTest: false })
+          );
+          signSprite.position.set(0, b.kind === 'HQ' ? 7.9 : b.kind === 'FACTORY' ? 6.8 : 5.9, 0);
+          signSprite.scale.set(8.2, 2.15, 1);
+          signSprite.renderOrder = 10;
+          vis.group.add(signSprite);
+          vis.signSprite = signSprite;
+          vis.signCanvas = signCanvas;
+          vis.signCtx = signCtx;
+          vis.signTex = signTex;
+          vis.signSig = '';
+        }
+        this.buildingVisuals.set(b.id, vis);
+        this.buildingsGroup.add(vis.group);
+      }
+
+      vis.group.position.set(b.x, b.y, b.z);
+      if (vis.signSprite) {
+        vis.signSprite.visible = !fpvActive;
+        const sSig = `${b.complete ? 1 : 0}|${Math.floor(b.progress * 10)}|${b.connectedToDepot ? 1 : 0}`;
+        if (vis.signSig !== sSig) {
+          vis.signSig = sSig;
+          this.drawBuildingSign(vis, b);
+        }
+      }
+      if (vis.turret) {
+        vis.turret.rotation.y = this.animTime * 0.55 + b.id;
+      }
+      if (vis.dish) {
+        vis.dish.rotation.y = this.animTime * 0.9 + b.id * 1.4;
+      }
+      if (vis.beacon) {
+        const showWarn = b.complete && !b.connectedToDepot && b.kind !== 'HQ';
+        vis.beacon.visible = showWarn && Math.sin(this.animTime * 6.0) > 0;
+      }
+      if (vis.hpFill && vis.hpFill.parent) {
+        const ratio = Math.max(0, Math.min(1, b.hp / Math.max(1, b.maxHp)));
+        vis.hpFill.parent.visible = ratio < 0.99 || !b.complete;
+        vis.hpFill.scale.x = Math.max(0.01, b.complete ? ratio : b.progress);
+      }
+    }
+
+    for (const [id, vis] of this.buildingVisuals) {
+      if (!aliveIds.has(id)) {
+        this.buildingsGroup.remove(vis.group);
+        if (vis.signTex) vis.signTex.dispose();
+        if (vis.signSprite) (vis.signSprite.material as THREE.SpriteMaterial).dispose();
+        this.buildingVisuals.delete(id);
+      }
+    }
+  }
+
+  private updateFortifications(forts: FortificationState[]): void {
+    const aliveIds = new Set<number>();
+    let wireN = 0;
+
+    for (const f of forts) {
+      if (!f.alive) continue;
+      if (f.kind === 'BARBED_WIRE') {
+        // Instanced barbed wire coils & X-posts
+        const count = 4;
+        for (let i = 0; i < count && wireN < MAX_WIRE_COILS; i++) {
+          const offset = (i - (count - 1) * 0.5) * 1.3;
+          const wx = f.x + Math.cos(f.rotation) * offset;
+          const wz = f.z - Math.sin(f.rotation) * offset;
+          const wy = this.getHeightAt(wx, wz);
+
+          this.dummy.position.set(wx, wy + 0.44, wz);
+          this.dummy.rotation.set(0, f.rotation, 0);
+          this.dummy.scale.set(1, f.complete ? 1 : Math.max(0.3, f.progress), 1);
+          this.dummy.updateMatrix();
+          this.wireCoilInst.setMatrixAt(wireN, this.dummy.matrix);
+
+          this.dummy.position.set(wx, wy + 0.5, wz);
+          this.dummy.rotation.set(0.3, f.rotation, 0.35);
+          this.dummy.scale.set(1, f.complete ? 1 : 0.4, 1);
+          this.dummy.updateMatrix();
+          this.wirePostInst.setMatrixAt(wireN, this.dummy.matrix);
+          wireN++;
+        }
+        continue;
+      }
+
+      aliveIds.add(f.id);
+      let vis = this.fortVisuals.get(f.id);
+      const hasCharges = f.charges > 0;
+      if (!vis || vis.complete !== f.complete || vis.hasCharges !== hasCharges) {
+        if (vis) this.fortsGroup.remove(vis.group);
+        const group = new THREE.Group();
+        const scaleY = f.complete ? 1 : Math.max(0.35, f.progress);
+        const facColor = f.faction === 'WEST' ? 0x3b8eea : 0xd93e3e;
+
+        if (f.kind === 'MG_NEST') {
+          const berm = new THREE.Mesh(
+            new THREE.CylinderGeometry(1.9, 2.2, 1.0 * scaleY, 10, 1, true),
+            new THREE.MeshStandardMaterial({
+              color: 0xcabca0,
+              map: this.woodSandTex.sandbagMap,
+              bumpMap: this.woodSandTex.sandbagMap,
+              bumpScale: 0.16,
+              side: THREE.DoubleSide,
+              roughness: 0.96,
+            })
+          );
+          berm.position.y = 0.5 * scaleY;
+          berm.castShadow = true;
+          group.add(berm);
+          const gun = new THREE.Mesh(
+            new THREE.BoxGeometry(0.28, 0.25, 1.8),
+            new THREE.MeshStandardMaterial({ color: 0x262a2e, metalness: 0.65, roughness: 0.42 })
+          );
+          gun.position.set(0, 1.05 * scaleY, 0.8);
+          group.add(gun);
+          const tag = new THREE.Mesh(
+            new THREE.BoxGeometry(0.7, 0.16, 0.2),
+            new THREE.MeshBasicMaterial({ color: facColor })
+          );
+          tag.position.set(0, 1.02 * scaleY, -1.7);
+          group.add(tag);
+        } else if (f.kind === 'BUNKER') {
+          const concMat = new THREE.MeshStandardMaterial({
+            color: 0x807d75,
+            map: this.wallTex.plasterMap,
+            bumpMap: this.wallTex.bumpMap,
+            bumpScale: 0.2,
+            roughness: 0.95,
+          });
+          const walls = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.0 * scaleY, 4.2), concMat);
+          walls.position.y = 1.0 * scaleY;
+          walls.castShadow = true;
+          walls.receiveShadow = true;
+          group.add(walls);
+          const slit = new THREE.Mesh(
+            new THREE.BoxGeometry(2.6, 0.42, 0.35),
+            new THREE.MeshBasicMaterial({ color: 0x111315 })
+          );
+          slit.position.set(0, 1.35 * scaleY, 2.05);
+          group.add(slit);
+          const cap = new THREE.Mesh(new THREE.BoxGeometry(5.1, 0.5, 4.7), concMat);
+          cap.position.y = 2.15 * scaleY;
+          cap.castShadow = true;
+          group.add(cap);
+          const stripe = new THREE.Mesh(new THREE.BoxGeometry(4.75, 0.25, 4.35), new THREE.MeshBasicMaterial({ color: facColor }));
+          stripe.position.y = 1.9 * scaleY;
+          group.add(stripe);
+        } else if (f.kind === 'ANTI_FPV_NET') {
+          const poleMat = new THREE.MeshStandardMaterial({ color: 0x4b4236, roughness: 0.88 });
+          const r = f.radius * 0.72;
+          for (const [px, pz] of [
+            [-r, -r],
+            [r, -r],
+            [-r, r],
+            [r, r],
+          ]) {
+            const p = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.11, 3.6 * scaleY, 6), poleMat);
+            p.position.set(px, 1.8 * scaleY, pz);
+            group.add(p);
+          }
+          if (hasCharges) {
+            const canopy = new THREE.Mesh(
+              new THREE.PlaneGeometry(f.radius * 1.55, f.radius * 1.55),
+              new THREE.MeshStandardMaterial({
+                map: this.netTex,
+                color: 0x6f814b,
+                transparent: true,
+                opacity: 0.62,
+                side: THREE.DoubleSide,
+                depthWrite: false,
+              })
+            );
+            canopy.rotation.x = -Math.PI / 2;
+            canopy.position.y = 3.55 * scaleY;
+            group.add(canopy);
+          }
+        }
+
+        vis = { group, kind: f.kind, complete: f.complete, alive: true, hasCharges };
+        this.fortVisuals.set(f.id, vis);
+        this.fortsGroup.add(vis.group);
+      }
+
+      vis.group.position.set(f.x, f.y, f.z);
+      vis.group.rotation.y = f.rotation;
+    }
+
+    this.wireCoilInst.count = wireN;
+    this.wireCoilInst.instanceMatrix.needsUpdate = true;
+    this.wirePostInst.count = wireN;
+    this.wirePostInst.instanceMatrix.needsUpdate = true;
+
+    for (const [id, vis] of this.fortVisuals) {
+      if (!aliveIds.has(id)) {
+        this.fortsGroup.remove(vis.group);
+        this.fortVisuals.delete(id);
+      }
+    }
+  }
+
+  private updateWrecks(wrecks: WreckState[]): void {
+    const aliveIds = new Set<number>();
+    for (const w of wrecks) {
+      aliveIds.add(w.id);
+      let vis = this.wreckVisuals.get(w.id);
+      if (!vis) {
+        const group = new THREE.Group();
+        const scorchMat = new THREE.MeshStandardMaterial({
+          color: 0x262320,
+          roughness: 0.96,
+          metalness: 0.2,
+          flatShading: true,
+        });
+        const rustMat = new THREE.MeshStandardMaterial({
+          color: 0x453022,
+          roughness: 0.92,
+          flatShading: true,
+        });
+        const isBig = w.kind === 'LEOPARD_2A7V' || w.kind === 'T90';
+        const hull = new THREE.Mesh(
+          new THREE.BoxGeometry(isBig ? 3.5 : 2.8, isBig ? 1.25 : 1.15, isBig ? 6.2 : 5.1),
+          scorchMat
+        );
+        hull.position.y = 0.62;
+        hull.castShadow = true;
+        hull.receiveShadow = true;
+        group.add(hull);
+
+        if (w.kind !== 'SUPPLY_LORRY' && w.kind !== 'AMMO_TRUCK') {
+          const turret = new THREE.Mesh(
+            new THREE.BoxGeometry(isBig ? 2.5 : 1.8, 0.85, isBig ? 2.8 : 2.1),
+            rustMat
+          );
+          turret.position.set(0.55, 1.35, -0.35);
+          turret.rotation.set(0.18, 0.72, -0.14);
+          group.add(turret);
+        }
+        vis = { group, x: w.x, y: w.y, z: w.z };
+        this.wreckVisuals.set(w.id, vis);
+        this.wrecksGroup.add(group);
+      }
+      vis.group.position.set(w.x, w.y, w.z);
+      vis.group.rotation.y = w.facing;
+    }
+
+    for (const [id, vis] of this.wreckVisuals) {
+      if (!aliveIds.has(id)) {
+        this.wrecksGroup.remove(vis.group);
+        this.wreckVisuals.delete(id);
+      }
+    }
+  }
+
+  public dispose(): void {
+    for (const sc of this.superChunks) {
+      sc.geo.dispose();
+    }
+    this.terrainMat.dispose();
+    this.roadMat.dispose();
+    this.netTex.dispose();
+    this.crossTex.dispose();
+    for (const vis of this.flagVisuals.values()) {
+      vis.signTex.dispose();
+      (vis.signSprite.material as THREE.SpriteMaterial).dispose();
+    }
+    this.flagVisuals.clear();
+    for (const vis of this.buildingVisuals.values()) {
+      vis.signTex?.dispose();
+      if (vis.signSprite) (vis.signSprite.material as THREE.SpriteMaterial).dispose();
+    }
+    this.buildingVisuals.clear();
+    this.roadMesh?.geometry.dispose();
+    if (this.telegraphWireLines) {
+      this.telegraphWireLines.geometry.dispose();
+      (this.telegraphWireLines.material as THREE.Material).dispose();
+    }
+    const disposedMats = new Set<THREE.Material>();
+    for (const inst of [
+      this.timberInst,
+      this.sandbagInst,
+      this.roofInst,
+      this.netPoleInst,
+      this.netCanopyInst,
+      this.wirePostInst,
+      this.wireCoilInst,
+      this.trunkInst,
+      this.stumpInst,
+      this.foliageClusterInst,
+      this.treeShadowInst,
+      this.bushInst,
+      this.fencePostInst,
+      this.fenceRailInst,
+      this.stoneWallInst,
+      this.boulderInst,
+      this.telegraphPoleInst,
+      this.telegraphArmInst,
+      this.craterInst,
+    ]) {
+      inst.geometry.dispose();
+      const mat = inst.material as THREE.Material;
+      if (!disposedMats.has(mat)) {
+        disposedMats.add(mat);
+        mat.dispose();
+      }
+    }
+  }
+}

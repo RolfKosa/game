@@ -1,0 +1,25 @@
+{
+  "name": "scarpline-mac",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Scarpline — 3D Isometric Modern Trench-Warfare RTS Vertical Slice for macOS Apple Silicon",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:singlefile": "vite build --config vite.singlefile.config.ts",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.180.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.1.0",
+    "vitest": "^3.1.0"
+  }
+}

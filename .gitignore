@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Build & single-file outputs
+dist/
+dist-singlefile/
+Scarpline-Sofortstart.html
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+.DS_Store
+
+# QA & raw asset generation scratch
+qa_screenshots/
+scripts/_raw/
