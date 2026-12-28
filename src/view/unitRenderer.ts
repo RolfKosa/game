@@ -13,20 +13,151 @@ import type {
   VehicleState,
 } from '../sim/types';
 import { ModelLibrary } from './modelLibrary';
-import { createContactShadowTexture } from './textures';
+import {
+  createContactShadowTexture,
+  createFireballAtlasTexture,
+  createMuzzleFlashTexture,
+  createShockwaveTexture,
+  createSmokeAtlasTexture,
+} from './textures';
 
 const MAX_SOLDIERS = 512;
 const MAX_STRETCHERS = 48;
 const MAX_TRACERS = 512;
 const MAX_MUZZLES = 192;
-const MAX_IMPACTS = 128;
-const MAX_SMOKES = 360;
+const MAX_IMPACTS = 192;
+const MAX_SMOKES = 720;
+const MAX_FIRE = 220;
 const MAX_EXPLOSIONS = 96;
 const MAX_ROPE_SEGS = 96;
 const MAX_TRAIL_SEGS = 256;
 const MAX_SELECT_RINGS = 128;
 
 const SOLDIER_SCALE = 1.25;
+const FOG_COLOR_HEX = 0x869498;
+const FOG_DENSITY = 0.0016;
+
+export interface FlashEvent {
+  x: number;
+  y: number;
+  z: number;
+  color: number;
+  intensity: number;
+  distance: number;
+  life: number;
+}
+
+interface BillboardPool {
+  mesh: THREE.InstancedMesh;
+  aVfx: Float32Array;
+  vfxAttr: THREE.InstancedBufferAttribute;
+}
+
+function createBillboardVfxMesh(
+  texture: THREE.Texture,
+  maxCount: number,
+  blending: THREE.Blending,
+  isAtlas: boolean
+): BillboardPool {
+  const geo = new THREE.PlaneGeometry(1, 1);
+  const aVfx = new Float32Array(maxCount * 4);
+  const vfxAttr = new THREE.InstancedBufferAttribute(aVfx, 4);
+  vfxAttr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('aVfx', vfxAttr);
+
+  const isAdditive = blending === THREE.AdditiveBlending;
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTex: { value: texture },
+      uFogColor: { value: new THREE.Color(FOG_COLOR_HEX) },
+      uFogDensity: { value: FOG_DENSITY },
+      uIsAtlas: { value: isAtlas ? 1.0 : 0.0 },
+      uAdditive: { value: isAdditive ? 1.0 : 0.0 },
+    },
+    vertexShader: `
+      attribute vec4 aVfx;
+      varying vec2 vUv;
+      varying float vAlpha;
+      varying float vBoost;
+      varying vec3 vColor;
+      varying float vFogDepth;
+      uniform float uIsAtlas;
+
+      void main() {
+        vec3 camRight = vec3(modelViewMatrix[0][0], modelViewMatrix[1][0], modelViewMatrix[2][0]);
+        vec3 camUp = vec3(modelViewMatrix[0][1], modelViewMatrix[1][1], modelViewMatrix[2][1]);
+        vec3 worldCenter = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        float sx = length(instanceMatrix[0].xyz);
+        float sy = length(instanceMatrix[1].xyz);
+        float c = cos(aVfx.y);
+        float s = sin(aVfx.y);
+        vec2 rot = vec2(position.x * c - position.y * s, position.x * s + position.y * c) * vec2(sx, sy);
+        vec3 worldPos = worldCenter + camRight * rot.x + camUp * rot.y;
+        vec4 mvPosition = viewMatrix * vec4(worldPos, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        vFogDepth = -mvPosition.z;
+
+        if (uIsAtlas > 0.5) {
+          float frame = floor(mod(aVfx.z + 0.01, 4.0));
+          vec2 tile = vec2(mod(frame, 2.0), floor(frame * 0.5));
+          vUv = (uv * 0.48 + 0.01) + tile * 0.5;
+        } else {
+          vUv = uv;
+        }
+
+        vAlpha = aVfx.x;
+        vBoost = aVfx.w;
+        #ifdef USE_INSTANCING_COLOR
+          vColor = instanceColor;
+        #else
+          vColor = vec3(1.0);
+        #endif
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uTex;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+      uniform float uAdditive;
+      varying vec2 vUv;
+      varying float vAlpha;
+      varying float vBoost;
+      varying vec3 vColor;
+      varying float vFogDepth;
+
+      void main() {
+        vec4 tex = texture2D(uTex, vUv);
+        float alpha = tex.a * vAlpha;
+        if (alpha < 0.004) discard;
+        vec3 col = tex.rgb * vColor * (1.0 + vBoost);
+        float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+        fogFactor = clamp(fogFactor, 0.0, 1.0);
+        if (uAdditive > 0.5) {
+          col *= (1.0 - fogFactor);
+        } else {
+          col = mix(col, uFogColor, fogFactor);
+        }
+        gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending,
+  });
+
+  const mesh = new THREE.InstancedMesh(geo, mat, maxCount);
+  // Force Three.js to allocate instanceColor buffer & enable USE_INSTANCING_COLOR from frame 0
+  mesh.setColorAt(0, new THREE.Color(0xffffff));
+  mesh.count = 0;
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = isAdditive ? 9 : 7;
+  return { mesh, aVfx, vfxAttr };
+}
 
 interface VehicleVisual {
   group: THREE.Group;
@@ -69,6 +200,10 @@ interface LocalPuff {
   life: number;
   size: number;
   dark: boolean;
+  dirt?: boolean;
+  roll: number;
+  spin: number;
+  frame: number;
 }
 
 function getSquadSymbol(kind: InfantryUnitKind): string {
@@ -137,15 +272,16 @@ export class UnitRenderer {
   private readonly selectRingInst: THREE.InstancedMesh;
   private readonly downedRingInst: THREE.InstancedMesh;
 
-  // Tracers, muzzle flashes, impacts, smoke, explosions (STRICTLY castShadow = false!)
+  // Tracers, muzzle flashes, impacts, smoke, fireballs, shockwave rings (billboard quads = 2 tris/particle!)
   private readonly tracerInst: THREE.InstancedMesh;
-  private readonly muzzleFlashInst: THREE.InstancedMesh;
-  private readonly impactDirtInst: THREE.InstancedMesh;
+  private readonly muzzlePool: BillboardPool;
+  private readonly impactDirtPool: BillboardPool;
   private readonly impactSparkInst: THREE.InstancedMesh;
-  private readonly smokeInst: THREE.InstancedMesh;
-  private readonly expCoreInst: THREE.InstancedMesh;
-  private readonly expOuterInst: THREE.InstancedMesh;
+  private readonly smokePool: BillboardPool;
+  private readonly firePool: BillboardPool;
   private readonly expRingInst: THREE.InstancedMesh;
+  private readonly expRingAlpha: Float32Array;
+  private readonly expRingAlphaAttr: THREE.InstancedBufferAttribute;
 
   // Drone trails
   private readonly trailGeo: THREE.BufferGeometry;
@@ -161,8 +297,13 @@ export class UnitRenderer {
   private readonly droneVisuals = new Map<number, DroneVisual>();
   private readonly squadBadges = new Map<number, SquadBadge>();
   private readonly localPuffs: LocalPuff[] = [];
+  private readonly flashEvents: FlashEvent[] = [];
 
   private readonly contactShadowTex = createContactShadowTexture();
+  private readonly smokeAtlasTex = createSmokeAtlasTexture();
+  private readonly fireballAtlasTex = createFireballAtlasTexture();
+  private readonly muzzleFlashTex = createMuzzleFlashTexture();
+  private readonly shockwaveTex = createShockwaveTexture();
   private readonly dummy = new THREE.Object3D();
   private readonly tempColor = new THREE.Color();
   private readonly tempVecA = new THREE.Vector3();
@@ -173,6 +314,7 @@ export class UnitRenderer {
   private animTime = 0;
   private shakeStrength = 0;
   private lastExpIds = new Set<number>();
+  private lastMuzzleFlashIds = new Set<number>();
 
   constructor(private readonly getHeightAt: (x: number, z: number) => number = () => 0) {
     this.group.name = 'units-root';
@@ -278,7 +420,7 @@ export class UnitRenderer {
       this.antennaInst,
     ]) {
       inst.count = 0;
-      inst.castShadow = false;
+      inst.castShadow = inst === this.torsoInst;
       inst.receiveShadow = true;
       inst.frustumCulled = false;
       this.group.add(inst);
@@ -378,37 +520,16 @@ export class UnitRenderer {
     this.tracerInst.frustumCulled = false;
     this.group.add(this.tracerInst);
 
-    // Bright orange-yellow muzzle flashes (unshadowed additive starburst octahedron)
-    this.muzzleFlashInst = new THREE.InstancedMesh(
-      new THREE.OctahedronGeometry(0.32, 0),
-      new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.98,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      }),
-      MAX_MUZZLES
-    );
-    this.muzzleFlashInst.count = 0;
-    this.muzzleFlashInst.castShadow = false;
-    this.muzzleFlashInst.receiveShadow = false;
-    this.muzzleFlashInst.frustumCulled = false;
-    this.group.add(this.muzzleFlashInst);
+    // Starburst additive muzzle flashes (2-tri billboard quad)
+    this.muzzlePool = createBillboardVfxMesh(this.muzzleFlashTex, MAX_MUZZLES, THREE.AdditiveBlending, false);
+    this.group.add(this.muzzlePool.mesh);
 
-    // Impact effects: bursting brown-tan earth clouds (DIRT) & golden sparks (SPARK)
-    this.impactDirtInst = new THREE.InstancedMesh(
-      new THREE.DodecahedronGeometry(0.55, 0),
-      new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.82,
-        depthWrite: false,
-      }),
-      MAX_IMPACTS
-    );
+    // Impact effects: soft billowing earth/dust clouds (2-tri billboard atlas) & golden sparks
+    this.impactDirtPool = createBillboardVfxMesh(this.smokeAtlasTex, MAX_IMPACTS, THREE.NormalBlending, true);
+    this.group.add(this.impactDirtPool.mesh);
+
     this.impactSparkInst = new THREE.InstancedMesh(
-      new THREE.OctahedronGeometry(0.38, 0),
+      new THREE.OctahedronGeometry(0.32, 0),
       new THREE.MeshBasicMaterial({
         color: 0xffe066,
         transparent: true,
@@ -418,76 +539,69 @@ export class UnitRenderer {
       }),
       MAX_IMPACTS * 2
     );
-    for (const inst of [this.impactDirtInst, this.impactSparkInst]) {
-      inst.count = 0;
-      inst.castShadow = false;
-      inst.receiveShadow = false;
-      inst.frustumCulled = false;
-      this.group.add(inst);
-    }
+    this.impactSparkInst.count = 0;
+    this.impactSparkInst.castShadow = false;
+    this.impactSparkInst.receiveShadow = false;
+    this.impactSparkInst.frustumCulled = false;
+    this.group.add(this.impactSparkInst);
 
-    // Translucent tactical smoke haze (STRICTLY castShadow = false!)
-    const smokeGeo = new THREE.DodecahedronGeometry(1.0, 1);
-    this.smokeInst = new THREE.InstancedMesh(
-      smokeGeo,
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 1.0,
-        metalness: 0.0,
-        transparent: true,
-        opacity: 0.42,
-        depthWrite: false,
-      }),
-      MAX_SMOKES
-    );
-    this.smokeInst.count = 0;
-    this.smokeInst.castShadow = false;
-    this.smokeInst.receiveShadow = false;
-    this.smokeInst.frustumCulled = false;
-    this.group.add(this.smokeInst);
+    // Volumetric-style soft billowing tactical smoke & soot atlas (2 tris/puff, 90x leaner!)
+    this.smokePool = createBillboardVfxMesh(this.smokeAtlasTex, MAX_SMOKES, THREE.NormalBlending, true);
+    this.group.add(this.smokePool.mesh);
 
-    // Dramatic multi-layer explosions (unshadowed incandescent core + fiery deep orange shell + shockwave ring)
-    this.expCoreInst = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1.0, 1),
-      new THREE.MeshBasicMaterial({
-        color: 0xfff0a8,
-        transparent: true,
-        opacity: 0.96,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      }),
-      MAX_EXPLOSIONS
-    );
-    this.expOuterInst = new THREE.InstancedMesh(
-      new THREE.DodecahedronGeometry(1.0, 1),
-      new THREE.MeshBasicMaterial({
-        color: 0xff4e12,
-        transparent: true,
-        opacity: 0.82,
-        depthWrite: false,
-      }),
-      MAX_EXPLOSIONS
-    );
-    const shockGeo = new THREE.RingGeometry(0.68, 1.0, 28);
+    // Roaring additive fireball & wreck flame tongues (2-tri billboard atlas)
+    this.firePool = createBillboardVfxMesh(this.fireballAtlasTex, MAX_FIRE, THREE.AdditiveBlending, true);
+    this.group.add(this.firePool.mesh);
+
+    // Feathered dusty ground shockwave ripple expanding & fading smoothly by instance alpha
+    const shockGeo = new THREE.PlaneGeometry(2, 2);
     shockGeo.rotateX(-Math.PI / 2);
-    this.expRingInst = new THREE.InstancedMesh(
-      shockGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0xead2a4,
-        transparent: true,
-        opacity: 0.65,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-      MAX_EXPLOSIONS
-    );
-    for (const inst of [this.expCoreInst, this.expOuterInst, this.expRingInst]) {
-      inst.count = 0;
-      inst.castShadow = false;
-      inst.receiveShadow = false;
-      inst.frustumCulled = false;
-      this.group.add(inst);
-    }
+    this.expRingAlpha = new Float32Array(MAX_EXPLOSIONS);
+    this.expRingAlphaAttr = new THREE.InstancedBufferAttribute(this.expRingAlpha, 1);
+    this.expRingAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    shockGeo.setAttribute('aRingAlpha', this.expRingAlphaAttr);
+    const shockMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTex: { value: this.shockwaveTex },
+      },
+      vertexShader: `
+        attribute float aRingAlpha;
+        varying vec2 vUv;
+        varying float vAlpha;
+        void main() {
+          vUv = uv;
+          vAlpha = aRingAlpha;
+          vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uTex;
+        varying vec2 vUv;
+        varying float vAlpha;
+        void main() {
+          vec4 tex = texture2D(uTex, vUv);
+          float a = tex.a * vAlpha;
+          if (a < 0.004) discard;
+          gl_FragColor = vec4(tex.rgb, a);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
+    this.expRingInst = new THREE.InstancedMesh(shockGeo, shockMat, MAX_EXPLOSIONS);
+    this.expRingInst.count = 0;
+    this.expRingInst.castShadow = false;
+    this.expRingInst.receiveShadow = false;
+    this.expRingInst.frustumCulled = false;
+    this.expRingInst.renderOrder = 5;
+    this.group.add(this.expRingInst);
 
     // FPV Drone trails
     this.trailPos = new Float32Array(MAX_TRAIL_SEGS * 6);
@@ -505,6 +619,21 @@ export class UnitRenderer {
 
   public getLoadedModelsCount(): number {
     return this.modelLibrary.getLoadedCount();
+  }
+
+  public getTexturedModelsCount(): number {
+    return this.modelLibrary.getTexturedModelsCount();
+  }
+
+  public setEnvMap(tex: THREE.Texture | null): void {
+    this.modelLibrary.setEnvMap(tex);
+  }
+
+  public consumeFlashEvents(): FlashEvent[] {
+    if (this.flashEvents.length === 0) return [];
+    const copy = this.flashEvents.slice();
+    this.flashEvents.length = 0;
+    return copy;
   }
 
   public consumeShake(): number {
@@ -528,8 +657,8 @@ export class UnitRenderer {
     this.updateBadges(snapshot.squads, activeFpvDroneId !== null);
     this.updateProjectiles(snapshot.projectiles);
     this.updateImpacts(snapshot.impacts);
-    this.updateExplosions(snapshot.explosions);
-    this.updateSmokes(snapshot.smokes, snapshot.wrecks, snapshot.artilleryStrikes, dtSec);
+    const fireN = this.updateExplosions(snapshot.explosions);
+    this.updateSmokes(snapshot.smokes, snapshot.wrecks, snapshot.artilleryStrikes, dtSec, fireN);
   }
 
   private updateSoldiers(
@@ -1258,19 +1387,22 @@ export class UnitRenderer {
       // Damage smoke puffs
       if (hpRatio < 0.5 || v.tracked) {
         vis.smokeAcc += dtSec;
-        if (vis.smokeAcc > 0.22 && this.localPuffs.length < 180) {
+        if (vis.smokeAcc > 0.22 && this.localPuffs.length < 280) {
           vis.smokeAcc = 0;
           this.localPuffs.push({
             x: v.x + (Math.random() - 0.5) * 0.8,
             y: v.y + 1.8,
             z: v.z + (Math.random() - 0.5) * 0.8,
-            vx: (Math.random() - 0.5) * 1.2,
+            vx: 0.45 + (Math.random() - 0.5) * 0.9,
             vy: 2.2 + Math.random() * 1.5,
-            vz: (Math.random() - 0.5) * 1.2,
+            vz: (Math.random() - 0.5) * 0.9,
             age: 0,
-            life: 2.2,
-            size: 0.95,
+            life: 2.8,
+            size: 1.25,
             dark: true,
+            roll: Math.random() * Math.PI * 2,
+            spin: (Math.random() - 0.5) * 0.65,
+            frame: Math.floor(Math.random() * 4),
           });
         }
       }
@@ -1514,10 +1646,27 @@ export class UnitRenderer {
     }
   }
 
+  private writeVfxSlot(
+    pool: BillboardPool,
+    idx: number,
+    alpha: number,
+    roll: number,
+    frame: number,
+    boost: number
+  ): void {
+    const o = idx * 4;
+    pool.aVfx[o] = alpha;
+    pool.aVfx[o + 1] = roll;
+    pool.aVfx[o + 2] = frame;
+    pool.aVfx[o + 3] = boost;
+  }
+
   private updateProjectiles(projectiles: RenderSnapshot['projectiles']): void {
     let n = 0;
     let mN = 0;
-    const zAxis = new THREE.Vector3(0, 0, 1);
+    const seenMuzzle = new Set<number>();
+    const zAxis = this.tempVecA.set(0, 0, 1);
+
     for (let i = 0; i < projectiles.length && n < MAX_TRACERS; i++) {
       const p = projectiles[i];
       const dx = p.x2 - p.x1;
@@ -1549,24 +1698,24 @@ export class UnitRenderer {
       const py = p.y1 + uy * headDist;
       const pz = p.z1 + uz * headDist;
 
-      this.tempVecA.set(px, py, pz);
       this.tempVecB.set(ux, uy, uz).normalize();
+      zAxis.set(0, 0, 1);
       this.tempQuat.setFromUnitVectors(zAxis, this.tempVecB);
 
-      this.dummy.position.copy(this.tempVecA);
+      this.dummy.position.set(px, py, pz);
       this.dummy.quaternion.copy(this.tempQuat);
       const thick =
         p.kind === 'SHELL'
-          ? 4.6
+          ? 4.2
           : p.kind === 'RPG'
-            ? 3.4
+            ? 3.1
             : p.kind === 'AUTOCANNON'
-              ? 3.0
+              ? 2.7
               : p.kind === 'CRAM'
-                ? 2.6
+                ? 2.4
                 : p.kind === 'MG'
-                  ? 2.1
-                  : 1.65;
+                  ? 1.9
+                  : 1.45;
       this.dummy.scale.set(thick, thick, Math.min(len, streakLen));
       this.dummy.updateMatrix();
       this.tracerInst.setMatrixAt(n, this.dummy.matrix);
@@ -1582,50 +1731,73 @@ export class UnitRenderer {
       this.tracerInst.setColorAt(n, this.tempColor);
       n++;
 
-      // RPG trailing smoke puffs along flight path
-      if (p.kind === 'RPG' && this.localPuffs.length < 220 && Math.random() < 0.55) {
+      // RPG soft curling wispy white-grey smoke puffs along flight path
+      if (p.kind === 'RPG' && this.localPuffs.length < 300 && Math.random() < 0.65) {
         this.localPuffs.push({
           x: px - ux * 1.4,
           y: py - uy * 1.4,
           z: pz - uz * 1.4,
-          vx: (Math.random() - 0.5) * 0.7,
-          vy: 0.7 + Math.random() * 0.6,
+          vx: 0.45 + (Math.random() - 0.5) * 0.7,
+          vy: 0.65 + Math.random() * 0.6,
           vz: (Math.random() - 0.5) * 0.7,
           age: 0,
-          life: 1.05,
-          size: 0.72,
+          life: 1.35,
+          size: 0.95,
           dark: false,
+          roll: Math.random() * Math.PI * 2,
+          spin: (Math.random() - 0.5) * 1.2,
+          frame: Math.floor(Math.random() * 4),
         });
       }
 
-      // Bright orange-yellow muzzle flash at active firing origin (ttl > 0.6 * maxTtl)
-      if (p.ttl > maxT * 0.6 && mN < MAX_MUZZLES) {
-        const flashFrac = (p.ttl - maxT * 0.6) / (maxT * 0.4);
+      // Starburst billboard muzzle flash at active firing origin
+      if (p.ttl > maxT * 0.58 && mN < MAX_MUZZLES) {
+        const flashFrac = (p.ttl - maxT * 0.58) / (maxT * 0.42);
         const fScale =
           p.kind === 'SHELL'
-            ? 5.0 * (0.68 + flashFrac * 0.62)
+            ? 5.8 * (0.62 + flashFrac * 0.68)
             : p.kind === 'RPG'
-              ? 3.1 * (0.62 + flashFrac * 0.62)
+              ? 3.8 * (0.6 + flashFrac * 0.6)
               : p.kind === 'AUTOCANNON'
-                ? 2.4 * (0.62 + flashFrac * 0.55)
-                : 1.35 * (0.58 + flashFrac * 0.55);
-        this.dummy.position.set(p.x1 + ux * 0.4, p.y1 + uy * 0.4, p.z1 + uz * 0.4);
-        this.dummy.rotation.set(this.animTime * 19 + i, this.animTime * 27 + p.id, i * 0.7);
-        this.dummy.scale.set(fScale, fScale, fScale * 1.55);
+                ? 2.8 * (0.58 + flashFrac * 0.55)
+                : 1.65 * (0.55 + flashFrac * 0.5);
+        this.dummy.position.set(p.x1 + ux * 0.45, p.y1 + uy * 0.45, p.z1 + uz * 0.45);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(fScale, fScale, 1);
         this.dummy.updateMatrix();
-        this.muzzleFlashInst.setMatrixAt(mN, this.dummy.matrix);
-        this.tempColor.setHex(p.kind === 'SHELL' ? 0xffbf44 : p.kind === 'RPG' ? 0xff7b28 : 0xffe482);
-        this.muzzleFlashInst.setColorAt(mN, this.tempColor);
+        this.muzzlePool.mesh.setMatrixAt(mN, this.dummy.matrix);
+        this.tempColor.setHex(p.kind === 'SHELL' ? 0xffbe48 : p.kind === 'RPG' ? 0xff7b28 : 0xffe48a);
+        this.muzzlePool.mesh.setColorAt(mN, this.tempColor);
+        this.writeVfxSlot(this.muzzlePool, mN, Math.min(1, 0.55 + flashFrac * 0.55), i * 1.7 + p.id, 0, 0.75);
         mN++;
+
+        // Dynamic combat PointLight flash on new heavy cannon / RPG / autocannon shots
+        if (p.kind === 'SHELL' || p.kind === 'RPG' || p.kind === 'AUTOCANNON') {
+          seenMuzzle.add(p.id);
+          if (!this.lastMuzzleFlashIds.has(p.id) && this.flashEvents.length < 6) {
+            this.flashEvents.push({
+              x: p.x1 + ux * 0.6,
+              y: p.y1,
+              z: p.z1 + uz * 0.6,
+              color: p.kind === 'SHELL' ? 0xffb347 : 0xff8a2a,
+              intensity: p.kind === 'SHELL' ? 18 : p.kind === 'RPG' ? 12 : 7,
+              distance: p.kind === 'SHELL' ? 26 : 16,
+              life: p.kind === 'SHELL' ? 0.34 : 0.22,
+            });
+          }
+        }
       }
     }
+    this.lastMuzzleFlashIds = seenMuzzle;
+
     this.tracerInst.count = n;
     this.tracerInst.instanceMatrix.needsUpdate = true;
     if (this.tracerInst.instanceColor) this.tracerInst.instanceColor.needsUpdate = true;
 
-    this.muzzleFlashInst.count = mN;
-    this.muzzleFlashInst.instanceMatrix.needsUpdate = true;
-    if (this.muzzleFlashInst.instanceColor) this.muzzleFlashInst.instanceColor.needsUpdate = true;
+    this.muzzlePool.mesh.count = mN;
+    this.muzzlePool.mesh.instanceMatrix.needsUpdate = true;
+    if (this.muzzlePool.mesh.instanceColor) this.muzzlePool.mesh.instanceColor.needsUpdate = true;
+    this.muzzlePool.vfxAttr.needsUpdate = true;
   }
 
   private updateImpacts(impacts: ImpactEvent[]): void {
@@ -1641,69 +1813,93 @@ export class UnitRenderer {
       if (imp.kind === 'SPARK') {
         if (sparkN <= MAX_IMPACTS * 2 - 2) {
           // Twin intersecting bright golden metallic spark flashes on armor hits
-          const s = (0.75 + frac * 1.95) * (0.45 + inv * 0.75);
+          const s = (0.7 + frac * 1.8) * (0.45 + inv * 0.72);
           this.dummy.position.set(imp.x, imp.y + 0.3 + frac * 0.8, imp.z);
           this.dummy.rotation.set(frac * 3.1 + imp.id, frac * 4.7, imp.id * 0.9);
-          this.dummy.scale.set(s, s * 0.42, s * 2.1);
+          this.dummy.scale.set(s, s * 0.38, s * 1.9);
           this.dummy.updateMatrix();
           this.impactSparkInst.setMatrixAt(sparkN++, this.dummy.matrix);
 
           this.dummy.rotation.set(frac * 2.3, imp.id * 1.7 + 1.2, frac * 3.4);
-          this.dummy.scale.set(s * 1.8, s * 0.35, s * 0.8);
+          this.dummy.scale.set(s * 1.65, s * 0.32, s * 0.72);
           this.dummy.updateMatrix();
           this.impactSparkInst.setMatrixAt(sparkN++, this.dummy.matrix);
         }
       } else if (dirtN < MAX_IMPACTS) {
-        // Bursting brown-tan earth cloud (or subtle crimson puff on BLOOD)
-        const s = (0.7 + frac * 2.35) * (0.5 + inv * 0.7);
-        this.dummy.position.set(imp.x, imp.y + 0.25 + frac * 2.15, imp.z);
-        this.dummy.rotation.set(frac * 1.4, imp.id * 0.8, frac * 0.9);
-        this.dummy.scale.set(s, s * 1.15, s);
+        // Soft billowing brown-tan earth spray plume (or subtle crimson mist on BLOOD)
+        const s = 1.6 + frac * 3.4;
+        const alpha = (imp.kind === 'BLOOD' ? 0.58 : 0.72) * Math.min(1, frac * 5.0) * Math.pow(inv, 0.85);
+        this.dummy.position.set(imp.x, imp.y + 0.45 + frac * 2.1, imp.z);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(s, s * 0.95, 1);
         this.dummy.updateMatrix();
-        this.impactDirtInst.setMatrixAt(dirtN, this.dummy.matrix);
+        this.impactDirtPool.mesh.setMatrixAt(dirtN, this.dummy.matrix);
         if (imp.kind === 'BLOOD') {
-          this.tempColor.setHex(0x8e2424);
+          this.tempColor.setHex(0x8a2424);
         } else {
-          this.tempColor.setHex(imp.id % 2 === 0 ? 0x997952 : 0x745839);
+          this.tempColor.setHex(imp.id % 2 === 0 ? 0x7e6445 : 0x5c462e);
         }
-        this.impactDirtInst.setColorAt(dirtN, this.tempColor);
+        this.impactDirtPool.mesh.setColorAt(dirtN, this.tempColor);
+        this.writeVfxSlot(this.impactDirtPool, dirtN, alpha, imp.id * 1.9 + frac * 0.8, imp.id % 4, 0.0);
         dirtN++;
       }
     }
 
-    this.impactDirtInst.count = dirtN;
-    this.impactDirtInst.instanceMatrix.needsUpdate = true;
-    if (this.impactDirtInst.instanceColor) this.impactDirtInst.instanceColor.needsUpdate = true;
+    this.impactDirtPool.mesh.count = dirtN;
+    this.impactDirtPool.mesh.instanceMatrix.needsUpdate = true;
+    if (this.impactDirtPool.mesh.instanceColor) this.impactDirtPool.mesh.instanceColor.needsUpdate = true;
+    this.impactDirtPool.vfxAttr.needsUpdate = true;
 
     this.impactSparkInst.count = sparkN;
     this.impactSparkInst.instanceMatrix.needsUpdate = true;
   }
 
-  private updateExplosions(explosions: ExplosionEvent[]): void {
-    let n = 0;
+  private updateExplosions(explosions: ExplosionEvent[]): number {
+    let ringN = 0;
+    let fireN = 0;
     const seen = new Set<number>();
-    for (let i = 0; i < explosions.length && n < MAX_EXPLOSIONS; i++) {
+
+    for (let i = 0; i < explosions.length && ringN < MAX_EXPLOSIONS; i++) {
       const e = explosions[i];
       seen.add(e.id);
+      const heavy = e.kind === 'SHELL' || e.kind === 'VEHICLE' || e.kind === 'FPV' || e.kind === 'COLLAPSE';
+
       if (!this.lastExpIds.has(e.id)) {
-        const heavy = e.kind === 'SHELL' || e.kind === 'VEHICLE' || e.kind === 'FPV' || e.kind === 'COLLAPSE';
         const amp = heavy ? 0.86 : 0.28;
         this.shakeStrength = Math.min(1.35, this.shakeStrength + amp);
 
-        // Spawn thick dramatic dark soot/dirt blast plumes lingering above impact
-        const puffCount = heavy ? 6 : 3;
-        for (let k = 0; k < puffCount && this.localPuffs.length < 220; k++) {
+        // Trigger warm orange dynamic PointLight illumination on nearby terrain, smoke & units
+        this.flashEvents.push({
+          x: e.x,
+          y: e.y + 1.0,
+          z: e.z,
+          color: 0xff9a38,
+          intensity: heavy ? 32 : 16,
+          distance: heavy ? Math.max(28, e.radius * 5.2) : 18,
+          life: heavy ? 0.52 : 0.28,
+        });
+
+        // Layered churning dark soot + brown earth-dust blast billows lingering above impact
+        const puffCount = heavy ? 10 : 5;
+        for (let k = 0; k < puffCount && this.localPuffs.length < 340; k++) {
+          const ang = (k / puffCount) * Math.PI * 2 + Math.random() * 0.5;
+          const isEarth = k % 3 === 0;
+          const spd = (heavy ? 1.8 : 1.0) + Math.random() * (heavy ? 2.6 : 1.4);
           this.localPuffs.push({
-            x: e.x + (Math.random() - 0.5) * e.radius * 0.65,
-            y: e.y + 0.6 + Math.random() * 1.1,
-            z: e.z + (Math.random() - 0.5) * e.radius * 0.65,
-            vx: (Math.random() - 0.5) * (heavy ? 3.2 : 1.8),
-            vy: (heavy ? 3.4 : 2.0) + Math.random() * 2.2,
-            vz: (Math.random() - 0.5) * (heavy ? 3.2 : 1.8),
+            x: e.x + Math.cos(ang) * e.radius * (0.2 + Math.random() * 0.45),
+            y: e.y + 0.55 + Math.random() * 1.4,
+            z: e.z + Math.sin(ang) * e.radius * (0.2 + Math.random() * 0.45),
+            vx: 0.65 + Math.cos(ang) * spd,
+            vy: (heavy ? 2.6 : 1.6) + Math.random() * (heavy ? 2.8 : 1.5),
+            vz: Math.sin(ang) * spd,
             age: 0,
-            life: heavy ? 4.4 + Math.random() * 1.6 : 2.3 + Math.random() * 0.9,
-            size: heavy ? e.radius * 0.65 + 1.05 : 1.05,
-            dark: true,
+            life: heavy ? 4.8 + Math.random() * 2.2 : 2.6 + Math.random() * 1.1,
+            size: heavy ? e.radius * 0.72 + 1.8 + Math.random() * 1.1 : 1.55 + Math.random() * 0.6,
+            dark: !isEarth,
+            dirt: isEarth,
+            roll: Math.random() * Math.PI * 2,
+            spin: (Math.random() - 0.5) * 0.7,
+            frame: Math.floor(Math.random() * 4),
           });
         }
       }
@@ -1712,115 +1908,186 @@ export class UnitRenderer {
       const p = Math.max(0, Math.min(1, 1 - e.ttl / life));
       const inv = 1 - p;
 
-      const coreScale = Math.max(0.08, e.radius * (0.36 + p * 0.72) * inv * 1.55);
-      const outerScale = Math.max(0.08, e.radius * (0.56 + p * 1.25) * (inv + 0.22));
-      const ringScale = Math.max(0.15, e.radius * (0.65 + p * 2.35));
+      // Multi-layered roaring additive fireball billboards
+      const coreAlpha = Math.pow(inv, 1.35) * 1.05;
+      if (fireN < MAX_FIRE && coreAlpha > 0.02) {
+        const coreSz = Math.max(0.8, e.radius * (1.2 + p * 1.9));
+        this.dummy.position.set(e.x, e.y + 1.1 + p * 2.2, e.z);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(coreSz, coreSz, 1);
+        this.dummy.updateMatrix();
+        this.firePool.mesh.setMatrixAt(fireN, this.dummy.matrix);
+        this.tempColor.setHex(p < 0.25 ? 0xfff0c4 : 0xffb252);
+        this.firePool.mesh.setColorAt(fireN, this.tempColor);
+        this.writeVfxSlot(this.firePool, fireN, coreAlpha, p * 0.9 + e.id, e.id % 4, Math.max(0, 1.2 * (1 - p * 2.2)));
+        fireN++;
+      }
 
-      this.dummy.position.set(e.x, e.y + 0.8 + p * 1.6, e.z);
-      this.dummy.rotation.set(p * 2.1, p * 2.5, 0);
-      this.dummy.scale.set(coreScale, coreScale * 0.95, coreScale);
-      this.dummy.updateMatrix();
-      this.expCoreInst.setMatrixAt(n, this.dummy.matrix);
+      const lobes = heavy ? 4 : 2;
+      for (let k = 0; k < lobes && fireN < MAX_FIRE; k++) {
+        const lAlpha = Math.pow(Math.max(0, 1 - p * 1.12), 1.45) * 0.85;
+        if (lAlpha <= 0.02) continue;
+        const ang = (k / lobes) * Math.PI * 2 + e.id * 1.3;
+        const dist = e.radius * (0.28 + p * 0.72);
+        const lSz = e.radius * (0.95 + p * 1.65) * (0.85 + (k % 2) * 0.28);
+        this.dummy.position.set(
+          e.x + Math.cos(ang) * dist,
+          e.y + 0.9 + p * (2.2 + k * 0.45),
+          e.z + Math.sin(ang) * dist
+        );
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(lSz, lSz, 1);
+        this.dummy.updateMatrix();
+        this.firePool.mesh.setMatrixAt(fireN, this.dummy.matrix);
+        this.tempColor.setHex(k % 2 === 0 ? 0xff7b28 : 0xff4612);
+        this.firePool.mesh.setColorAt(fireN, this.tempColor);
+        this.writeVfxSlot(this.firePool, fireN, lAlpha, ang + p * 1.2, (e.id + k) % 4, 0.35 * inv);
+        fireN++;
+      }
 
-      this.dummy.position.set(e.x, e.y + 1.2 + p * 2.8, e.z);
-      this.dummy.scale.set(outerScale, outerScale * 0.88, outerScale);
-      this.dummy.updateMatrix();
-      this.expOuterInst.setMatrixAt(n, this.dummy.matrix);
-
-      this.dummy.position.set(e.x, e.y + 0.3, e.z);
-      this.dummy.rotation.set(0, 0, 0);
+      // Feathered dusty ground shockwave ripple expanding & fading smoothly
+      const ringScale = Math.max(0.5, e.radius * (0.65 + p * 2.55));
+      this.dummy.position.set(e.x, e.y + 0.26, e.z);
+      this.dummy.rotation.set(0, e.id * 0.7, 0);
       this.dummy.scale.set(ringScale, 1, ringScale);
       this.dummy.updateMatrix();
-      this.expRingInst.setMatrixAt(n, this.dummy.matrix);
-      n++;
+      this.expRingInst.setMatrixAt(ringN, this.dummy.matrix);
+      this.expRingAlpha[ringN] = Math.min(1, p * 6.0) * Math.pow(inv, 1.3) * 0.78;
+      ringN++;
     }
     this.lastExpIds = seen;
 
-    this.expCoreInst.count = n;
-    this.expOuterInst.count = n;
-    this.expRingInst.count = n;
-    this.expCoreInst.instanceMatrix.needsUpdate = true;
-    this.expOuterInst.instanceMatrix.needsUpdate = true;
+    this.expRingInst.count = ringN;
     this.expRingInst.instanceMatrix.needsUpdate = true;
+    this.expRingAlphaAttr.needsUpdate = true;
+    return fireN;
   }
 
   private updateSmokes(
     smokes: SmokeCloud[],
     wrecks: RenderSnapshot['wrecks'],
     artilleryStrikes: RenderSnapshot['artilleryStrikes'],
-    dtSec: number
+    dtSec: number,
+    startFireN: number
   ): void {
     let n = 0;
+    let fireN = startFireN;
 
-    // Gritty heavy dark wreck smoke plumes
-    for (let i = 0; i < wrecks.length && this.localPuffs.length < 180; i++) {
-      if (Math.random() < dtSec * 2.4) {
-        const w = wrecks[i];
+    // Burning wrecks: continuous dark diesel-black soot column + flickering base flame tongues
+    for (let i = 0; i < wrecks.length; i++) {
+      const w = wrecks[i];
+      if (this.localPuffs.length < 300 && Math.random() < dtSec * 3.8) {
         this.localPuffs.push({
-          x: w.x + (Math.random() - 0.5) * 0.9,
+          x: w.x + (Math.random() - 0.5) * 1.1,
           y: w.y + 1.35,
-          z: w.z + (Math.random() - 0.5) * 0.9,
-          vx: (Math.random() - 0.5) * 1.1 + 0.35,
-          vy: 2.1 + Math.random() * 1.3,
-          vz: (Math.random() - 0.5) * 1.1,
+          z: w.z + (Math.random() - 0.5) * 1.1,
+          vx: 0.65 + (Math.random() - 0.5) * 0.85,
+          vy: 2.3 + Math.random() * 1.4,
+          vz: (Math.random() - 0.5) * 0.85,
           age: 0,
-          life: 3.6,
-          size: 1.15,
+          life: 4.2 + Math.random() * 1.2,
+          size: 1.85 + Math.random() * 0.55,
           dark: true,
+          roll: Math.random() * Math.PI * 2,
+          spin: (Math.random() - 0.5) * 0.55,
+          frame: Math.floor(Math.random() * 4),
         });
+      }
+      if (fireN < MAX_FIRE) {
+        const flicker = 0.75 + Math.sin(this.animTime * 11 + w.id * 2.7) * 0.25;
+        const fSz = 1.65 * flicker;
+        this.dummy.position.set(w.x + Math.sin(this.animTime * 5 + w.id) * 0.2, w.y + 1.15, w.z);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(fSz, fSz * 1.25, 1);
+        this.dummy.updateMatrix();
+        this.firePool.mesh.setMatrixAt(fireN, this.dummy.matrix);
+        this.tempColor.setHex(0xff7824);
+        this.firePool.mesh.setColorAt(fireN, this.tempColor);
+        this.writeVfxSlot(this.firePool, fireN, 0.52 * flicker, Math.sin(this.animTime * 3 + w.id) * 0.3, Math.floor(this.animTime * 6 + w.id) % 4, 0.25);
+        fireN++;
       }
     }
 
-    // Translucent flattened tactical smoke clouds + compact warm-orange artillery marker smoke
-    for (let i = 0; i < smokes.length && n < MAX_SMOKES - 4; i++) {
+    // Commit shared firePool
+    this.firePool.mesh.count = fireN;
+    this.firePool.mesh.instanceMatrix.needsUpdate = true;
+    if (this.firePool.mesh.instanceColor) this.firePool.mesh.instanceColor.needsUpdate = true;
+    this.firePool.vfxAttr.needsUpdate = true;
+
+    // Volumetric-style soft billowing tactical screening smoke + swirling artillery orange flare smoke
+    for (let i = 0; i < smokes.length && n < MAX_SMOKES - 9; i++) {
       const s = smokes[i];
-      const fade = Math.min(1, s.ttl / Math.max(0.5, s.maxTtl * 0.28));
-      const grow = Math.min(1, (s.maxTtl - s.ttl) / 1.4);
-      const r = s.radius * (0.48 + grow * 0.52) * (0.45 + fade * 0.55);
+      const elapsed = Math.max(0, s.maxTtl - s.ttl);
+      const fadeIn = Math.min(1, elapsed / 1.2);
+      const fadeOut = Math.min(1, s.ttl / Math.max(0.8, s.maxTtl * 0.3));
+      const lifeAlpha = fadeIn * fadeOut;
+      const r = s.radius * (0.58 + fadeIn * 0.48) * (0.68 + fadeOut * 0.32);
 
       const isTargetMarker = artilleryStrikes.some(
-        (st) => Math.hypot(st.x - s.x, st.z - s.z) <= 2.5
+        (st) => Math.hypot(st.x - s.x, st.z - s.z) <= 2.8
       );
 
-      for (let k = 0; k < 4; k++) {
-        const ang = (k / 4) * Math.PI * 2 + this.animTime * (isTargetMarker ? 0.45 : 0.14) + s.id;
+      const puffs = 9;
+      for (let k = 0; k < puffs && n < MAX_SMOKES; k++) {
         if (isTargetMarker) {
-          // Compact warm-orange wispy flare smoke marking artillery target center
-          const drift = (k + 0.5) * 0.42;
-          const ox = Math.cos(ang) * drift * 0.65;
-          const oz = Math.sin(ang) * drift * 0.65;
-          const oy = 0.45 + k * 0.95 + Math.sin(this.animTime * 2.6 + k) * 0.18;
-          const flareScale = Math.max(0.55, r * (0.34 - k * 0.035));
-          this.dummy.position.set(s.x + ox, s.y + oy, s.z + oz);
-          this.dummy.rotation.set(ang * 0.5, ang, k * 0.4);
-          this.dummy.scale.set(flareScale, flareScale * 0.62, flareScale);
+          // Swirling rising vibrant burnt-orange flare smoke stream drifting in wind
+          const frac = k / (puffs - 1);
+          const swirl = this.animTime * 1.4 + k * 0.95 + s.id;
+          const windX = frac * 3.8 + Math.cos(swirl) * (0.28 + frac * 0.65);
+          const windZ = Math.sin(swirl) * (0.28 + frac * 0.65);
+          const oy = 0.55 + frac * 6.8 + Math.sin(this.animTime * 2.4 + k) * 0.2;
+          const flareSz = Math.max(1.2, (1.45 + frac * 2.65) * (0.65 + fadeOut * 0.35));
+          this.dummy.position.set(s.x + windX, s.y + oy, s.z + windZ);
+          this.dummy.rotation.set(0, 0, 0);
+          this.dummy.scale.set(flareSz, flareSz * 0.95, 1);
           this.dummy.updateMatrix();
-          this.smokeInst.setMatrixAt(n, this.dummy.matrix);
-          const bright = 1.0 - k * 0.08;
-          this.tempColor.setRGB(0.95 * bright, 0.42 * bright, 0.12 * bright);
-          this.smokeInst.setColorAt(n, this.tempColor);
+          this.smokePool.mesh.setMatrixAt(n, this.dummy.matrix);
+          const warm = 1.0 - frac * 0.22;
+          this.tempColor.setRGB(0.95 * warm, 0.36 * warm + frac * 0.08, 0.09 + frac * 0.06);
+          this.smokePool.mesh.setColorAt(n, this.tempColor);
+          const a = (0.72 * (1 - frac * 0.58)) * lifeAlpha;
+          this.writeVfxSlot(this.smokePool, n, a, swirl * 0.35, (s.id + k) % 4, 0.22 * (1 - frac));
           n++;
         } else {
-          // Muted grey-olive flattened tactical screening haze (keeps units/streets legible)
-          const off = k === 0 ? 0 : r * 0.34;
-          const sx = s.x + Math.cos(ang) * off;
-          const sz = s.z + Math.sin(ang) * off;
-          const sy = s.y + (k === 0 ? r * 0.24 : r * 0.16 + (k % 2) * 0.2);
+          // Soft billowing tactical screening cloud: dense lower base + warm sunlit upper billows
+          const isUpper = k >= 6;
+          const ringAng = (k / 6) * Math.PI * 2 + this.animTime * 0.08 + s.id * 1.1;
+          const drift = isUpper ? r * 0.26 : k === 0 ? 0 : r * 0.42;
+          const windOffX = 0.45 * Math.sin(this.animTime * 0.25 + k + s.id) + (isUpper ? 0.6 : 0);
+          const sx = s.x + Math.cos(ringAng) * drift + windOffX;
+          const sz = s.z + Math.sin(ringAng) * drift;
+          const sy = s.y + (isUpper ? r * 0.52 + (k - 6) * 0.35 : r * 0.22 + (k % 2) * 0.24);
+          const puffSz = isUpper ? r * 1.08 : r * (k === 0 ? 1.25 : 0.96);
+
           this.dummy.position.set(sx, sy, sz);
-          this.dummy.rotation.set(ang * 0.5, ang, k * 0.4);
-          const puffScale = k === 0 ? r * 0.48 : r * 0.42;
-          this.dummy.scale.set(puffScale, puffScale * 0.48, puffScale);
+          this.dummy.rotation.set(0, 0, 0);
+          this.dummy.scale.set(puffSz, puffSz * 0.86, 1);
           this.dummy.updateMatrix();
-          this.smokeInst.setMatrixAt(n, this.dummy.matrix);
-          const shade = k === 0 ? 0.46 : 0.52 - (k % 2) * 0.04;
-          this.tempColor.setRGB(shade, shade * 0.99, shade * 0.93);
-          this.smokeInst.setColorAt(n, this.tempColor);
+          this.smokePool.mesh.setMatrixAt(n, this.dummy.matrix);
+
+          if (isUpper) {
+            // Subtle warm overcast-sunbreak upper rim tint
+            this.tempColor.setRGB(0.68, 0.66, 0.61);
+          } else {
+            const shade = k % 2 === 0 ? 0.54 : 0.48;
+            this.tempColor.setRGB(shade, shade * 0.99, shade * 0.94);
+          }
+          this.smokePool.mesh.setColorAt(n, this.tempColor);
+          const a = (isUpper ? 0.32 : 0.38) * lifeAlpha;
+          this.writeVfxSlot(
+            this.smokePool,
+            n,
+            a,
+            k * 1.4 + this.animTime * (k % 2 === 0 ? 0.08 : -0.07),
+            (s.id + k) % 4,
+            0.0
+          );
           n++;
         }
       }
     }
 
-    // Advance & render local damage/explosion/wreck soot smoke puffs
+    // Advance & render local damage/explosion/wreck/RPG soot & dust billows with wind drift & spin
     for (let i = this.localPuffs.length - 1; i >= 0; i--) {
       const p = this.localPuffs[i];
       p.age += dtSec;
@@ -1828,27 +2095,47 @@ export class UnitRenderer {
         this.localPuffs.splice(i, 1);
         continue;
       }
+      // Subtle buoyancy + gentle wind advection
       p.x += p.vx * dtSec;
       p.y += p.vy * dtSec;
       p.z += p.vz * dtSec;
+      p.vx += (0.65 - p.vx) * Math.min(1, dtSec * 0.85);
+      p.vz *= Math.max(0, 1 - dtSec * 0.65);
+      p.vy *= Math.max(0.55, 1 - dtSec * 0.22);
+      p.roll += p.spin * dtSec;
+
       if (n < MAX_SMOKES) {
         const frac = p.age / p.life;
-        const sc = p.size * (0.52 + frac * 1.2) * (1 - frac * 0.42);
+        const fadeIn = Math.min(1, frac / 0.14);
+        const fadeOut = Math.pow(Math.max(0, 1 - frac), 1.15);
+        const sc = p.size * (0.58 + frac * 1.48);
+
         this.dummy.position.set(p.x, p.y, p.z);
-        this.dummy.rotation.set(frac, frac * 1.5, 0);
-        this.dummy.scale.set(sc, sc * 0.62, sc);
+        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.scale.set(sc, sc * 0.92, 1);
         this.dummy.updateMatrix();
-        this.smokeInst.setMatrixAt(n, this.dummy.matrix);
-        const v = p.dark ? 0.14 + frac * 0.16 : 0.50;
-        this.tempColor.setRGB(v, v * 0.96, v * 0.90);
-        this.smokeInst.setColorAt(n, this.tempColor);
+        this.smokePool.mesh.setMatrixAt(n, this.dummy.matrix);
+
+        if (p.dirt) {
+          const v = 0.44 - frac * 0.08;
+          this.tempColor.setRGB(v * 1.12, v * 0.92, v * 0.72);
+        } else if (p.dark) {
+          const v = 0.11 + frac * 0.18;
+          this.tempColor.setRGB(v, v * 0.96, v * 0.92);
+        } else {
+          this.tempColor.setRGB(0.62, 0.62, 0.59);
+        }
+        this.smokePool.mesh.setColorAt(n, this.tempColor);
+        const baseA = p.dark ? 0.66 : p.dirt ? 0.56 : 0.42;
+        this.writeVfxSlot(this.smokePool, n, baseA * fadeIn * fadeOut, p.roll, p.frame, 0.0);
         n++;
       }
     }
 
-    this.smokeInst.count = n;
-    this.smokeInst.instanceMatrix.needsUpdate = true;
-    if (this.smokeInst.instanceColor) this.smokeInst.instanceColor.needsUpdate = true;
+    this.smokePool.mesh.count = n;
+    this.smokePool.mesh.instanceMatrix.needsUpdate = true;
+    if (this.smokePool.mesh.instanceColor) this.smokePool.mesh.instanceColor.needsUpdate = true;
+    this.smokePool.vfxAttr.needsUpdate = true;
 
     void this.upVec;
     void ((): Faction => 'WEST');
@@ -1872,12 +2159,11 @@ export class UnitRenderer {
       this.selectRingInst,
       this.downedRingInst,
       this.tracerInst,
-      this.muzzleFlashInst,
-      this.impactDirtInst,
+      this.muzzlePool.mesh,
+      this.impactDirtPool.mesh,
       this.impactSparkInst,
-      this.smokeInst,
-      this.expCoreInst,
-      this.expOuterInst,
+      this.smokePool.mesh,
+      this.firePool.mesh,
       this.expRingInst,
     ];
     for (const inst of insts) {

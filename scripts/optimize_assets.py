@@ -10,8 +10,9 @@ import json
 import os
 import struct
 import sys
+import math
 from pathlib import Path
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter, ImageStat
 
 ROOT = str(Path(__file__).resolve().parent.parent)
 RAW_TEX = os.path.join(ROOT, "scripts/_raw/textures")
@@ -26,25 +27,103 @@ for d in (OUT_TEX, OUT_PORT, OUT_MOD):
     os.makedirs(d, exist_ok=True)
 
 
+def equalize_illumination(img: Image.Image, strength: float = 0.72, radius: int = 48) -> Image.Image:
+    """High-pass illumination flattening so macro shadows/bright spots don't betray tiling."""
+    blurred = img.filter(ImageFilter.GaussianBlur(radius=radius))
+    mean = ImageStat.Stat(img).mean
+    src_px = img.load()
+    blr_px = blurred.load()
+    out = Image.new("RGB", img.size)
+    out_px = out.load()
+    w, h = img.size
+    m0, m1, m2 = mean[0], mean[1], mean[2]
+    for y in range(h):
+        for x in range(w):
+            sr, sg, sb = src_px[x, y]
+            br, bg, bb = blr_px[x, y]
+            r = int(max(0, min(255, sr - strength * (br - m0))))
+            g = int(max(0, min(255, sg - strength * (bg - m1))))
+            b = int(max(0, min(255, sb - strength * (bb - m2))))
+            out_px[x, y] = (r, g, b)
+    return out
+
+
+def _blend_axis_vp(img: Image.Image, axis: str, band_inner: float = 0.25, band_outer: float = 0.45) -> Image.Image:
+    """Exact 1D seamless wrap along 'x' or 'y' with variance-preserving contrast in the blend band.
+    The original edge sits at index 0/N (mask=0 -> pure shifted), and the shifted seam sits at N/2
+    (mask=1 -> pure original), so zero hard seams can ever remain anywhere on the tile."""
+    w, h = img.size
+    shifted = ImageChops.offset(img, w // 2 if axis == "x" else 0, h // 2 if axis == "y" else 0)
+    mean = ImageStat.Stat(img).mean
+    m0, m1, m2 = mean[0], mean[1], mean[2]
+    src_px = img.load()
+    sh_px = shifted.load()
+    out = Image.new("RGB", (w, h))
+    out_px = out.load()
+
+    n = w if axis == "x" else h
+    half = n * 0.5
+    weights = []
+    inv_norms = []
+    for i in range(n):
+        d = abs(i - half) / half  # 0 at center, 1 at edge
+        if d <= band_inner:
+            wt = 1.0
+        elif d >= band_outer:
+            wt = 0.0
+        else:
+            t = (d - band_inner) / (band_outer - band_inner)
+            wt = 0.5 + 0.5 * math.cos(math.pi * t)
+        weights.append(wt)
+        inv_norms.append(1.0 / math.sqrt(wt * wt + (1.0 - wt) * (1.0 - wt)))
+
+    for y in range(h):
+        for x in range(w):
+            idx = x if axis == "x" else y
+            wt = weights[idx]
+            if wt >= 0.9999:
+                out_px[x, y] = src_px[x, y]
+            elif wt <= 0.0001:
+                out_px[x, y] = sh_px[x, y]
+            else:
+                ar, ag, ab = src_px[x, y]
+                br, bg, bb = sh_px[x, y]
+                inv = inv_norms[idx]
+                ow = 1.0 - wt
+                r = int(max(0, min(255, round(((ar - m0) * wt + (br - m0) * ow) * inv + m0))))
+                g = int(max(0, min(255, round(((ag - m1) * wt + (bg - m1) * ow) * inv + m1))))
+                b = int(max(0, min(255, round(((ab - m2) * wt + (bb - m2) * ow) * inv + m2))))
+                out_px[x, y] = (r, g, b)
+    return out
+
+
 def make_seamless_512(src_path: str, dst_path: str) -> None:
-    img = Image.open(src_path).convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    # Offset by half width/height so original seams sit at the center, then feather-blend with original
-    shifted = ImageChops.offset(img, 256, 256)
-    mask = Image.new("L", (512, 512), 0)
-    mp = mask.load()
-    for y in range(512):
-        dy = abs(y - 256) / 256.0  # 0 at center, 1 at edge
-        wy = max(0.0, min(1.0, (1.0 - dy) * 3.0))
-        for x in range(512):
-            dx = abs(x - 256) / 256.0
-            wx = max(0.0, min(1.0, (1.0 - dx) * 3.0))
-            w = wx * wy
-            # Smoothstep
-            w = w * w * (3.0 - 2.0 * w)
-            mp[x, y] = int(w * 255)
-    seamless = Image.composite(img, shifted, mask)
-    seamless.save(dst_path, "JPEG", quality=80, optimize=True)
-    print(f"[TEX]  {os.path.basename(dst_path)}: {os.path.getsize(dst_path) // 1024} KB")
+    base_name = os.path.basename(dst_path)
+    raw = Image.open(src_path).convert("RGB")
+    rw, rh = raw.size
+    is_roof = "roof" in base_name
+
+    # Crop central region to discard any AI-generated frame vignettes/edge stains
+    crop_frac = 0.88 if is_roof else 0.78
+    cw = int(rw * crop_frac)
+    ch = int(rh * crop_frac)
+    left = (rw - cw) // 2
+    top = (rh - ch) // 2
+    img = raw.crop((left, top, left + cw, top + ch)).resize((512, 512), Image.Resampling.LANCZOS)
+
+    # Flatten low-frequency illumination gradients across the tile
+    img = equalize_illumination(img, strength=0.62 if is_roof else 0.82, radius=44)
+
+    # Two-pass exact wrap: X first, then Y (zero exposed cross seams!)
+    if is_roof:
+        tile_x = _blend_axis_vp(img, "x", band_inner=0.62, band_outer=0.92)
+        seamless = _blend_axis_vp(tile_x, "y", band_inner=0.76, band_outer=0.95)
+    else:
+        tile_x = _blend_axis_vp(img, "x", band_inner=0.22, band_outer=0.78)
+        seamless = _blend_axis_vp(tile_x, "y", band_inner=0.22, band_outer=0.78)
+
+    seamless.save(dst_path, "JPEG", quality=84, optimize=True)
+    print(f"[TEX]  {base_name}: {os.path.getsize(dst_path) // 1024} KB")
 
 
 def optimize_portrait(src_path: str, dst_path: str) -> None:
@@ -167,11 +246,15 @@ def optimize_glb(src_path: str, dst_path: str, max_tex: int = 512, jpeg_q: int =
 
 
 def main() -> None:
+    textures_only = "--textures-only" in sys.argv[1:]
     if os.path.isdir(RAW_TEX):
         for fn in sorted(os.listdir(RAW_TEX)):
             if fn.endswith((".jpg", ".jpeg", ".png")):
                 base = os.path.splitext(fn)[0]
                 make_seamless_512(os.path.join(RAW_TEX, fn), os.path.join(OUT_TEX, f"{base}.jpg"))
+
+    if textures_only:
+        return
 
     if os.path.isdir(RAW_PORT):
         for fn in sorted(os.listdir(RAW_PORT)):

@@ -1640,6 +1640,16 @@ function bootstrap(): void {
       const r = renderer as unknown as { getLoadedModelsCount?: () => number };
       return typeof r.getLoadedModelsCount === 'function' ? r.getLoadedModelsCount() : 0;
     },
+    getTexturedModelsCount: () => {
+      const r = renderer as unknown as { getTexturedModelsCount?: () => number };
+      return typeof r.getTexturedModelsCount === 'function' ? r.getTexturedModelsCount() : 0;
+    },
+    getRenderStats: () => {
+      const r = renderer as unknown as {
+        getDebugStats?: () => { webglActive: boolean; drawCalls: number; triangles: number; fpvActive: boolean };
+      };
+      return typeof r.getDebugStats === 'function' ? r.getDebugStats() : null;
+    },
     getAudioLoadedCount: () => {
       const a = audio as unknown as { getLoadedBufferCount?: () => number };
       return typeof a.getLoadedBufferCount === 'function' ? a.getLoadedBufferCount() : 0;

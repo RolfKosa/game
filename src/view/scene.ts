@@ -13,10 +13,66 @@ const MIN_ZOOM = 0.55;
 const MAX_ZOOM = 3.6;
 const CAMERA_ELEVATION = 0.64; // ~39.8 deg isometric elevation
 const CAMERA_DISTANCE = 220;
+const FOG_COLOR = 0x869498;
+const FOG_DENSITY = 0.0016;
+
+interface ActiveFlashLight {
+  light: THREE.PointLight;
+  age: number;
+  life: number;
+  peakIntensity: number;
+}
+
+function createBattlefieldEnvMap(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarget {
+  const envScene = new THREE.Scene();
+  const skyGeo = new THREE.SphereGeometry(20, 24, 16);
+  const pos = skyGeo.attributes.position as THREE.BufferAttribute;
+  const cols = new Float32Array(pos.count * 3);
+  const zenith = new THREE.Color(0x688096);
+  const horizon = new THREE.Color(0xd6be99);
+  const ground = new THREE.Color(0x2a2f22);
+  const tmp = new THREE.Color();
+
+  for (let i = 0; i < pos.count; i++) {
+    const ny = pos.getY(i) / 20;
+    if (ny >= 0) {
+      const t = Math.pow(Math.min(1, ny), 0.65);
+      tmp.copy(horizon).lerp(zenith, t);
+    } else {
+      const t = Math.min(1, -ny * 2.2);
+      tmp.copy(horizon).lerp(ground, t);
+    }
+    cols[i * 3] = tmp.r;
+    cols[i * 3 + 1] = tmp.g;
+    cols[i * 3 + 2] = tmp.b;
+  }
+  skyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  const skyMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide });
+  envScene.add(new THREE.Mesh(skyGeo, skyMat));
+
+  // Soft warm amber sunbreak disc matching directional sun angle
+  const sunDiscGeo = new THREE.CircleGeometry(3.2, 16);
+  const sunDiscMat = new THREE.MeshBasicMaterial({ color: 0xffe4b8 });
+  const sunDisc = new THREE.Mesh(sunDiscGeo, sunDiscMat);
+  sunDisc.position.set(13, 6.4, 8.2);
+  sunDisc.lookAt(0, 0, 0);
+  envScene.add(sunDisc);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const rt = pmrem.fromScene(envScene, 0.04);
+
+  skyGeo.dispose();
+  skyMat.dispose();
+  sunDiscGeo.dispose();
+  sunDiscMat.dispose();
+  pmrem.dispose();
+  return rt;
+}
 
 export class WorldRenderer implements IWorldRenderer {
   private readonly canvas: HTMLCanvasElement;
   private renderer: THREE.WebGLRenderer | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
   private readonly scene = new THREE.Scene();
 
   private readonly orthoCamera: THREE.OrthographicCamera;
@@ -24,6 +80,8 @@ export class WorldRenderer implements IWorldRenderer {
   private activeFpvDroneId: number | null = null;
 
   private readonly sunLight: THREE.DirectionalLight;
+  private readonly flashPool: ActiveFlashLight[] = [];
+  private lastShadowHalfExtent = 110;
   private readonly terrain: TerrainMeshManager;
   private readonly buildings: BuildingMeshManager;
   private readonly units: UnitRenderer;
@@ -55,10 +113,10 @@ export class WorldRenderer implements IWorldRenderer {
     this.width = Math.max(1, Math.floor(rect.width || window.innerWidth || 1280));
     this.height = Math.max(1, Math.floor(rect.height || window.innerHeight || 720));
 
-    // Crisp Eastern European overcast/late-afternoon slate sky & fog
-    const skyColor = new THREE.Color(0x8c9695);
+    // Overcast Eastern European slate sky & exponential atmospheric haze
+    const skyColor = new THREE.Color(FOG_COLOR);
     this.scene.background = skyColor;
-    this.scene.fog = new THREE.Fog(0x8c9695, 225, 580);
+    this.scene.fog = new THREE.FogExp2(FOG_COLOR, FOG_DENSITY);
 
     // Orthographic Isometric Camera
     const aspect = this.width / this.height;
@@ -68,41 +126,49 @@ export class WorldRenderer implements IWorldRenderer {
     // First-Person FPV Drone Perspective Camera
     this.fpvCamera = new THREE.PerspectiveCamera(84, aspect, 0.22, 480);
 
-    // Balanced cool overcast sky / earthy olive ground hemisphere fill so shadows stay legible
-    const hemi = new THREE.HemisphereLight(0xa5bcd0, 0x4b4f3d, 1.18);
+    // Crisp cool overcast sky vs grounded olive-mud bounce so daylight reads cleanly with real shadow depth
+    const hemi = new THREE.HemisphereLight(0xa2bad0, 0x424735, 0.94);
     this.scene.add(hemi);
 
-    // Warm low-angle amber-gold directional sun for long dramatic grounded shadows
-    this.sunLight = new THREE.DirectionalLight(0xffe7c2, 2.75);
+    // Warm low grazing amber sunbreak directional key light
+    this.sunLight = new THREE.DirectionalLight(0xffe2ba, 2.95);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.near = 20;
     this.sunLight.shadow.camera.far = 460;
-    const s = 110;
+    const s = 92;
+    this.lastShadowHalfExtent = s;
     this.sunLight.shadow.camera.left = -s;
     this.sunLight.shadow.camera.right = s;
     this.sunLight.shadow.camera.top = s;
     this.sunLight.shadow.camera.bottom = -s;
-    this.sunLight.shadow.bias = -0.00045;
-    this.sunLight.shadow.normalBias = 0.035;
+    this.sunLight.shadow.bias = -0.00028;
+    this.sunLight.shadow.normalBias = 0.028;
+    this.sunLight.shadow.radius = 2.6;
     this.scene.add(this.sunLight, this.sunLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0x9cb4c8, 0.55);
+    const rimLight = new THREE.DirectionalLight(0x8aaac8, 0.44);
     rimLight.position.set(-145, 78, -115);
     this.scene.add(rimLight);
 
-    // Earthy olive ground apron beyond 384m edge using photoreal fal.ai field texture
+    // Single pooled dynamic combat flash PointLight (no shadows, minimal GGX shader loop cost)
+    const flashLight = new THREE.PointLight(0xff9a38, 0, 32, 1.7);
+    flashLight.castShadow = false;
+    this.scene.add(flashLight);
+    this.flashPool.push({ light: flashLight, age: 1, life: 1, peakIntensity: 0 });
+
+    // Earthy olive ground apron beyond 384m edge using seamless field texture
     const fieldTex = createFieldTextures();
     fieldTex.map.repeat.set(36, 36);
     fieldTex.bumpMap.repeat.set(36, 36);
     const apron = new THREE.Mesh(
       new THREE.PlaneGeometry(1400, 1400),
       new THREE.MeshStandardMaterial({
-        color: 0x73785a,
+        color: 0x6b7054,
         map: fieldTex.map,
         bumpMap: fieldTex.bumpMap,
-        bumpScale: 0.35,
-        roughness: 0.98,
+        bumpScale: 0.32,
+        roughness: 0.96,
       })
     );
     apron.rotation.x = -Math.PI / 2;
@@ -136,8 +202,13 @@ export class WorldRenderer implements IWorldRenderer {
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.28;
+      this.renderer.toneMappingExposure = 1.16;
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+      this.envRT = createBattlefieldEnvMap(this.renderer);
+      this.units.setEnvMap(this.envRT.texture);
+      this.buildings.setEnvMap(this.envRT.texture);
+      this.terrain.setEnvMap(this.envRT.texture);
     } catch (err) {
       this.webglFailed = true;
       this.renderer = null;
@@ -187,13 +258,53 @@ export class WorldRenderer implements IWorldRenderer {
     this.orthoCamera.lookAt(this.targetX + shakeX, groundY, this.targetZ + shakeZ);
     this.orthoCamera.updateMatrixWorld();
 
-    // Keep shadow map frustum tightly centered around camera target & texel-snapped
-    const texel = 220 / 2048;
+    // Zoom-adaptive texel-snapped directional shadow frustum for razor-sharp close-up shadows
+    const s = Math.max(58, Math.min(132, (DEFAULT_HALF_HEIGHT / this.zoom) * 1.65));
+    if (Math.abs(s - this.lastShadowHalfExtent) > 1.5) {
+      this.lastShadowHalfExtent = s;
+      this.sunLight.shadow.camera.left = -s;
+      this.sunLight.shadow.camera.right = s;
+      this.sunLight.shadow.camera.top = s;
+      this.sunLight.shadow.camera.bottom = -s;
+      this.sunLight.shadow.camera.updateProjectionMatrix();
+    }
+    const texel = (this.lastShadowHalfExtent * 2) / 2048;
     const sx = Math.round(this.targetX / texel) * texel;
     const sz = Math.round(this.targetZ / texel) * texel;
     this.sunLight.target.position.set(sx, groundY, sz);
-    this.sunLight.position.set(sx + 132, groundY + 92, sz + 88);
+    this.sunLight.position.set(sx + 150, groundY + 74, sz + 96);
     this.sunLight.target.updateMatrixWorld();
+  }
+
+  private updateFlashLights(dtSec: number): void {
+    const flashes = this.units.consumeFlashEvents();
+    const slot = this.flashPool[0];
+    if (slot && flashes.length > 0) {
+      let best = flashes[0];
+      for (let i = 1; i < flashes.length; i++) {
+        if (flashes[i].intensity > best.intensity) best = flashes[i];
+      }
+      const curT = slot.age < slot.life ? Math.max(0, 1 - slot.age / Math.max(0.01, slot.life)) : 0;
+      const curIntensity = slot.peakIntensity * curT * curT;
+      if (best.intensity >= curIntensity) {
+        slot.light.position.set(best.x, best.y + 1.4, best.z);
+        slot.light.color.setHex(best.color);
+        slot.light.distance = best.distance;
+        slot.peakIntensity = best.intensity;
+        slot.life = best.life;
+        slot.age = 0;
+      }
+    }
+
+    if (slot) {
+      if (slot.age >= slot.life) {
+        slot.light.intensity = 0;
+      } else {
+        slot.age += dtSec;
+        const t = Math.max(0, 1 - slot.age / Math.max(0.01, slot.life));
+        slot.light.intensity = slot.peakIntensity * t * t;
+      }
+    }
   }
 
   public update(snapshot: RenderSnapshot, dtSec: number): void {
@@ -220,10 +331,11 @@ export class WorldRenderer implements IWorldRenderer {
     const activeFpvId = fpvDrone ? fpvDrone.id : null;
     const fpvActive = activeFpvId !== null;
 
-    // Update terrain, enterable buildings, units, effects
+    // Update terrain, enterable buildings, units, effects, combat flash lights
     this.terrain.update(snapshot, safeDt, fpvActive);
     this.buildings.update(snapshot.worldBuildings);
     this.units.update(snapshot, safeDt, activeFpvId);
+    this.updateFlashLights(safeDt);
     this.overlay.update(snapshot, safeDt);
     this.overlay.group.visible = !fpvActive;
 
@@ -519,6 +631,10 @@ export class WorldRenderer implements IWorldRenderer {
     return this.units.getLoadedModelsCount();
   }
 
+  public getTexturedModelsCount(): number {
+    return this.units.getTexturedModelsCount();
+  }
+
   public getDebugStats(): { webglActive: boolean; drawCalls: number; triangles: number; fpvActive: boolean } {
     return {
       webglActive: !this.webglFailed && this.renderer !== null,
@@ -533,6 +649,8 @@ export class WorldRenderer implements IWorldRenderer {
     this.buildings.dispose();
     this.units.dispose();
     this.overlay.dispose();
+    this.envRT?.dispose();
+    this.envRT = null;
     this.renderer?.dispose();
     this.renderer = null;
     void this.lastSnapshot;

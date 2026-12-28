@@ -250,6 +250,13 @@ let cachedRoad: RoadTextureSet | null = null;
 let cachedWall: BuildingWallTextureSet | null = null;
 let cachedRoof: RoofTextureSet | null = null;
 let cachedWoodSandbag: WoodSandbagTextureSet | null = null;
+let cachedCorrugatedMetal: GroundTextureSet | null = null;
+let cachedCanvasTent: GroundTextureSet | null = null;
+let cachedFoliage: THREE.CanvasTexture | null = null;
+let cachedSmokeAtlas: THREE.CanvasTexture | null = null;
+let cachedFireballAtlas: THREE.CanvasTexture | null = null;
+let cachedMuzzleFlash: THREE.CanvasTexture | null = null;
+let cachedShockwave: THREE.CanvasTexture | null = null;
 let cachedCrater: THREE.CanvasTexture | null = null;
 let cachedContactShadow: THREE.CanvasTexture | null = null;
 let cachedWindow: THREE.CanvasTexture | null = null;
@@ -363,7 +370,7 @@ export function createGroundTextures(): GroundTextureSet {
     cachedGround.map,
     bumpCanvas,
     cachedGround.bumpMap,
-    { targetMeanLum: 202, desaturate: 0.22, bumpStrength: 1.35 }
+    { targetMeanLum: 196, desaturate: 0.14, bumpStrength: 1.15 }
   );
   return cachedGround;
 }
@@ -400,7 +407,7 @@ export function createFieldTextures(): GroundTextureSet {
     cachedField.map,
     bumpCanvas,
     cachedField.bumpMap,
-    { targetMeanLum: 168, desaturate: 0.12, bumpStrength: 1.25 }
+    { targetMeanLum: 174, desaturate: 0.1, bumpStrength: 1.2 }
   );
   return cachedField;
 }
@@ -441,15 +448,15 @@ export function createRoadTextures(): RoadTextureSet {
       // 0 = pure asphalt, 1 = muddy worn shoulder
       const shoulder = edgeDist < 0.13 ? Math.min(1, (0.13 - edgeDist) / 0.10) : 0;
 
-      // Dual worn wheel ruts along ~0.31 and ~0.69
-      const rutL = Math.exp(-Math.pow((u - 0.31) / 0.085, 2));
-      const rutR = Math.exp(-Math.pow((u - 0.69) / 0.085, 2));
+      // Dual worn wheel ruts along ~0.31 and ~0.69 (softened for authentic worn tarmac)
+      const rutL = Math.exp(-Math.pow((u - 0.31) / 0.135, 2));
+      const rutR = Math.exp(-Math.pow((u - 0.69) / 0.135, 2));
       const rut = Math.max(rutL, rutR);
 
-      const baseA = 64 + (grit - 0.5) * 28 + (patch - 0.5) * 22 + (micro - 0.5) * 18;
-      let r = baseA - rut * 14;
-      let g = baseA + 1 - rut * 14;
-      let b = baseA + 3 - rut * 13;
+      const baseA = 68 + (grit - 0.5) * 28 + (patch - 0.5) * 22 + (micro - 0.5) * 18;
+      let r = baseA - rut * 7;
+      let g = baseA + 1 - rut * 7;
+      let b = baseA + 3 - rut * 6;
 
       // Slight dusty oil/mud tint along center & worn shoulders
       const mudR = 76 + (grit - 0.5) * 26 + (patch - 0.5) * 18;
@@ -461,10 +468,12 @@ export function createRoadTextures(): RoadTextureSet {
       b = b * (1 - shoulder) + mudB * shoulder;
 
       const idx = (y * size + x) * 4;
+      const fadeT = Math.min(1, Math.max(0, edgeDist / 0.092));
+      const roadAlpha = fadeT * fadeT * (3 - 2 * fadeT);
       cd[idx] = clampByte(r);
       cd[idx + 1] = clampByte(g);
       cd[idx + 2] = clampByte(b);
-      cd[idx + 3] = 255;
+      cd[idx + 3] = clampByte(roadAlpha * 255);
 
       const bv = clampByte(
         132 + (grit - 0.5) * 85 + (micro - 0.5) * 65 - rut * 22 + shoulder * (patch - 0.5) * 60
@@ -539,26 +548,67 @@ export function createRoadTextures(): RoadTextureSet {
     bumpCanvas,
     cachedRoad.bumpMap,
     {
-      targetMeanLum: 92,
-      desaturate: 0.45,
+      targetMeanLum: 96,
+      desaturate: 0.42,
       bumpStrength: 1.25,
       postDraw: (ctx, sz) => {
-        // Subtle muddy worn shoulder vignette along road edges + faded dashed centerline
-        const leftG = ctx.createLinearGradient(0, 0, sz * 0.14, 0);
-        leftG.addColorStop(0, 'rgba(72, 60, 42, 0.72)');
-        leftG.addColorStop(1, 'rgba(72, 60, 42, 0.0)');
-        ctx.fillStyle = leftG;
-        ctx.fillRect(0, 0, sz * 0.14, sz);
+        // Apply muddy/gravel worn shoulders, subtle dual wheel ruts, and noise-feathered RGBA outer verges
+        const img = ctx.getImageData(0, 0, sz, sz);
+        const d = img.data;
+        for (let y = 0; y < sz; y++) {
+          const v = y / sz;
+          const edgeJitL = (periodicFbm(0.15, v, 8, 3, 811) - 0.5) * 0.055;
+          const edgeJitR = (periodicFbm(0.75, v, 8, 3, 829) - 0.5) * 0.055;
+          for (let x = 0; x < sz; x++) {
+            const u = x / sz;
+            const o = (y * sz + x) * 4;
 
-        const rightG = ctx.createLinearGradient(sz * 0.86, 0, sz, 0);
-        rightG.addColorStop(0, 'rgba(72, 60, 42, 0.0)');
-        rightG.addColorStop(1, 'rgba(72, 60, 42, 0.72)');
-        ctx.fillStyle = rightG;
-        ctx.fillRect(sz * 0.86, 0, sz * 0.14, sz);
+            // Subtle dual worn wheel ruts along ~0.32 and ~0.68
+            const rutL = Math.exp(-Math.pow((u - 0.32) / 0.135, 2));
+            const rutR = Math.exp(-Math.pow((u - 0.68) / 0.135, 2));
+            const rut = Math.max(rutL, rutR);
+            const rDark = 1.0 - rut * 0.11;
 
+            let r = d[o] * rDark;
+            let g = d[o + 1] * rDark;
+            let b = d[o + 2] * rDark;
+
+            // Gravel/muddy shoulder blend along outer 0..16% and 84..100%
+            const edgeDist = u < 0.5 ? u + edgeJitL : 1 - u + edgeJitR;
+            const shT = edgeDist < 0.16 ? Math.min(1, Math.max(0, (0.16 - edgeDist) / 0.1)) : 0;
+            if (shT > 0) {
+              const grit = periodicNoise(u, v, 64, 919);
+              const mudR = 82 + (grit - 0.5) * 24;
+              const mudG = 70 + (grit - 0.5) * 20;
+              const mudB = 52 + (grit - 0.5) * 16;
+              r = r * (1 - shT) + mudR * shT;
+              g = g * (1 - shT) + mudG * shT;
+              b = b * (1 - shT) + mudB * shT;
+            }
+
+            // Organic RGBA alpha feather on outermost 0..9% verges so roads melt into terrain
+            const fadeT = Math.min(1, Math.max(0, edgeDist / 0.092));
+            const alpha = fadeT * fadeT * (3 - 2 * fadeT);
+
+            d[o] = clampByte(r);
+            d[o + 1] = clampByte(g);
+            d[o + 2] = clampByte(b);
+            d[o + 3] = clampByte(alpha * 255);
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+
+        // Weathered faded broken centerline dashes with tire wear specks
+        const rLocal = mulberry32(4242);
         for (let i = 0; i < 4; i++) {
-          ctx.fillStyle = 'rgba(202, 194, 166, 0.34)';
-          ctx.fillRect(sz * 0.5 - 5, i * 128 + 14, 10, 62);
+          const yStart = i * 128 + 14;
+          const h = 58;
+          ctx.fillStyle = `rgba(182, 174, 146, ${0.28 + rLocal() * 0.12})`;
+          ctx.fillRect(sz * 0.5 - 4, yStart, 8, h);
+          for (let s = 0; s < 24; s++) {
+            ctx.fillStyle = 'rgba(58, 58, 60, 0.55)';
+            ctx.fillRect(sz * 0.5 - 4 + rLocal() * 8, yStart + rLocal() * h, 1.5 + rLocal() * 2, 2 + rLocal() * 4);
+          }
         }
       },
     }
@@ -1009,24 +1059,24 @@ export function createWindowTexture(): THREE.CanvasTexture {
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
 
-  // Pale weathered wooden outer frame
-  ctx.fillStyle = '#aba696';
+  // Weathered dark wooden outer frame (subtle, never bright glowing beige)
+  ctx.fillStyle = '#726d61';
   ctx.fillRect(0, 0, size, size);
 
   // Recessed shadow border
-  ctx.fillStyle = '#4e4d47';
+  ctx.fillStyle = '#383630';
   ctx.fillRect(8, 8, size - 16, size - 16);
 
   // Dusty dark interior glass gradient with subtle cool overcast sky sheen
   const glassGrad = ctx.createLinearGradient(0, 12, 0, size - 12);
-  glassGrad.addColorStop(0.0, '#2a373f');
-  glassGrad.addColorStop(0.45, '#192127');
-  glassGrad.addColorStop(1.0, '#121619');
+  glassGrad.addColorStop(0.0, '#2a3842');
+  glassGrad.addColorStop(0.45, '#151c22');
+  glassGrad.addColorStop(1.0, '#0d1013');
   ctx.fillStyle = glassGrad;
   ctx.fillRect(14, 14, size - 28, size - 28);
 
   // Subtle diagonal overcast reflection highlight
-  ctx.fillStyle = 'rgba(130, 152, 166, 0.16)';
+  ctx.fillStyle = 'rgba(136, 160, 178, 0.22)';
   ctx.beginPath();
   ctx.moveTo(14, 14);
   ctx.lineTo(68, 14);
@@ -1035,18 +1085,421 @@ export function createWindowTexture(): THREE.CanvasTexture {
   ctx.closePath();
   ctx.fill();
 
-  // Inner pale wood cross-mullions
-  ctx.fillStyle = '#999484';
+  // Inner weathered wood cross-mullions
+  ctx.fillStyle = '#635e53';
   ctx.fillRect(size * 0.5 - 4, 10, 8, size - 20);
   ctx.fillRect(10, size * 0.44 - 3, size - 20, 6);
 
   // Slight rain grime at bottom of panes
   const grime = ctx.createLinearGradient(0, size - 34, 0, size - 12);
   grime.addColorStop(0, 'rgba(30, 28, 22, 0)');
-  grime.addColorStop(1, 'rgba(26, 24, 18, 0.55)');
+  grime.addColorStop(1, 'rgba(20, 18, 14, 0.65)');
   ctx.fillStyle = grime;
   ctx.fillRect(14, size - 34, size - 28, 22);
 
   cachedWindow = configureTexture(canvas, true, false);
   return cachedWindow;
+}
+
+/**
+ * 256x256 weathered ribbed corrugated steel panels with rivets, subtle rust, and grime
+ * for HQ, FABRIK, FOB, and FORSCHUNG base buildings.
+ */
+export function createCorrugatedMetalTextures(): GroundTextureSet {
+  if (cachedCorrugatedMetal) return cachedCorrugatedMetal;
+
+  const size = 256;
+  const cCanvas = document.createElement('canvas');
+  cCanvas.width = size;
+  cCanvas.height = size;
+  const cCtx = cCanvas.getContext('2d')!;
+
+  const bCanvas = document.createElement('canvas');
+  bCanvas.width = size;
+  bCanvas.height = size;
+  const bCtx = bCanvas.getContext('2d')!;
+
+  const cImg = cCtx.createImageData(size, size);
+  const bImg = bCtx.createImageData(size, size);
+  const cd = cImg.data;
+  const bd = bImg.data;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const botGrime = Math.pow(Math.max(0, (v - 0.68) / 0.32), 1.5);
+    const panelSeamY = y % 64 < 2 ? 1 : 0;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const rib = Math.sin(u * Math.PI * 32);
+      const grain = periodicFbm(u, v, 16, 3, 2111);
+      const rustMask = Math.max(0, (periodicFbm(u, v, 6, 3, 2203) - 0.64) * 3.0) + botGrime * 0.42;
+      const rust = Math.min(1, rustMask);
+
+      const base = 186 + rib * 24 + (grain - 0.5) * 26 - botGrime * 44 - panelSeamY * 52;
+      const r = base + rust * 24;
+      const g = base - rust * 18;
+      const b = base - rust * 38;
+
+      const idx = (y * size + x) * 4;
+      cd[idx] = clampByte(r);
+      cd[idx + 1] = clampByte(g);
+      cd[idx + 2] = clampByte(b);
+      cd[idx + 3] = 255;
+
+      const bv = clampByte(128 + rib * 74 + (grain - 0.5) * 30 - panelSeamY * 68);
+      bd[idx] = bv;
+      bd[idx + 1] = bv;
+      bd[idx + 2] = bv;
+      bd[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+
+  // Subtle horizontal seam rivets
+  for (let py = 64; py <= size; py += 64) {
+    for (let rx = 8; rx < size; rx += 16) {
+      cCtx.fillStyle = 'rgba(42, 42, 40, 0.55)';
+      cCtx.beginPath();
+      cCtx.arc(rx, py - 5, 1.5, 0, Math.PI * 2);
+      cCtx.fill();
+      bCtx.fillStyle = '#dcdcdc';
+      bCtx.beginPath();
+      bCtx.arc(rx, py - 5, 1.6, 0, Math.PI * 2);
+      bCtx.fill();
+    }
+  }
+
+  cachedCorrugatedMetal = {
+    map: configureTexture(cCanvas, true, true),
+    bumpMap: configureTexture(bCanvas, false, true),
+  };
+  return cachedCorrugatedMetal;
+}
+
+/**
+ * 256x256 heavy ripstop military canvas texture with draped ribs, stitched seams,
+ * and bottom mud splash for KASERNE & LAZARETT field tents.
+ */
+export function createCanvasTentTextures(): GroundTextureSet {
+  if (cachedCanvasTent) return cachedCanvasTent;
+
+  const size = 256;
+  const cCanvas = document.createElement('canvas');
+  cCanvas.width = size;
+  cCanvas.height = size;
+  const cCtx = cCanvas.getContext('2d')!;
+
+  const bCanvas = document.createElement('canvas');
+  bCanvas.width = size;
+  bCanvas.height = size;
+  const bCtx = bCanvas.getContext('2d')!;
+
+  const cImg = cCtx.createImageData(size, size);
+  const bImg = bCtx.createImageData(size, size);
+  const cd = cImg.data;
+  const bd = bImg.data;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const mudSplash = Math.pow(Math.max(0, (v - 0.72) / 0.28), 1.6);
+    const fold = Math.sin(v * Math.PI * 8) * 10;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const weave = ((x & 3) === 0 ? 4 : 0) + ((y & 3) === 0 ? 4 : 0);
+      const rib = Math.cos(u * Math.PI * 10);
+      const drape = Math.pow(Math.abs(rib), 0.7) * 16 - 8;
+      const patch = periodicFbm(u, v, 8, 3, 2411);
+      const mud = mudSplash * (0.55 + patch * 0.65);
+
+      const base = 198 + drape + fold * 0.35 + (patch - 0.5) * 28 + weave - mud * 78;
+      const r = base - mud * 6;
+      const g = base - mud * 18;
+      const b = base - 8 - mud * 34;
+
+      const idx = (y * size + x) * 4;
+      cd[idx] = clampByte(r);
+      cd[idx + 1] = clampByte(g);
+      cd[idx + 2] = clampByte(b);
+      cd[idx + 3] = 255;
+
+      const bv = clampByte(128 + drape * 3.2 + fold * 1.6 + weave * 2.5 + (patch - 0.5) * 24);
+      bd[idx] = bv;
+      bd[idx + 1] = bv;
+      bd[idx + 2] = bv;
+      bd[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+
+  // Stitched structural seam straps along vertical ribs
+  for (let s = 0; s < size; s += 51) {
+    cCtx.fillStyle = 'rgba(42, 40, 32, 0.34)';
+    cCtx.fillRect(s, 0, 4, size);
+    bCtx.fillStyle = '#5c5c5c';
+    bCtx.fillRect(s, 0, 4, size);
+  }
+
+  cachedCanvasTent = {
+    map: configureTexture(cCanvas, true, true),
+    bumpMap: configureTexture(bCanvas, false, true),
+  };
+  return cachedCanvasTent;
+}
+
+/**
+ * 128x128 organic dappled autumn leaf-cluster detail texture so tree crowns & bushes
+ * lose their smooth faceted plastic look while multiplying cleanly with instance colors.
+ */
+export function createFoliageTexture(): THREE.CanvasTexture {
+  if (cachedFoliage) return cachedFoliage;
+
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#acb39e';
+  ctx.fillRect(0, 0, size, size);
+
+  const rng = mulberry32(6161);
+  // Layered shadow pockets & sunlit leaf flecks wrapped across edges
+  for (let i = 0; i < 650; i++) {
+    const px = rng() * size;
+    const py = rng() * size;
+    const rx = 2.5 + rng() * 5.2;
+    const ry = 1.6 + rng() * 3.4;
+    const ang = rng() * Math.PI * 2;
+    const tone = rng();
+    const col =
+      tone < 0.36
+        ? 'rgba(74, 80, 62, 0.50)'
+        : tone < 0.72
+          ? 'rgba(164, 168, 146, 0.56)'
+          : 'rgba(222, 214, 178, 0.52)';
+    ctx.fillStyle = col;
+    for (const ox of [-size, 0, size]) {
+      if (px + ox < -10 || px + ox > size + 10) continue;
+      for (const oy of [-size, 0, size]) {
+        if (py + oy < -10 || py + oy > size + 10) continue;
+        ctx.save();
+        ctx.translate(px + ox, py + oy);
+        ctx.rotate(ang);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  cachedFoliage = configureTexture(canvas, true, true);
+  return cachedFoliage;
+}
+
+/**
+ * 256x256 2x2 soft turbulent FBM smoke puff atlas (4 distinct organic billowing clouds).
+ * Subtle top-right warm highlight & bottom-left cool shadow baked into RGB for volumetric depth.
+ */
+export function createSmokeAtlasTexture(): THREE.CanvasTexture {
+  if (cachedSmokeAtlas) return cachedSmokeAtlas;
+
+  const size = 256;
+  const half = size / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+
+  for (let tile = 0; tile < 4; tile++) {
+    const tx = (tile % 2) * half;
+    const ty = Math.floor(tile / 2) * half;
+    const seed = 3100 + tile * 439;
+    const rng = mulberry32(seed);
+    const lobes = Array.from({ length: 7 }, () => ({
+      ox: (rng() - 0.5) * 0.42,
+      oy: (rng() - 0.5) * 0.42,
+      r: 0.24 + rng() * 0.14,
+    }));
+
+    for (let ly = 0; ly < half; ly++) {
+      const ny = (ly / (half - 1)) * 2 - 1;
+      for (let lx = 0; lx < half; lx++) {
+        const nx = (lx / (half - 1)) * 2 - 1;
+        const u = lx / half;
+        const v = ly / half;
+
+        // Combine soft billowing sub-lobes + domain-warped FBM wisps
+        let shape = 0;
+        for (let k = 0; k < lobes.length; k++) {
+          const lb = lobes[k];
+          const dist = Math.hypot(nx - lb.ox, ny - lb.oy) / (lb.r * 2.0);
+          shape = Math.max(shape, 1 - dist);
+        }
+        const radial = Math.max(0, 1 - Math.hypot(nx, ny));
+        const base = shape * 0.65 + radial * 0.45;
+        const turb = periodicFbm(u, v, 4, 4, seed + 17);
+        const rawA = Math.max(0, (base + (turb - 0.5) * 0.52 - 0.22) / 0.68);
+        const edgeFade = Math.min(1, radial * 2.6);
+        const alpha = Math.min(1, rawA * rawA * (3 - 2 * rawA) * edgeFade);
+
+        // Directional top-right lit / bottom-left shadow shading baked for fake volumetric depth
+        const sunDot = Math.max(0, Math.min(1, 0.52 + nx * 0.32 - ny * 0.36 + (turb - 0.5) * 0.28));
+        const r = clampByte(172 + sunDot * 80);
+        const g = clampByte(170 + sunDot * 78);
+        const b = clampByte(168 + sunDot * 72);
+
+        const o = ((ty + ly) * size + (tx + lx)) * 4;
+        d[o] = r;
+        d[o + 1] = g;
+        d[o + 2] = b;
+        d[o + 3] = clampByte(alpha * 255);
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  cachedSmokeAtlas = configureTexture(canvas, true, false);
+  return cachedSmokeAtlas;
+}
+
+/**
+ * 256x256 2x2 turbulent incandescent explosion / flame puff atlas for additive fireballs.
+ */
+export function createFireballAtlasTexture(): THREE.CanvasTexture {
+  if (cachedFireballAtlas) return cachedFireballAtlas;
+
+  const size = 256;
+  const half = size / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+
+  for (let tile = 0; tile < 4; tile++) {
+    const tx = (tile % 2) * half;
+    const ty = Math.floor(tile / 2) * half;
+    const seed = 5500 + tile * 511;
+
+    for (let ly = 0; ly < half; ly++) {
+      const ny = (ly / (half - 1)) * 2 - 1;
+      for (let lx = 0; lx < half; lx++) {
+        const nx = (lx / (half - 1)) * 2 - 1;
+        const dist = Math.hypot(nx, ny);
+        const u = lx / half;
+        const v = ly / half;
+        const turb = periodicFbm(u, v, 5, 4, seed);
+        const heat = Math.max(0, 1 - dist * 1.15 + (turb - 0.5) * 0.65);
+        const radial = Math.max(0, 1 - dist);
+        const a = Math.min(1, Math.pow(radial, 1.35) * Math.min(1, heat * 1.65));
+
+        // Blackbody-like gradient: dark crimson rim -> roaring orange -> bright yellow-white core
+        const t = Math.min(1, heat * 1.2);
+        const r = clampByte(t < 0.25 ? t * 4 * 220 : 255);
+        const g = clampByte(t < 0.35 ? 0 : t < 0.78 ? ((t - 0.35) / 0.43) * 195 : 195 + ((t - 0.78) / 0.22) * 58);
+        const b = clampByte(t < 0.74 ? 0 : ((t - 0.74) / 0.26) * 210);
+
+        const o = ((ty + ly) * size + (tx + lx)) * 4;
+        d[o] = r;
+        d[o + 1] = g;
+        d[o + 2] = b;
+        d[o + 3] = clampByte(a * 255);
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  cachedFireballAtlas = configureTexture(canvas, true, false);
+  return cachedFireballAtlas;
+}
+
+/**
+ * 128x128 crisp multi-spoke starburst muzzle flash texture.
+ */
+export function createMuzzleFlashTexture(): THREE.CanvasTexture {
+  if (cachedMuzzleFlash) return cachedMuzzleFlash;
+
+  const size = 128;
+  const half = size * 0.5;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  const core = ctx.createRadialGradient(half, half, 2, half, half, half * 0.92);
+  core.addColorStop(0.0, 'rgba(255, 255, 240, 1.0)');
+  core.addColorStop(0.18, 'rgba(255, 224, 128, 0.92)');
+  core.addColorStop(0.45, 'rgba(255, 136, 36, 0.38)');
+  core.addColorStop(1.0, 'rgba(255, 92, 16, 0.0)');
+  ctx.fillStyle = core;
+  ctx.fillRect(0, 0, size, size);
+
+  // Irregular fiery starburst rays
+  const rng = mulberry32(9911);
+  ctx.save();
+  ctx.translate(half, half);
+  for (let i = 0; i < 8; i++) {
+    const ang = (i / 8) * Math.PI * 2 + (rng() - 0.5) * 0.25;
+    const len = half * (0.58 + rng() * 0.36);
+    const w = 4 + rng() * 5;
+    ctx.save();
+    ctx.rotate(ang);
+    const g = ctx.createLinearGradient(0, 0, len, 0);
+    g.addColorStop(0.0, 'rgba(255, 250, 210, 0.9)');
+    g.addColorStop(0.5, 'rgba(255, 165, 56, 0.45)');
+    g.addColorStop(1.0, 'rgba(255, 96, 16, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(0, -w * 0.65);
+    ctx.lineTo(len, 0);
+    ctx.lineTo(0, w * 0.65);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+
+  cachedMuzzleFlash = configureTexture(canvas, true, false);
+  return cachedMuzzleFlash;
+}
+
+/**
+ * 128x128 feathered dusty ground shockwave ring for explosions.
+ */
+export function createShockwaveTexture(): THREE.CanvasTexture {
+  if (cachedShockwave) return cachedShockwave;
+
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y / (size - 1)) * 2 - 1;
+    for (let x = 0; x < size; x++) {
+      const nx = (x / (size - 1)) * 2 - 1;
+      const dist = Math.hypot(nx, ny);
+      const n = periodicNoise(x / size, y / size, 12, 8111);
+      const ring = Math.exp(-Math.pow((dist - 0.72 + (n - 0.5) * 0.06) / 0.14, 2));
+      const innerWash = Math.max(0, 1 - dist / 0.72) * 0.16;
+      const alpha = Math.min(1, (ring * 0.82 + innerWash) * (dist < 0.98 ? 1 : 0));
+      const o = (y * size + x) * 4;
+      d[o] = clampByte(218 + (n - 0.5) * 24);
+      d[o + 1] = clampByte(198 + (n - 0.5) * 20);
+      d[o + 2] = clampByte(162 + (n - 0.5) * 18);
+      d[o + 3] = clampByte(alpha * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  cachedShockwave = configureTexture(canvas, true, false);
+  return cachedShockwave;
 }

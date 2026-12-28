@@ -18,8 +18,12 @@ import type {
 } from '../sim/types';
 import {
   createBuildingWallTextures,
+  createCanvasTentTextures,
   createContactShadowTexture,
+  createCorrugatedMetalTextures,
   createCraterDecalTexture,
+  createFieldTextures,
+  createFoliageTexture,
   createGroundTextures,
   createRoadTextures,
   createWoodSandbagTextures,
@@ -181,6 +185,21 @@ function createJitteredBlobGeo(radius: number, detail: number, seed: number, sca
   return geo;
 }
 
+function createJitteredIcoGeo(radius: number, detail: number, seed: number, scaleY = 1): THREE.IcosahedronGeometry {
+  const geo = new THREE.IcosahedronGeometry(radius, detail);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const h = hash2D(Math.round(x * 100) * 0.13 + seed, Math.round(z * 100) * 0.17 + Math.round(y * 100) * 0.09);
+    const factor = 0.78 + h * 0.38;
+    pos.setXYZ(i, x * factor, y * factor * scaleY, z * factor);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
 function distToSegmentSq(
   px: number,
   pz: number,
@@ -287,9 +306,13 @@ export class TerrainMeshManager {
 
   // Procedural cached textures
   private readonly groundTex = createGroundTextures();
+  private readonly fieldTex = createFieldTextures();
   private readonly roadTex = createRoadTextures();
   private readonly wallTex = createBuildingWallTextures();
   private readonly woodSandTex = createWoodSandbagTextures();
+  private readonly metalTex = createCorrugatedMetalTextures();
+  private readonly tentTex = createCanvasTentTextures();
+  private readonly foliageTex = createFoliageTexture();
   private readonly craterTex = createCraterDecalTexture();
   private readonly contactShadowTex = createContactShadowTexture();
 
@@ -304,7 +327,7 @@ export class TerrainMeshManager {
   private readonly netTex: THREE.CanvasTexture;
   private readonly crossTex: THREE.CanvasTexture;
 
-  // Organic multi-cluster instanced trees (NO cones, NO castShadow on foliage!)
+  // Organic multi-cluster instanced trees (NO cones; lean 80-tri foliage casts real directional shadows!)
   private readonly trunkInst: THREE.InstancedMesh;
   private readonly foliageClusterInst: THREE.InstancedMesh;
   private readonly treeShadowInst: THREE.InstancedMesh;
@@ -336,35 +359,69 @@ export class TerrainMeshManager {
 
   private readonly dummy = new THREE.Object3D();
   private readonly tempColor = new THREE.Color();
-  private readonly rockColor = new THREE.Color(0x4f4a40);
-  private readonly slateColor = new THREE.Color(0x3f3c37);
-  private readonly borderColor = new THREE.Color(0x424735);
-  private readonly ridgeGrassColor = new THREE.Color(0x6c6549);
+  private readonly rockColor = new THREE.Color(0x4c473e);
+  private readonly slateColor = new THREE.Color(0x3a3732);
+  private readonly borderColor = new THREE.Color(0x3d4232);
+  private readonly ridgeGrassColor = new THREE.Color(0x665f44);
+  private envMap: THREE.Texture | null = null;
   private animTime = 0;
 
   constructor() {
     this.group.name = 'terrain-root';
 
-    // Smooth-shaded textured ground with bump map & vertex color patchwork
+    // Smooth-shaded textured ground with GPU dual-scale anti-tiling + biome soil blending (0 extra draw calls!)
     this.terrainMat = new THREE.MeshStandardMaterial({
       map: this.groundTex.map,
       bumpMap: this.groundTex.bumpMap,
-      bumpScale: 0.42,
+      bumpScale: 0.36,
       vertexColors: true,
-      roughness: 0.96,
+      roughness: 0.94,
       metalness: 0.02,
     });
+    this.terrainMat.customProgramCacheKey = () => 'scarpline-terrain-v1';
+    this.terrainMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFieldMap = { value: this.fieldTex.map };
+      shader.fragmentShader = `uniform sampler2D uFieldMap;\n${shader.fragmentShader}`;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <map_fragment>',
+        `#ifdef USE_MAP
+          vec2 tMicroUv = vMapUv;
+          vec2 tMacroUv = mat2(0.8, -0.6, 0.6, 0.8) * vMapUv * 0.37 + vec2(0.31, 0.73);
+          vec4 tMicro = texture2D(map, tMicroUv);
+          vec4 tMacro = texture2D(map, tMacroUv);
+          vec4 blendedGround = mix(tMicro, tMacro, 0.42);
+          #ifdef USE_COLOR
+            float warmth = (vColor.r - vColor.g) * 6.0;
+            float darkSoil = clamp((0.14 - vColor.g) * 5.0, 0.0, 0.7);
+            float mudW = clamp(warmth + darkSoil, 0.0, 0.85);
+            vec4 tField = texture2D(uFieldMap, vMapUv * 0.68);
+            blendedGround.rgb = mix(blendedGround.rgb, tField.rgb * 1.35, mudW * 0.65);
+          #endif
+          diffuseColor *= blendedGround;
+        #endif`
+      );
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        #ifdef USE_COLOR
+          float dampW = clamp((0.095 - vColor.g) * 8.0 + (vColor.b - vColor.r) * 8.0, 0.0, 1.0);
+          roughnessFactor *= mix(1.0, 0.68, dampW);
+        #endif`
+      );
+    };
 
     this.roadMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: this.roadTex.map,
       bumpMap: this.roadTex.bumpMap,
-      bumpScale: 0.28,
-      roughness: 0.92,
-      metalness: 0.04,
+      bumpScale: 0.24,
+      roughness: 0.84,
+      metalness: 0.05,
+      transparent: true,
+      depthWrite: false,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -2,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
     });
 
     this.netTex = createNetTexture();
@@ -373,13 +430,13 @@ export class TerrainMeshManager {
     this.initSuperChunks();
     this.buildFallbackBaseSurface();
 
-    // Trench timber revetments with weathered plank texture
+    // Trench timber revetments with weathered dark plank texture
     const timberGeo = new THREE.BoxGeometry(1, 1, 1);
     const timberMat = new THREE.MeshStandardMaterial({
-      color: 0x9c866c,
+      color: 0x6b5c49,
       map: this.woodSandTex.woodMap,
       bumpMap: this.woodSandTex.woodMap,
-      bumpScale: 0.14,
+      bumpScale: 0.16,
       roughness: 0.94,
     });
     this.timberInst = new THREE.InstancedMesh(timberGeo, timberMat, MAX_TRENCH_PROPS);
@@ -388,13 +445,13 @@ export class TerrainMeshManager {
     this.timberInst.castShadow = false;
     this.timberInst.frustumCulled = false;
 
-    // Sandbags with woven burlap texture
+    // Mud-weathered sandbags with woven burlap texture
     const sandGeo = new THREE.BoxGeometry(1, 1, 1);
     const sandMat = new THREE.MeshStandardMaterial({
-      color: 0xcabca0,
+      color: 0x9c8f75,
       map: this.woodSandTex.sandbagMap,
       bumpMap: this.woodSandTex.sandbagMap,
-      bumpScale: 0.18,
+      bumpScale: 0.2,
       roughness: 0.96,
     });
     this.sandbagInst = new THREE.InstancedMesh(sandGeo, sandMat, MAX_SANDBAGS);
@@ -406,10 +463,10 @@ export class TerrainMeshManager {
     // Trench overhead roof slabs
     const roofGeo = new THREE.BoxGeometry(1, 1, 1);
     const roofMat = new THREE.MeshStandardMaterial({
-      color: 0x756c58,
+      color: 0x635b49,
       map: this.woodSandTex.woodMap,
       bumpMap: this.woodSandTex.woodMap,
-      bumpScale: 0.14,
+      bumpScale: 0.16,
       roughness: 0.95,
     });
     this.roofInst = new THREE.InstancedMesh(roofGeo, roofMat, MAX_NETS);
@@ -421,9 +478,9 @@ export class TerrainMeshManager {
     // Anti-FPV Net poles & translucent canopy
     const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 1, 6);
     const poleMat = new THREE.MeshStandardMaterial({
-      color: 0x453b30,
+      color: 0x3e352b,
       map: this.woodSandTex.woodMap,
-      roughness: 0.9,
+      roughness: 0.92,
     });
     this.netPoleInst = new THREE.InstancedMesh(poleGeo, poleMat, MAX_NETS * 4);
     this.netPoleInst.count = 0;
@@ -434,7 +491,7 @@ export class TerrainMeshManager {
     netGeo.rotateX(-Math.PI / 2);
     const netMat = new THREE.MeshStandardMaterial({
       map: this.netTex,
-      color: 0x627344,
+      color: 0x5c6d40,
       transparent: true,
       opacity: 0.65,
       side: THREE.DoubleSide,
@@ -456,25 +513,26 @@ export class TerrainMeshManager {
 
     const coilGeo = new THREE.TorusGeometry(0.42, 0.035, 5, 10);
     const wireMat = new THREE.MeshStandardMaterial({
-      color: 0x34383b,
-      roughness: 0.62,
-      metalness: 0.68,
+      color: 0x32363a,
+      roughness: 0.52,
+      metalness: 0.72,
     });
     this.wireCoilInst = new THREE.InstancedMesh(coilGeo, wireMat, MAX_WIRE_COILS);
     this.wireCoilInst.count = 0;
     this.wireCoilInst.castShadow = false;
     this.wireCoilInst.frustumCulled = false;
 
-    // Organic multi-cluster trees (NO cones, STRICTLY NO castShadow on foliage!)
+    // Organic multi-cluster trees with real directional sun shadows & dappled autumn leaf detail
     const trunkGeo = new THREE.CylinderGeometry(0.10, 0.27, 1, 7);
     trunkGeo.translate(0, 0.5, 0);
     const trunkMat = new THREE.MeshStandardMaterial({
-      color: 0x453427,
+      color: 0x3f2f23,
+      map: this.woodSandTex.woodMap,
       roughness: 0.96,
     });
     this.trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, MAX_TREES * 2);
     this.trunkInst.count = 0;
-    this.trunkInst.castShadow = false;
+    this.trunkInst.castShadow = true;
     this.trunkInst.receiveShadow = true;
     this.trunkInst.frustumCulled = false;
 
@@ -486,18 +544,23 @@ export class TerrainMeshManager {
     this.stumpInst.receiveShadow = true;
     this.stumpInst.frustumCulled = false;
 
-    const folGeo = createJitteredBlobGeo(1.0, 1, 17, 0.86);
+    // 80-tri jittered icosahedron (55% leaner than 180-tri dodecahedron!) so castShadow stays fast
+    const folGeo = createJitteredIcoGeo(1.0, 1, 17, 0.86);
     const folMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.95,
+      map: this.foliageTex,
+      bumpMap: this.foliageTex,
+      bumpScale: 0.16,
+      roughness: 0.94,
       metalness: 0.0,
     });
     this.foliageClusterInst = new THREE.InstancedMesh(folGeo, folMat, MAX_TREES * 3);
     this.foliageClusterInst.count = 0;
-    this.foliageClusterInst.castShadow = false;
+    this.foliageClusterInst.castShadow = true;
     this.foliageClusterInst.receiveShadow = true;
     this.foliageClusterInst.frustumCulled = false;
 
+    // Soft canopy ground AO complementing real directional tree shadows
     const treeShadowGeo = new THREE.PlaneGeometry(1, 1);
     treeShadowGeo.rotateX(-Math.PI / 2);
     this.treeShadowInst = new THREE.InstancedMesh(
@@ -505,7 +568,7 @@ export class TerrainMeshManager {
       new THREE.MeshBasicMaterial({
         map: this.contactShadowTex,
         transparent: true,
-        opacity: 0.56,
+        opacity: 0.34,
         depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -1,
@@ -518,8 +581,8 @@ export class TerrainMeshManager {
     this.treeShadowInst.receiveShadow = false;
     this.treeShadowInst.frustumCulled = false;
 
-    // Undergrowth bushes (NO castShadow!)
-    const bushGeo = createJitteredBlobGeo(0.75, 1, 53, 0.62);
+    // Undergrowth bushes (same leafy texture, NO castShadow to save shadow pass)
+    const bushGeo = createJitteredIcoGeo(0.75, 1, 53, 0.62);
     this.bushInst = new THREE.InstancedMesh(bushGeo, folMat, MAX_BUSHES);
     this.bushInst.count = 0;
     this.bushInst.castShadow = false;
@@ -546,7 +609,7 @@ export class TerrainMeshManager {
     const sWallGeo = new THREE.BoxGeometry(1, 0.88, 0.44);
     sWallGeo.translate(0, 0.44, 0);
     const sWallMat = new THREE.MeshStandardMaterial({
-      color: 0x8a857b,
+      color: 0x7e796f,
       map: this.wallTex.plasterMap,
       bumpMap: this.wallTex.bumpMap,
       bumpScale: 0.22,
@@ -561,7 +624,7 @@ export class TerrainMeshManager {
     // Scattered rocky boulders
     const boulderGeo = createJitteredBlobGeo(0.9, 0, 91, 0.65);
     const boulderMat = new THREE.MeshStandardMaterial({
-      color: 0x625f57,
+      color: 0x5c5951,
       bumpMap: this.groundTex.bumpMap,
       bumpScale: 0.2,
       roughness: 0.96,
@@ -630,6 +693,21 @@ export class TerrainMeshManager {
     );
   }
 
+  public setEnvMap(tex: THREE.Texture | null): void {
+    this.envMap = tex;
+    this.buildingsGroup.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m instanceof THREE.MeshStandardMaterial && m.userData?.usesEnvMap) {
+          m.envMap = tex;
+          m.envMapIntensity = 0.85;
+          m.needsUpdate = true;
+        }
+      }
+    });
+  }
+
   private initSuperChunks(): void {
     // Shared index buffer across all 16 super-chunks
     const indices = new Uint32Array(SUPER_CELLS * SUPER_CELLS * 6);
@@ -671,8 +749,8 @@ export class TerrainMeshManager {
             positions[vi * 3] = wx;
             positions[vi * 3 + 1] = 0;
             positions[vi * 3 + 2] = wz;
-            uvs[vi * 2] = wx / 14;
-            uvs[vi * 2 + 1] = wz / 14;
+            uvs[vi * 2] = wx / 11;
+            uvs[vi * 2 + 1] = wz / 11;
             colors[vi * 3] = 0.25;
             colors[vi * 3 + 1] = 0.28;
             colors[vi * 3 + 2] = 0.16;
@@ -887,18 +965,18 @@ export class TerrainMeshManager {
     const ny = 1 / Math.hypot(1, slope);
 
     if (surf === SURF_ROAD) {
-      this.tempColor.setHex(0x49453c);
+      this.tempColor.setHex(0x454139);
     } else if (surf === SURF_TRENCH) {
-      this.tempColor.setHex(0x3f3224);
-      this.tempColor.multiplyScalar(0.95 + micro * 1.3);
+      this.tempColor.setHex(0x362a1e);
+      this.tempColor.multiplyScalar(0.94 + micro * 1.3);
     } else if (surf === SURF_CRATER) {
-      this.tempColor.setHex(0x2a221b);
+      this.tempColor.setHex(0x241d17);
       this.tempColor.multiplyScalar(0.92 + micro * 1.2);
     } else if (surf === SURF_MUD) {
-      this.tempColor.setHex(0x634d36);
-      this.tempColor.multiplyScalar(0.95 + micro * 1.4);
+      this.tempColor.setHex(0x55422f);
+      this.tempColor.multiplyScalar(0.94 + micro * 1.4);
     } else if (surf === SURF_WATER) {
-      this.tempColor.setHex(0x3a5251);
+      this.tempColor.setHex(0x31494a);
       this.tempColor.multiplyScalar(0.98 + micro * 0.8);
     } else {
       // Deterministic rotated Eastern European agricultural field patchwork
@@ -921,23 +999,23 @@ export class TerrainMeshManager {
 
       if (fid < 0.28) {
         // Natural autumn olive grass
-        this.tempColor.setHex(0x7a8559);
+        this.tempColor.setHex(0x6e784e);
       } else if (fid < 0.54) {
         // Dry autumn straw-ochre meadow
-        this.tempColor.setHex(0xa38e63);
+        this.tempColor.setHex(0x948058);
       } else if (fid < 0.78) {
         // Plowed brown soil with subtle parallel furrow stripes
-        this.tempColor.setHex(0x745d45);
-        const furrow = Math.sin(uInField * 1.45) * 0.06;
+        this.tempColor.setHex(0x65503a);
+        const furrow = Math.sin(uInField * 1.45) * 0.045;
         this.tempColor.multiplyScalar(1.0 + furrow);
       } else {
         // Sage pasture
-        this.tempColor.setHex(0x717d56);
+        this.tempColor.setHex(0x66724c);
       }
 
       // Subtle dark hedgerow / drainage edge along field boundaries
-      if (edgeDist < 2.6) {
-        const hedgeT = (1 - edgeDist / 2.6) * 0.36;
+      if (edgeDist < 2.8) {
+        const hedgeT = (1 - edgeDist / 2.8) * 0.42;
         this.tempColor.lerp(this.borderColor, hedgeT);
         this.tempColor.multiplyScalar(0.9 + micro * 0.9);
       }
@@ -1148,10 +1226,12 @@ export class TerrainMeshManager {
     const pos: number[] = [];
     const uvs: number[] = [];
     const idx: number[] = [];
-    const halfWidth = 3.25;
+    const halfWidth = 3.65;
 
-    for (const poly of polylines) {
+    for (let polyIdx = 0; polyIdx < polylines.length; polyIdx++) {
+      const poly = polylines[polyIdx];
       if (poly.length < 2) continue;
+      const yLift = polyIdx > 0 ? 0.095 : 0.08;
 
       // 1. Clean consecutive duplicates and build vertex list
       const clean: Vec2[] = [poly[0]];
@@ -1238,10 +1318,10 @@ export class TerrainMeshManager {
 
           const baseV = pos.length / 3;
           pos.push(
-            l1x, this.getHeightAt(l1x, l1z) + 0.08, l1z,
-            r1x, this.getHeightAt(r1x, r1z) + 0.08, r1z,
-            l2x, this.getHeightAt(l2x, l2z) + 0.08, l2z,
-            r2x, this.getHeightAt(r2x, r2z) + 0.08, r2z
+            l1x, this.getHeightAt(l1x, l1z) + yLift, l1z,
+            r1x, this.getHeightAt(r1x, r1z) + yLift, r1z,
+            l2x, this.getHeightAt(l2x, l2z) + yLift, l2z,
+            r2x, this.getHeightAt(r2x, r2z) + yLift, r2z
           );
           uvs.push(0, v0, 1, v0, 0, v1, 1, v1);
           idx.push(baseV, baseV + 2, baseV + 1, baseV + 1, baseV + 2, baseV + 3);
@@ -1259,6 +1339,7 @@ export class TerrainMeshManager {
       this.roadMesh = new THREE.Mesh(geo, this.roadMat);
       this.roadMesh.receiveShadow = true;
       this.roadMesh.castShadow = false;
+      this.roadMesh.renderOrder = 1;
       this.group.add(this.roadMesh);
     }
   }
@@ -1907,22 +1988,105 @@ export class TerrainMeshManager {
     const group = new THREE.Group();
     const isWest = b.faction === 'WEST';
     const factionColor = isWest ? 0x3b8eea : 0xd93e3e;
-    const baseWallColor = isWest ? 0x6f7556 : 0x4d564f;
-    const roofColor = isWest ? 0x565a47 : 0x3a403d;
+    const baseWallColor = isWest ? 0x676f52 : 0x4b554e;
+    const roofColor = isWest ? 0x4f5543 : 0x373d3a;
 
-    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x76746b, roughness: 0.92, flatShading: true });
-    const wallMat = new THREE.MeshStandardMaterial({ color: baseWallColor, roughness: 0.85, flatShading: true });
-    const roofMat = new THREE.MeshStandardMaterial({ color: roofColor, roughness: 0.82, flatShading: true });
-    const facMat = new THREE.MeshStandardMaterial({ color: factionColor, roughness: 0.6 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x26292b, roughness: 0.8 });
+    // Grounded contact AO shadow decal beneath every base building pad
+    const aoSize = b.radius * 2.55;
+    const aoGeo = new THREE.PlaneGeometry(aoSize, aoSize);
+    aoGeo.rotateX(-Math.PI / 2);
+    const aoDisc = new THREE.Mesh(
+      aoGeo,
+      new THREE.MeshBasicMaterial({
+        map: this.contactShadowTex,
+        transparent: true,
+        opacity: 0.56,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -2,
+      })
+    );
+    aoDisc.position.y = 0.04;
+    group.add(aoDisc);
 
-    // Concrete foundation pad
+    const concreteMat = new THREE.MeshStandardMaterial({
+      color: 0x7a766c,
+      map: this.wallTex.plasterMap,
+      bumpMap: this.wallTex.bumpMap,
+      bumpScale: 0.18,
+      roughness: 0.94,
+    });
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: baseWallColor,
+      map: this.metalTex.map,
+      bumpMap: this.metalTex.bumpMap,
+      bumpScale: 0.18,
+      roughness: 0.72,
+      metalness: 0.28,
+      envMap: this.envMap,
+      envMapIntensity: 0.85,
+    });
+    wallMat.userData.usesEnvMap = true;
+    const roofMat = new THREE.MeshStandardMaterial({
+      color: roofColor,
+      map: this.metalTex.map,
+      bumpMap: this.metalTex.bumpMap,
+      bumpScale: 0.22,
+      roughness: 0.68,
+      metalness: 0.34,
+      envMap: this.envMap,
+      envMapIntensity: 0.85,
+    });
+    roofMat.userData.usesEnvMap = true;
+    const tentOliveMat = new THREE.MeshStandardMaterial({
+      color: isWest ? 0x6f7754 : 0x4c584a,
+      map: this.tentTex.map,
+      bumpMap: this.tentTex.bumpMap,
+      bumpScale: 0.22,
+      roughness: 0.92,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+    });
+    const tentMedicMat = new THREE.MeshStandardMaterial({
+      color: 0xc4beb0,
+      map: this.tentTex.map,
+      bumpMap: this.tentTex.bumpMap,
+      bumpScale: 0.22,
+      roughness: 0.93,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+    });
+    const sandbagSkirtMat = new THREE.MeshStandardMaterial({
+      color: 0x9b8f74,
+      map: this.woodSandTex.sandbagMap,
+      bumpMap: this.woodSandTex.sandbagMap,
+      bumpScale: 0.2,
+      roughness: 0.96,
+    });
+    const woodPoleMat = new THREE.MeshStandardMaterial({
+      color: 0x5c4c3a,
+      map: this.woodSandTex.woodMap,
+      roughness: 0.92,
+    });
+    const facMat = new THREE.MeshStandardMaterial({ color: factionColor, roughness: 0.62, metalness: 0.12 });
+    const darkMat = new THREE.MeshStandardMaterial({
+      color: 0x24282b,
+      roughness: 0.62,
+      metalness: 0.45,
+      envMap: this.envMap,
+      envMapIntensity: 0.85,
+    });
+    darkMat.userData.usesEnvMap = true;
+
+    // Textured concrete foundation pad
     const pad = new THREE.Mesh(
-      new THREE.CylinderGeometry(b.radius * 0.92, b.radius * 0.98, 0.4, 8),
+      new THREE.CylinderGeometry(b.radius * 0.92, b.radius * 0.98, 0.36, 8),
       concreteMat
     );
-    pad.position.y = 0.2;
+    pad.position.y = 0.18;
     pad.receiveShadow = true;
+    pad.castShadow = true;
     group.add(pad);
 
     let turret: THREE.Object3D | undefined;
@@ -1940,14 +2104,26 @@ export class TerrainMeshManager {
       main.receiveShadow = true;
       bodyGroup.add(main);
 
+      // Low sandbag bunker corners around HQ perimeter
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const sb = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.72, 0.65), sandbagSkirtMat);
+          sb.position.set(sx * 3.1, 0.72, sz * 3.9);
+          sb.castShadow = true;
+          sb.receiveShadow = true;
+          bodyGroup.add(sb);
+        }
+      }
+
       const upper = new THREE.Mesh(new THREE.BoxGeometry(5.6, 1.8, 4.8), roofMat);
       upper.position.set(-0.6, 4.7, -0.5);
       upper.castShadow = true;
+      upper.receiveShadow = true;
       bodyGroup.add(upper);
 
-      // Faction stripe
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(8.35, 0.45, 7.35), facMat);
-      stripe.position.y = 3.2;
+      // Subtle dark armor band + faction stripe
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(8.35, 0.34, 7.35), facMat);
+      stripe.position.y = 3.25;
       bodyGroup.add(stripe);
 
       // Rotating C-RAM Phalanx turret on HQ roof
@@ -1955,11 +2131,21 @@ export class TerrainMeshManager {
       cram.position.set(2.2, 4.1, 1.8);
       const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.8, 0.8, 8), darkMat);
       cram.add(ped);
+      const domeMat = new THREE.MeshStandardMaterial({
+        color: 0xbac0bc,
+        map: this.metalTex.map,
+        roughness: 0.42,
+        metalness: 0.38,
+        envMap: this.envMap,
+        envMapIntensity: 0.85,
+      });
+      domeMat.userData.usesEnvMap = true;
       const dome = new THREE.Mesh(
         new THREE.CylinderGeometry(0.48, 0.58, 1.65, 8),
-        new THREE.MeshStandardMaterial({ color: 0xd8d8d2, roughness: 0.45 })
+        domeMat
       );
       dome.position.y = 1.1;
+      dome.castShadow = true;
       cram.add(dome);
       const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 1.9, 6), darkMat);
       barrel.rotation.x = Math.PI / 2 - 0.35;
@@ -1975,30 +2161,84 @@ export class TerrainMeshManager {
       bodyGroup.add(container);
       const roof = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.35, 4.6), roofMat);
       roof.position.y = 3.1;
+      roof.castShadow = true;
       bodyGroup.add(roof);
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.55, 0.35, 4.35), facMat);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.55, 0.3, 4.35), facMat);
       stripe.position.y = 2.6;
       bodyGroup.add(stripe);
-      const crateMat = new THREE.MeshStandardMaterial({ color: 0x9b8250, roughness: 0.85 });
+      const sbFront = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.72, 0.65), sandbagSkirtMat);
+      sbFront.position.set(0, 0.7, -2.55);
+      sbFront.castShadow = true;
+      sbFront.receiveShadow = true;
+      bodyGroup.add(sbFront);
+      const crateMat = new THREE.MeshStandardMaterial({ color: 0x8f7748, map: this.woodSandTex.woodMap, roughness: 0.88 });
       for (const ox of [-1.6, -0.4, 0.8]) {
         const crate = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.75, 0.95), crateMat);
         crate.position.set(ox, 0.65, 3.0);
+        crate.castShadow = true;
         bodyGroup.add(crate);
       }
       const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 6.2, 6), darkMat);
       mast.position.set(-2.6, 3.4, -1.6);
+      mast.castShadow = true;
       bodyGroup.add(mast);
     } else if (b.kind === 'BARRACKS') {
-      for (const oz of [-1.8, 1.8]) {
-        const tent = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.9, 6.2, 6), wallMat);
-        tent.rotation.z = Math.PI / 2;
-        tent.position.set(0, 1.35, oz);
-        tent.castShadow = true;
-        tent.receiveShadow = true;
-        bodyGroup.add(tent);
+      // Twin ribbed military olive field ridge tents with gable frames, ridge poles & sandbag skirt
+      const tentLen = 6.2;
+      const tentHalfW = 1.65;
+      const wallH = 1.15;
+      const peakH = 2.75;
+      for (const oz of [-1.95, 1.95]) {
+        const baseWall = new THREE.Mesh(new THREE.BoxGeometry(tentLen, wallH, tentHalfW * 2), tentOliveMat);
+        baseWall.position.set(0, 0.34 + wallH * 0.5, oz);
+        baseWall.castShadow = true;
+        baseWall.receiveShadow = true;
+        bodyGroup.add(baseWall);
+
+        const slopeW = Math.hypot(tentHalfW + 0.18, peakH - wallH);
+        const slopeAng = Math.atan2(peakH - wallH, tentHalfW + 0.18);
+        for (const side of [-1, 1]) {
+          const panel = new THREE.Mesh(new THREE.BoxGeometry(tentLen + 0.2, 0.12, slopeW), tentOliveMat);
+          panel.position.set(0, 0.34 + wallH + (peakH - wallH) * 0.5, oz + side * (tentHalfW + 0.18) * 0.5);
+          panel.rotation.x = side * slopeAng;
+          panel.castShadow = true;
+          panel.receiveShadow = true;
+          bodyGroup.add(panel);
+        }
+        // Timber ridge beam + dark gable entrance flaps
+        const ridge = new THREE.Mesh(new THREE.BoxGeometry(tentLen + 0.4, 0.14, 0.16), woodPoleMat);
+        ridge.position.set(0, 0.34 + peakH + 0.06, oz);
+        bodyGroup.add(ridge);
+
+        const flap = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.5), darkMat);
+        flap.position.set(tentLen * 0.5 + 0.04, 1.08, oz);
+        flap.rotation.y = Math.PI / 2;
+        bodyGroup.add(flap);
+
+        const gShape = new THREE.Shape();
+        gShape.moveTo(-tentHalfW, 0);
+        gShape.lineTo(tentHalfW, 0);
+        gShape.lineTo(0, peakH - wallH);
+        gShape.closePath();
+        const gGeo = new THREE.ShapeGeometry(gShape);
+        for (const end of [-1, 1]) {
+          const gMesh = new THREE.Mesh(gGeo, tentOliveMat);
+          gMesh.position.set(end * tentLen * 0.5, 0.34 + wallH, oz);
+          gMesh.rotation.y = end > 0 ? Math.PI / 2 : -Math.PI / 2;
+          gMesh.castShadow = true;
+          bodyGroup.add(gMesh);
+        }
       }
-      const bar = new THREE.Mesh(new THREE.BoxGeometry(6.4, 0.35, 0.6), facMat);
-      bar.position.set(0, 2.75, 0);
+      // Low sandbag perimeter skirt between & beside barracks tents
+      for (const sx of [-1, 1]) {
+        const skirt = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.52, 0.56), sandbagSkirtMat);
+        skirt.position.set(0, 0.62, sx * 3.85);
+        skirt.castShadow = true;
+        skirt.receiveShadow = true;
+        bodyGroup.add(skirt);
+      }
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(6.3, 0.24, 0.55), facMat);
+      bar.position.set(0, 2.7, 0);
       bodyGroup.add(bar);
     } else if (b.kind === 'FACTORY') {
       const hangar = new THREE.Mesh(new THREE.BoxGeometry(9.2, 4.2, 7.6), roofMat);
@@ -2006,25 +2246,55 @@ export class TerrainMeshManager {
       hangar.castShadow = true;
       hangar.receiveShadow = true;
       bodyGroup.add(hangar);
-      const door = new THREE.Mesh(new THREE.BoxGeometry(5.2, 3.1, 0.4), darkMat);
-      door.position.set(0, 1.8, 3.72);
+      // Corrugated steel sliding bay door with structural framing
+      const doorMat = new THREE.MeshStandardMaterial({
+        color: 0x2a2e30,
+        map: this.metalTex.map,
+        bumpMap: this.metalTex.bumpMap,
+        bumpScale: 0.22,
+        roughness: 0.6,
+        metalness: 0.48,
+        envMap: this.envMap,
+        envMapIntensity: 0.85,
+      });
+      doorMat.userData.usesEnvMap = true;
+      const door = new THREE.Mesh(new THREE.BoxGeometry(5.2, 3.1, 0.36), doorMat);
+      door.position.set(0, 1.8, 3.74);
       bodyGroup.add(door);
       const hazard = new THREE.Mesh(
-        new THREE.BoxGeometry(5.8, 0.4, 0.5),
-        new THREE.MeshStandardMaterial({ color: 0xd4a42a, roughness: 0.6 })
+        new THREE.BoxGeometry(5.8, 0.34, 0.44),
+        new THREE.MeshStandardMaterial({ color: 0xc29528, roughness: 0.68 })
       );
-      hazard.position.set(0, 3.55, 3.74);
+      hazard.position.set(0, 3.55, 3.76);
       bodyGroup.add(hazard);
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(9.3, 0.45, 0.45), facMat);
-      stripe.position.set(0, 3.9, -3.7);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(9.3, 0.34, 0.44), facMat);
+      stripe.position.set(0, 3.9, -3.72);
       bodyGroup.add(stripe);
+      for (const side of [-1, 1]) {
+        const sb = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.68, 4.8), sandbagSkirtMat);
+        sb.position.set(side * 4.95, 0.7, 0);
+        sb.castShadow = true;
+        sb.receiveShadow = true;
+        bodyGroup.add(sb);
+      }
     } else if (b.kind === 'RESEARCH') {
-      const lab = new THREE.Mesh(new THREE.BoxGeometry(6.2, 3.0, 5.2), new THREE.MeshStandardMaterial({ color: 0x454e56, roughness: 0.68 }));
+      const labMat = new THREE.MeshStandardMaterial({
+        color: 0x4b555e,
+        map: this.metalTex.map,
+        bumpMap: this.metalTex.bumpMap,
+        bumpScale: 0.16,
+        roughness: 0.64,
+        metalness: 0.35,
+        envMap: this.envMap,
+        envMapIntensity: 0.85,
+      });
+      labMat.userData.usesEnvMap = true;
+      const lab = new THREE.Mesh(new THREE.BoxGeometry(6.2, 3.0, 5.2), labMat);
       lab.position.y = 1.7;
       lab.castShadow = true;
       lab.receiveShadow = true;
       bodyGroup.add(lab);
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.35, 0.35, 5.35), facMat);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.35, 0.28, 5.35), facMat);
       stripe.position.y = 2.9;
       bodyGroup.add(stripe);
       const dishPivot = new THREE.Group();
@@ -2032,38 +2302,100 @@ export class TerrainMeshManager {
       const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.32, 1.6, 6), darkMat);
       stem.position.y = 0.8;
       dishPivot.add(stem);
-      const dishMesh = new THREE.Mesh(
-        new THREE.CylinderGeometry(2.1, 0.35, 0.75, 10),
-        new THREE.MeshStandardMaterial({ color: 0xcbd2d8, roughness: 0.4, metalness: 0.3 })
-      );
+      const dishMat = new THREE.MeshStandardMaterial({
+        color: 0xbac2c8,
+        map: this.metalTex.map,
+        roughness: 0.38,
+        metalness: 0.42,
+        envMap: this.envMap,
+        envMapIntensity: 0.85,
+      });
+      dishMat.userData.usesEnvMap = true;
+      const dishMesh = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 0.35, 0.75, 12), dishMat);
       dishMesh.position.set(0, 2.0, 0.35);
       dishMesh.rotation.x = Math.PI * 0.32;
+      dishMesh.castShadow = true;
       dishPivot.add(dishMesh);
       bodyGroup.add(dishPivot);
       dish = dishPivot;
     } else {
-      // MEDIC_TENT with prominent Red Cross
-      const tentBody = new THREE.Mesh(
-        new THREE.BoxGeometry(5.6, 2.4, 4.4),
-        new THREE.MeshStandardMaterial({ color: 0xdcd7c8, roughness: 0.9 })
-      );
-      tentBody.position.y = 1.4;
-      tentBody.castShadow = true;
-      tentBody.receiveShadow = true;
-      bodyGroup.add(tentBody);
+      // LAZARETT: weathered khaki-cream pitched military ridge tent with sandbag skirt & Red Cross panels
+      const tw = 5.8;
+      const td = 4.6;
+      const wallH = 1.5;
+      const peakH = 3.15;
 
-      const roofCrossMat = new THREE.MeshStandardMaterial({ map: this.crossTex, roughness: 0.85 });
-      const topPanel = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.3, 3.2), roofCrossMat);
-      topPanel.position.y = 2.75;
-      bodyGroup.add(topPanel);
+      const tentBase = new THREE.Mesh(new THREE.BoxGeometry(tw, wallH, td), tentMedicMat);
+      tentBase.position.y = 0.34 + wallH * 0.5;
+      tentBase.castShadow = true;
+      tentBase.receiveShadow = true;
+      bodyGroup.add(tentBase);
 
-      const frontCross = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 1.8), roofCrossMat);
-      frontCross.position.set(0, 1.6, 2.25);
-      bodyGroup.add(frontCross);
-      const backCross = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 1.8), roofCrossMat);
-      backCross.position.set(0, 1.6, -2.25);
-      backCross.rotation.y = Math.PI;
-      bodyGroup.add(backCross);
+      const halfD = td * 0.5 + 0.22;
+      const rise = peakH - wallH;
+      const slopeLen = Math.hypot(halfD, rise);
+      const slopeAng = Math.atan2(rise, halfD);
+      for (const side of [-1, 1]) {
+        const roofPlane = new THREE.Mesh(new THREE.BoxGeometry(tw + 0.32, 0.14, slopeLen), tentMedicMat);
+        roofPlane.position.set(0, 0.34 + wallH + rise * 0.5, side * halfD * 0.5);
+        roofPlane.rotation.x = side * slopeAng;
+        roofPlane.castShadow = true;
+        roofPlane.receiveShadow = true;
+        bodyGroup.add(roofPlane);
+      }
+      // Gable triangles
+      const gShape = new THREE.Shape();
+      gShape.moveTo(-td * 0.5, 0);
+      gShape.lineTo(td * 0.5, 0);
+      gShape.lineTo(0, rise);
+      gShape.closePath();
+      const gGeo = new THREE.ShapeGeometry(gShape);
+      for (const end of [-1, 1]) {
+        const gMesh = new THREE.Mesh(gGeo, tentMedicMat);
+        gMesh.position.set(end * tw * 0.5, 0.34 + wallH, 0);
+        gMesh.rotation.y = end > 0 ? Math.PI / 2 : -Math.PI / 2;
+        gMesh.castShadow = true;
+        bodyGroup.add(gMesh);
+      }
+      // Wooden ridge beam
+      const ridgeBeam = new THREE.Mesh(new THREE.BoxGeometry(tw + 0.5, 0.16, 0.18), woodPoleMat);
+      ridgeBeam.position.y = 0.34 + peakH + 0.08;
+      bodyGroup.add(ridgeBeam);
+
+      // Dark olive entrance flap
+      const entryFlap = new THREE.Mesh(new THREE.PlaneGeometry(1.45, 1.4), tentOliveMat);
+      entryFlap.position.set(0, 0.34 + 0.7, td * 0.5 + 0.04);
+      bodyGroup.add(entryFlap);
+
+      // Low sandbag base skirt around perimeter
+      for (const sz of [-1, 1]) {
+        const skirt = new THREE.Mesh(new THREE.BoxGeometry(tw + 0.65, 0.52, 0.55), sandbagSkirtMat);
+        skirt.position.set(0, 0.58, sz * (td * 0.5 + 0.28));
+        skirt.castShadow = true;
+        skirt.receiveShadow = true;
+        bodyGroup.add(skirt);
+      }
+
+      // Weathered Red Cross panels on pitched roof & entrance gable
+      const roofCrossMat = new THREE.MeshStandardMaterial({
+        map: this.crossTex,
+        color: 0xd8d3c8,
+        roughness: 0.9,
+      });
+      const frontRoofCross = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 1.9), roofCrossMat);
+      frontRoofCross.position.set(0, 0.34 + wallH + rise * 0.52 + 0.09, halfD * 0.48);
+      frontRoofCross.rotation.x = -Math.PI / 2 + slopeAng;
+      bodyGroup.add(frontRoofCross);
+
+      const backRoofCross = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 1.9), roofCrossMat);
+      backRoofCross.position.set(0, 0.34 + wallH + rise * 0.52 + 0.09, -halfD * 0.48);
+      backRoofCross.rotation.x = -Math.PI / 2 - slopeAng;
+      bodyGroup.add(backRoofCross);
+
+      const sideCross = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 1.3), roofCrossMat);
+      sideCross.position.set(tw * 0.5 + 0.05, 0.34 + 1.05, 0);
+      sideCross.rotation.y = Math.PI / 2;
+      bodyGroup.add(sideCross);
     }
 
     group.add(bodyGroup);

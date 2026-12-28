@@ -43,11 +43,11 @@ async function falFetch(url, options = {}) {
 }
 
 const TEXTURES = [
-  ['ground_grass_mud', 'Top-down seamless game terrain texture of muddy Eastern European autumn grass, damp brown soil, dry straw tufts, subtle clover, flat even overcast lighting, no shadows, photorealistic PBR albedo'],
-  ['ground_field', 'Top-down seamless game terrain texture of plowed dark brown Eastern European farmland soil with muted dry autumn stubble rows, flat even overcast lighting, no directional shadows, photorealistic PBR albedo'],
-  ['road_asphalt', 'Top-down seamless game texture of weathered cracked dark grey rural Eastern European asphalt road surface with fine gravel grit and slight tire wear, flat overcast lighting, no shadows, PBR albedo'],
-  ['wall_eastern', 'Front-view flat seamless game texture of weathered Eastern European rural plaster and exposed old muted red brick facade with light rain grime, flat even overcast lighting, no shadows, PBR albedo'],
-  ['roof_tiles', 'Top-down flat seamless game texture of weathered dark terracotta and mossy slate roof tiles in neat horizontal courses, flat even overcast lighting, no shadows, PBR albedo'],
+  ['ground_grass_mud', 'Full-frame flat vertical photograph looking straight down at a mowed dry autumn lawn pasture, short muted olive-green and tan grass mixed with sparse damp brown soil, uniform fine blade texture filling the entire frame edge to edge, soft cloudy overcast daylight, even exposure'],
+  ['ground_field', 'Full-frame flat vertical photograph looking straight down at damp dark brown soil and crushed dry autumn dirt in a flat harvested farm field, fine crumbly earth and tiny bits of straw filling the entire frame edge to edge, soft cloudy overcast daylight, flat even exposure'],
+  ['road_asphalt', 'Full-frame flat vertical photograph looking straight down at a continuous smooth dark grey asphalt highway tarmac surface, tiny uniform fine crushed black basalt gravel aggregate filling the entire frame edge to edge, matte weathered road bitumen, soft cloudy overcast daylight, even exposure'],
+  ['wall_eastern', 'Full-frame flat vertical photograph of weathered warm off-white painted concrete stucco wall surface, fine sandy plaster grit and subtle age patina filling the entire frame edge to edge, soft cloudy overcast daylight, flat even exposure'],
+  ['roof_tiles', 'Full-frame flat vertical photograph of weathered dark charcoal-slate and muted russet European clay roof shingles in straight regular horizontal courses filling the entire frame edge to edge, faint moss patina, soft cloudy overcast daylight, flat even exposure'],
 ];
 
 const PORTRAITS = [
@@ -78,32 +78,53 @@ function validFile(fp, minBytes = 2000) {
   }
 }
 
-async function generateFluxImage(prompt, outPath, size = 'square') {
-  if (validFile(outPath)) {
+async function generateFluxImage(prompt, outPath, size = 'square', opts = {}) {
+  const { force = false, preferDev = false } = opts;
+  if (!force && validFile(outPath)) {
     console.log(`[SKIP] ${path.basename(outPath)}`);
     return outPath;
   }
-  const res = await falFetch('https://fal.run/fal-ai/flux/schnell', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      prompt,
-      image_size: size,
-      num_inference_steps: 4,
-      output_format: 'jpeg',
-      num_images: 1,
-      enable_safety_checker: false,
-    }),
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    console.error(`[FAIL] Flux ${path.basename(outPath)}: HTTP ${res.status} ${txt.slice(0, 200)}`);
-    return null;
+  const endpoints = preferDev
+    ? [
+        {
+          url: 'https://fal.run/fal-ai/flux/dev',
+          body: { prompt, image_size: size, num_inference_steps: 28, guidance_scale: 3.5, output_format: 'jpeg', num_images: 1, enable_safety_checker: false },
+        },
+        {
+          url: 'https://fal.run/fal-ai/flux/schnell',
+          body: { prompt, image_size: size, num_inference_steps: 4, output_format: 'jpeg', num_images: 1, enable_safety_checker: false },
+        },
+      ]
+    : [
+        {
+          url: 'https://fal.run/fal-ai/flux/schnell',
+          body: { prompt, image_size: size, num_inference_steps: 4, output_format: 'jpeg', num_images: 1, enable_safety_checker: false },
+        },
+      ];
+
+  let imgUrl = null;
+  let usedEndpoint = '';
+  for (const ep of endpoints) {
+    const res = await falFetch(ep.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(ep.body),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      console.warn(`[WARN] ${ep.url} ${path.basename(outPath)}: HTTP ${res.status} ${txt.slice(0, 200)}`);
+      continue;
+    }
+    const json = await res.json();
+    if (json.images?.[0]?.url) {
+      imgUrl = json.images[0].url;
+      usedEndpoint = ep.url.split('/').pop();
+      break;
+    }
+    console.warn(`[WARN] ${ep.url} ${path.basename(outPath)}: missing image URL`);
   }
-  const json = await res.json();
-  const imgUrl = json.images?.[0]?.url;
   if (!imgUrl) {
-    console.error(`[FAIL] Flux ${path.basename(outPath)}: missing image URL`);
+    console.error(`[FAIL] Flux ${path.basename(outPath)}: all endpoints failed`);
     return null;
   }
   const imgRes = await fetch(imgUrl);
@@ -113,7 +134,7 @@ async function generateFluxImage(prompt, outPath, size = 'square') {
   }
   const buf = Buffer.from(await imgRes.arrayBuffer());
   fs.writeFileSync(outPath, buf);
-  console.log(`[OK]   Image ${path.basename(outPath)}: ${buf.length} B (url cached)`);
+  console.log(`[OK]   Image ${path.basename(outPath)} (${usedEndpoint}): ${buf.length} B`);
   return imgUrl;
 }
 
@@ -235,17 +256,25 @@ async function runPool(items, worker, concurrency = 3) {
 }
 
 async function main() {
-  const mode = process.argv[2] || 'all';
+  const args = process.argv.slice(2);
+  const mode = args.find((a) => !a.startsWith('--')) || 'all';
+  const forceTextures = args.includes('--force-textures');
 
-  if (mode === 'all' || mode === 'images') {
+  if (mode === 'all' || mode === 'images' || mode === 'textures') {
     console.log('--- Generating 5 photoreal textures ---');
     const tRes = await runPool(
       TEXTURES,
-      ([name, prompt]) => generateFluxImage(prompt, path.join(RAW_TEX_DIR, `${name}.jpg`), 'square_hd'),
+      ([name, prompt]) =>
+        generateFluxImage(prompt, path.join(RAW_TEX_DIR, `${name}.jpg`), 'square_hd', {
+          force: forceTextures,
+          preferDev: true,
+        }),
       3
     );
     console.log(`Textures ok: ${tRes.filter(Boolean).length}/${TEXTURES.length}`);
+  }
 
+  if (mode === 'all' || mode === 'images') {
     console.log('--- Generating 8 unit portraits ---');
     const pRes = await runPool(
       PORTRAITS,

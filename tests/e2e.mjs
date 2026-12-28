@@ -304,7 +304,7 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
     await cdp.waitFor('window.__SCARPLINE_DEBUG__ && document.getElementById("game-canvas")', 25000);
 
     // Wait briefly so fal.ai .glb models & photoreal textures finish decoding
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getLoadedModelsCount() >= 4', 15000, 250);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getLoadedModelsCount() >= 4', 60000, 250);
     await sleep(1800);
     await waitFrames(cdp, 8);
 

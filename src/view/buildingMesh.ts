@@ -1,11 +1,106 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { WorldBuildingState } from '../sim/types';
 import {
   createBuildingWallTextures,
+  createContactShadowTexture,
   createRoofTexture,
   createWindowTexture,
   createWoodSandbagTextures,
 } from './textures';
+
+/**
+ * Merges static child meshes sharing the same material and shadow flags inside `root`
+ * into single draw calls while preserving relative transforms and FloorView cutaway groups.
+ */
+function mergeStaticGroupByMaterial(root: THREE.Group): void {
+  root.updateMatrixWorld(true);
+  const invRoot = root.matrixWorld.clone().invert();
+  const relMat = new THREE.Matrix4();
+
+  interface Bucket {
+    material: THREE.Material;
+    castShadow: boolean;
+    receiveShadow: boolean;
+    geos: THREE.BufferGeometry[];
+  }
+  const buckets = new Map<string, Bucket>();
+  const origMeshes: THREE.Mesh[] = [];
+
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    if (Array.isArray(obj.material)) return;
+    origMeshes.push(obj);
+    const key = `${obj.material.uuid}|${obj.castShadow ? 1 : 0}|${obj.receiveShadow ? 1 : 0}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        material: obj.material,
+        castShadow: obj.castShadow,
+        receiveShadow: obj.receiveShadow,
+        geos: [],
+      };
+      buckets.set(key, bucket);
+    }
+
+    const baseGeo = obj.geometry;
+    const g = baseGeo.index ? baseGeo.toNonIndexed() : baseGeo.clone();
+    if (!g.attributes.normal) {
+      g.computeVertexNormals();
+    }
+    if (!g.attributes.uv) {
+      const count = g.attributes.position.count;
+      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+    }
+    for (const attrName of Object.keys(g.attributes)) {
+      if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+        g.deleteAttribute(attrName);
+      }
+    }
+    relMat.multiplyMatrices(invRoot, obj.matrixWorld);
+    g.applyMatrix4(relMat);
+    bucket.geos.push(g);
+  });
+
+  if (origMeshes.length <= 1) {
+    for (const bucket of buckets.values()) {
+      for (const g of bucket.geos) g.dispose();
+    }
+    return;
+  }
+
+  const mergedResults: Array<{ geo: THREE.BufferGeometry; bucket: Bucket }> = [];
+  let ok = true;
+  for (const bucket of buckets.values()) {
+    const merged = mergeGeometries(bucket.geos, false);
+    for (const g of bucket.geos) g.dispose();
+    if (!merged) {
+      ok = false;
+      break;
+    }
+    mergedResults.push({ geo: merged, bucket });
+  }
+
+  if (!ok) {
+    for (const r of mergedResults) r.geo.dispose();
+    return;
+  }
+
+  const disposedOrigGeos = new Set<THREE.BufferGeometry>();
+  for (const m of origMeshes) {
+    if (!disposedOrigGeos.has(m.geometry)) {
+      disposedOrigGeos.add(m.geometry);
+      m.geometry.dispose();
+    }
+  }
+  root.clear();
+  for (const r of mergedResults) {
+    const mesh = new THREE.Mesh(r.geo, r.bucket.material);
+    mesh.castShadow = r.bucket.castShadow;
+    mesh.receiveShadow = r.bucket.receiveShadow;
+    root.add(mesh);
+  }
+}
 
 interface BuildingEntry {
   group: THREE.Group;
@@ -26,10 +121,10 @@ interface WallPalette {
 
 function pickWallPalette(id: number): WallPalette {
   const palettes: WallPalette[] = [
-    { wall: 0xc8bfa8, trim: 0x7e7668, roof: 0x7c4636, useBrick: false }, // warm stucco + weathered terracotta
-    { wall: 0xb0b5ae, trim: 0x6f736d, roof: 0x454d54, useBrick: false }, // Soviet muted concrete + slate
-    { wall: 0xc2a984, trim: 0x7c6a52, roof: 0x5c4234, useBrick: false }, // ochre plaster + oxide roof
-    { wall: 0xc9aba0, trim: 0x74665c, roof: 0x3d4349, useBrick: true },  // weathered brick + dark charcoal slate
+    { wall: 0xb8af9a, trim: 0x716a5d, roof: 0x8a5240, useBrick: false }, // warm stucco + weathered terracotta
+    { wall: 0x9fa59e, trim: 0x626660, roof: 0x525a62, useBrick: false }, // muted concrete + slate
+    { wall: 0xb39b78, trim: 0x6e5e48, roof: 0x694c3c, useBrick: false }, // ochre plaster + oxide roof
+    { wall: 0xb89a8f, trim: 0x675b52, roof: 0x484f57, useBrick: true },  // weathered brick + dark charcoal slate
   ];
   return palettes[id % palettes.length];
 }
@@ -238,6 +333,7 @@ export class BuildingMeshManager {
   private readonly roofTex = createRoofTexture();
   private readonly woodSandTex = createWoodSandbagTextures();
   private readonly winTex = createWindowTexture();
+  private readonly contactShadowTex = createContactShadowTexture();
 
   private readonly winMat: THREE.MeshStandardMaterial;
   private readonly sillMat: THREE.MeshStandardMaterial;
@@ -249,6 +345,7 @@ export class BuildingMeshManager {
   private readonly brickRubbleMat: THREE.MeshStandardMaterial;
   private readonly chimneyMat: THREE.MeshStandardMaterial;
   private readonly capMat: THREE.MeshStandardMaterial;
+  private readonly contactShadowMat: THREE.MeshBasicMaterial;
 
   private readonly sharedMats: Set<THREE.Material>;
 
@@ -314,6 +411,15 @@ export class BuildingMeshManager {
       roughness: 0.88,
       metalness: 0.1,
     });
+    this.contactShadowMat = new THREE.MeshBasicMaterial({
+      map: this.contactShadowTex,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
 
     this.sharedMats = new Set([
       this.winMat,
@@ -326,7 +432,14 @@ export class BuildingMeshManager {
       this.brickRubbleMat,
       this.chimneyMat,
       this.capMat,
+      this.contactShadowMat,
     ]);
+  }
+
+  public setEnvMap(tex: THREE.Texture | null): void {
+    this.winMat.envMap = tex;
+    this.winMat.envMapIntensity = 0.9;
+    this.winMat.needsUpdate = true;
   }
 
   public setFloorViewCutaway(enabled: boolean): void {
@@ -413,7 +526,7 @@ export class BuildingMeshManager {
     const roofMat = new THREE.MeshStandardMaterial({
       map: this.roofTex.map,
       bumpMap: this.roofTex.bumpMap,
-      bumpScale: 0.28,
+      bumpScale: 0.36,
       color: pal.roof,
       roughness: 0.88,
       metalness: 0.04,
@@ -429,6 +542,15 @@ export class BuildingMeshManager {
     const d = b.depth;
     const intact = Math.max(0, Math.min(b.floors, b.intactFloors));
     const wallT = 0.36;
+
+    // Soft feathered ground contact AO shadow skirt anchoring building to the earth
+    const aoGeo = new THREE.PlaneGeometry(w + 2.8, d + 2.8);
+    aoGeo.rotateX(-Math.PI / 2);
+    const aoMesh = new THREE.Mesh(aoGeo, this.contactShadowMat);
+    aoMesh.position.y = 0.04;
+    aoMesh.castShadow = false;
+    aoMesh.receiveShadow = false;
+    group.add(aoMesh);
 
     // Ground stone foundation plinth
     const plinth = new THREE.Mesh(makeWallBoxGeo(w + 0.56, 0.4, d + 0.56, 3.6), trimMat);
@@ -537,6 +659,7 @@ export class BuildingMeshManager {
           strip.position.y = FLOOR_HEIGHT - 0.24;
           fullWalls.add(strip);
         }
+        mergeStaticGroupByMaterial(fullWalls);
         fg.add(fullWalls);
 
         // Waist-high cutaway stub walls + low interior room divider (FloorView ON)
@@ -557,6 +680,7 @@ export class BuildingMeshManager {
         const div = new THREE.Mesh(new THREE.BoxGeometry(w * 0.6, 0.42, 0.18), trimMat);
         div.position.set(-w * 0.1, 0.42, 0);
         stubWalls.add(div);
+        mergeStaticGroupByMaterial(stubWalls);
         fg.add(stubWalls);
 
         floorGroups.push(fg);
@@ -595,6 +719,7 @@ export class BuildingMeshManager {
           roofGroup.add(deb);
         }
       }
+      mergeStaticGroupByMaterial(roofGroup);
       group.add(roofGroup);
       rubbleGroup.visible = false;
     } else {
@@ -622,6 +747,7 @@ export class BuildingMeshManager {
         chunk.receiveShadow = true;
         rubbleGroup.add(chunk);
       }
+      mergeStaticGroupByMaterial(rubbleGroup);
       group.add(rubbleGroup);
       rubbleGroup.visible = true;
     }
