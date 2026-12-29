@@ -44,6 +44,9 @@ import modelT90Url from './models/t90.glb?url';
 import modelBmp3Url from './models/bmp3.glb?url';
 import modelLorryUrl from './models/lorry.glb?url';
 import modelDiggerUrl from './models/digger.glb?url';
+import propWreckedCarUrl from './models/wrecked_car.glb?url';
+import propFieldGeneratorUrl from './models/field_generator.glb?url';
+import propFarmTractorUrl from './models/farm_tractor.glb?url';
 
 import type { RadioCueKind, UnitKind } from '../sim/types';
 
@@ -106,6 +109,14 @@ export const MODEL_ASSETS = {
   AMMO_TRUCK: modelLorryUrl,
   DIGGER: modelDiggerUrl,
 } as const;
+
+export const PROP_MODEL_ASSETS = {
+  WRECKED_CAR: propWreckedCarUrl,
+  FIELD_GENERATOR: propFieldGeneratorUrl,
+  FARM_TRACTOR: propFarmTractorUrl,
+} as const;
+
+export type PropModelKind = keyof typeof PROP_MODEL_ASSETS;
 
 /**
  * Decodes data URIs (inlined by vite-plugin-singlefile) purely in JS with zero

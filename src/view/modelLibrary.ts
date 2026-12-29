@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { loadBinaryAsset, MODEL_ASSETS } from '../assets/manifest';
+import { loadBinaryAsset, MODEL_ASSETS, PROP_MODEL_ASSETS, type PropModelKind } from '../assets/manifest';
 import type { VehicleUnitKind } from '../sim/types';
 
 interface ModelSpec {
@@ -717,3 +717,220 @@ export class ModelLibrary {
     this.templatesByUrl.clear();
   }
 }
+
+const PROP_SPECS: Record<PropModelKind, ModelSpec> = {
+  WRECKED_CAR: {
+    url: PROP_MODEL_ASSETS.WRECKED_CAR,
+    lengthM: 4.35,
+    rotY: 0,
+    targetP75: 88,
+    tintRgb: [0.84, 0.76, 0.70],
+    fallbackHex: 0x5d6e75,
+  },
+  FIELD_GENERATOR: {
+    url: PROP_MODEL_ASSETS.FIELD_GENERATOR,
+    lengthM: 2.55,
+    rotY: 0,
+    targetP75: 84,
+    tintRgb: [0.82, 0.88, 0.76],
+    fallbackHex: 0x4b5741,
+  },
+  FARM_TRACTOR: {
+    url: PROP_MODEL_ASSETS.FARM_TRACTOR,
+    lengthM: 4.1,
+    rotY: 0,
+    targetP75: 90,
+    tintRgb: [0.76, 0.84, 0.82],
+    fallbackHex: 0x5a6e72,
+  },
+};
+
+const PROP_KINDS: PropModelKind[] = ['WRECKED_CAR', 'FIELD_GENERATOR', 'FARM_TRACTOR'];
+
+/**
+ * Zero-`blob:` loader for low-poly battlefield prop GLBs (wrecked car, field generator, farm tractor).
+ * Keeps vehicle ModelLibrary counts unchanged (6/6) while exposing independent prop counts.
+ */
+export class PropModelLibrary {
+  private readonly loader = new GLTFLoader();
+  private readonly templatesByKind = new Map<PropModelKind, THREE.Group>();
+  private readonly loadingKinds = new Set<PropModelKind>();
+  private readonly ownedTextures: THREE.Texture[] = [];
+  private readonly ownedGeometries: THREE.BufferGeometry[] = [];
+  private readonly ownedMaterials: THREE.Material[] = [];
+  private envMap: THREE.Texture | null = null;
+
+  private loadedCount = 0;
+  private texturedCount = 0;
+  private loadedVersion = 0;
+  private disposed = false;
+
+  constructor(autoStart = true) {
+    if (autoStart) {
+      for (const kind of PROP_KINDS) {
+        this.ensureLoaded(kind);
+      }
+    }
+  }
+
+  public setEnvMap(tex: THREE.Texture | null): void {
+    this.envMap = tex;
+    for (const m of this.ownedMaterials) {
+      if (m instanceof THREE.MeshStandardMaterial) {
+        m.envMap = tex;
+        m.envMapIntensity = 0.85;
+        m.needsUpdate = true;
+      }
+    }
+  }
+
+  public ensureLoaded(kind: PropModelKind): void {
+    if (this.disposed || this.templatesByKind.has(kind) || this.loadingKinds.has(kind)) return;
+    const spec = PROP_SPECS[kind];
+    if (!spec) return;
+    this.loadingKinds.add(kind);
+    void this.loadOne(kind, spec);
+  }
+
+  private async loadOne(kind: PropModelKind, spec: ModelSpec): Promise<void> {
+    try {
+      const arrayBuffer = await loadBinaryAsset(spec.url);
+      if (this.disposed) return;
+
+      const stripped = extractAndStripGlbImages(arrayBuffer);
+      const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
+
+      const decodedImages = new Map<number, HTMLImageElement>();
+      if (stripped) {
+        const wanted = stripped.materialBaseColorImage.get(0) ?? 0;
+        const im = stripped.images[wanted];
+        if (im && im.bytes.length >= 16) {
+          try {
+            const htmlImg = await decodeImageFromBytes(im.bytes, im.mimeType);
+            if (this.disposed) return;
+            decodedImages.set(wanted, htmlImg);
+          } catch (imgErr) {
+            console.warn(`[PropModelLibrary] Embedded texture decode failed for ${kind}:`, imgErr);
+          }
+        }
+      }
+
+      const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+        this.loader.parse(parseBuf, '', (res) => resolve(res), (err) => reject(err));
+      });
+      if (this.disposed) return;
+
+      const primaryImgIdx = stripped?.materialBaseColorImage.get(0) ?? 0;
+      const primaryImg = decodedImages.get(primaryImgIdx) ?? null;
+      const pbrMaps = primaryImg ? buildVehiclePbrMaps(primaryImg, spec) : createFallbackArmorMaps(spec);
+      this.ownedTextures.push(pbrMaps.map, pbrMaps.bumpMap, pbrMaps.roughnessMap);
+
+      const pivot = this.normalizeScene(gltf.scene, spec, pbrMaps);
+      this.templatesByKind.set(kind, pivot);
+      this.loadedCount++;
+      if (primaryImg !== null) {
+        this.texturedCount++;
+      }
+      this.loadedVersion++;
+    } catch (err) {
+      console.warn(`[PropModelLibrary] Failed to load prop GLB for ${kind}:`, err);
+    } finally {
+      this.loadingKinds.delete(kind);
+    }
+  }
+
+  private normalizeScene(rawScene: THREE.Group, spec: ModelSpec, pbrMaps: VehiclePbrMaps): THREE.Group {
+    const pivot = new THREE.Group();
+    const inner = new THREE.Group();
+    rawScene.rotation.y = spec.rotY;
+    inner.add(rawScene);
+    inner.updateMatrixWorld(true);
+
+    const box = new THREE.Box3().setFromObject(inner);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const longestHoriz = Math.max(size.x, size.z, 0.001);
+    const scale = spec.lengthM / longestHoriz;
+
+    inner.scale.setScalar(scale);
+    inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+    pivot.add(inner);
+
+    const seenGeo = new Set<THREE.BufferGeometry>();
+    const seenMat = new Set<THREE.Material>();
+
+    rawScene.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+
+      if (obj.geometry && !seenGeo.has(obj.geometry)) {
+        seenGeo.add(obj.geometry);
+        if (!obj.geometry.attributes.normal) {
+          obj.geometry.computeVertexNormals();
+        }
+        this.ownedGeometries.push(obj.geometry);
+      }
+
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (!m || seenMat.has(m)) continue;
+        seenMat.add(m);
+        this.ownedMaterials.push(m);
+        if (m instanceof THREE.MeshStandardMaterial) {
+          m.flatShading = false;
+          m.color.setHex(0xffffff);
+          m.map = pbrMaps.map;
+          m.bumpMap = pbrMaps.bumpMap;
+          m.bumpScale = 0.04;
+          m.roughnessMap = pbrMaps.roughnessMap;
+          m.roughness = 0.88;
+          m.metalness = 0.22;
+          m.envMap = this.envMap;
+          m.envMapIntensity = 0.85;
+          m.needsUpdate = true;
+        }
+      }
+    });
+
+    pivot.updateMatrixWorld(true);
+    return pivot;
+  }
+
+  public getModel(kind: PropModelKind): THREE.Group | null {
+    const tpl = this.templatesByKind.get(kind);
+    if (!tpl) {
+      this.ensureLoaded(kind);
+      return null;
+    }
+    return tpl.clone(true);
+  }
+
+  public getLoadedCount(): number {
+    return this.loadedCount;
+  }
+
+  public getTexturedModelsCount(): number {
+    return this.texturedCount;
+  }
+
+  public getLoadedVersion(): number {
+    return this.loadedVersion;
+  }
+
+  public getTotalCount(): number {
+    return PROP_KINDS.length;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    for (const g of this.ownedGeometries) g.dispose();
+    for (const m of this.ownedMaterials) m.dispose();
+    for (const t of this.ownedTextures) t.dispose();
+    this.ownedGeometries.length = 0;
+    this.ownedMaterials.length = 0;
+    this.ownedTextures.length = 0;
+    this.templatesByKind.clear();
+  }
+}
+

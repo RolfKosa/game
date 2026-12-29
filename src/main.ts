@@ -1644,6 +1644,14 @@ function bootstrap(): void {
       const r = renderer as unknown as { getTexturedModelsCount?: () => number };
       return typeof r.getTexturedModelsCount === 'function' ? r.getTexturedModelsCount() : 0;
     },
+    getLoadedPropModelsCount: () => {
+      const r = renderer as unknown as { getLoadedPropModelsCount?: () => number };
+      return typeof r.getLoadedPropModelsCount === 'function' ? r.getLoadedPropModelsCount() : 0;
+    },
+    getTexturedPropModelsCount: () => {
+      const r = renderer as unknown as { getTexturedPropModelsCount?: () => number };
+      return typeof r.getTexturedPropModelsCount === 'function' ? r.getTexturedPropModelsCount() : 0;
+    },
     getRenderStats: () => {
       const r = renderer as unknown as {
         getDebugStats?: () => { webglActive: boolean; drawCalls: number; triangles: number; fpvActive: boolean };

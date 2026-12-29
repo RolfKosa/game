@@ -70,6 +70,12 @@ const MODELS = [
   ['digger', 'Isolated single heavy military yellow-olive tracked battlefield excavator digger with articulated boom arm, clean 3/4 isometric studio render centered on a pure plain solid white background, full vehicle visible, no ground shadow, no text'],
 ];
 
+const PROPS = [
+  ['wrecked_car', 'Isolated single abandoned weathered Eastern European sedan car with faded dusty blue-grey paint and dented hood, clean 3/4 isometric studio product render centered on a pure plain solid white background, full car visible, no ground shadow, no text'],
+  ['field_generator', 'Isolated single olive-drab military diesel field power generator on heavy steel skid frame with exhaust pipe and control box, clean 3/4 isometric studio product render centered on a pure plain solid white background, full generator visible, no ground shadow, no text'],
+  ['farm_tractor', 'Isolated single weathered old Eastern European agricultural farm tractor in muted faded blue-rust paint with large rear wheels, clean 3/4 isometric studio product render centered on a pure plain solid white background, full tractor visible, no ground shadow, no text'],
+];
+
 function validFile(fp, minBytes = 2000) {
   try {
     return fs.existsSync(fp) && fs.statSync(fp).size >= minBytes;
@@ -241,6 +247,112 @@ async function generateGlbModel([name, prompt]) {
   return false;
 }
 
+async function generatePropGlb([name, prompt]) {
+  const glbPath = path.join(RAW_MOD_DIR, `${name}.glb`);
+  if (validFile(glbPath, 10000)) {
+    console.log(`[SKIP] Prop ${name}.glb (${fs.statSync(glbPath).size} B)`);
+    return true;
+  }
+
+  // Step 1: Generate clean isolated reference image via Flux dev (fallback schnell)
+  const refPath = path.join(RAW_MOD_DIR, `${name}_ref.jpg`);
+  const imageUrl = await generateFluxImage(prompt, refPath, 'square_hd', { force: true, preferDev: true });
+  if (!imageUrl) {
+    console.error(`[FAIL] Prop ref ${name}: image generation failed`);
+    return false;
+  }
+
+  // Step 2: Convert image -> low-poly PBR GLB via fal.ai fallback chain
+  const providers = [
+    {
+      name: 'tripo3d/p2',
+      url: 'https://queue.fal.run/tripo3d/p2/image-to-3d',
+      body: { image_url: imageUrl, face_limit: 2200, texture: true, pbr: true, texture_quality: 'standard' },
+    },
+    {
+      name: 'tripo3d/v2.5',
+      url: 'https://queue.fal.run/tripo3d/tripo/v2.5/image-to-3d',
+      body: { image_url: imageUrl, face_limit: 2200, pbr: true },
+    },
+    {
+      name: 'fal-ai/trellis',
+      url: 'https://queue.fal.run/fal-ai/trellis',
+      body: { image_url: imageUrl, texture_size: 512, mesh_simplify: 0.96, ss_sampling_steps: 12, slat_sampling_steps: 12 },
+    },
+  ];
+
+  for (const prov of providers) {
+    console.log(`[TRY]  ${prov.name} -> ${name}.glb`);
+    const submitRes = await falFetch(prov.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(prov.body),
+    });
+    if (!submitRes.ok) {
+      const txt = await submitRes.text().catch(() => '');
+      console.warn(`[WARN] ${prov.name} submit ${name}: HTTP ${submitRes.status} ${txt.slice(0, 220)}`);
+      continue;
+    }
+    const q = await submitRes.json();
+    const statusUrl = q.status_url || `${prov.url}/requests/${q.request_id}/status`;
+    const responseUrl = q.response_url || `${prov.url}/requests/${q.request_id}`;
+    console.log(`[QUEUE] ${prov.name} ${name} request=${q.request_id}`);
+
+    const start = Date.now();
+    let failed = false;
+    while (Date.now() - start < 240000) {
+      await new Promise((r) => setTimeout(r, 4000));
+      const stRes = await falFetch(statusUrl);
+      if (!stRes.ok) {
+        console.warn(`[POLL] ${prov.name} ${name} HTTP ${stRes.status}`);
+        continue;
+      }
+      const st = await stRes.json();
+      if (st.status === 'COMPLETED') {
+        const doneRes = await falFetch(responseUrl);
+        if (!doneRes.ok) {
+          console.warn(`[WARN] ${prov.name} response ${name}: HTTP ${doneRes.status}`);
+          failed = true;
+          break;
+        }
+        const result = await doneRes.json();
+        const glbUrl =
+          result.pbr_model?.url ||
+          result.model_mesh?.url ||
+          result.model_glb?.url ||
+          result.mesh?.url ||
+          result.glb?.url ||
+          result.model_urls?.glb?.url;
+        if (!glbUrl) {
+          console.warn(`[WARN] ${prov.name} ${name}: no GLB url in keys=${Object.keys(result).join(',')}`);
+          failed = true;
+          break;
+        }
+        const dl = await fetch(glbUrl);
+        if (!dl.ok) {
+          console.warn(`[WARN] GLB download ${name}: HTTP ${dl.status}`);
+          failed = true;
+          break;
+        }
+        const buf = Buffer.from(await dl.arrayBuffer());
+        fs.writeFileSync(glbPath, buf);
+        console.log(`[OK]   Prop GLB ${name}.glb via ${prov.name}: ${buf.length} B`);
+        return true;
+      }
+      if (st.status === 'FAILED' || st.status === 'CANCELLED') {
+        console.warn(`[WARN] ${prov.name} ${name}: status=${st.status}`);
+        failed = true;
+        break;
+      }
+    }
+    if (!failed) {
+      console.warn(`[WARN] ${prov.name} ${name}: timed out`);
+    }
+  }
+  console.error(`[FAIL] All 3D providers failed for prop ${name}`);
+  return false;
+}
+
 async function runPool(items, worker, concurrency = 3) {
   let idx = 0;
   const out = [];
@@ -288,6 +400,12 @@ async function main() {
     console.log('--- Generating 6 hero 3D GLB models (Flux -> Trellis) ---');
     const mRes = await runPool(MODELS, generateGlbModel, 3);
     console.log(`Models ok: ${mRes.filter(Boolean).length}/${MODELS.length}`);
+  }
+
+  if (mode === 'all' || mode === 'props') {
+    console.log('--- Generating 3 low-poly PBR battlefield prop GLBs (Flux -> Tripo/Trellis) ---');
+    const prRes = await runPool(PROPS, generatePropGlb, 3);
+    console.log(`Props ok: ${prRes.filter(Boolean).length}/${PROPS.length}`);
   }
 }
 

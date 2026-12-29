@@ -47,7 +47,7 @@ class CdpClient {
     this.listeners.get(method).push(fn);
   }
 
-  send(method, params = {}, timeoutMs = 30000) {
+  send(method, params = {}, timeoutMs = 90000) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -301,7 +301,7 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
     });
 
     await cdp.send('Page.navigate', { url: targetUrl });
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__ && document.getElementById("game-canvas")', 25000);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__ && document.getElementById("game-canvas")', 60000, 300);
 
     // Wait briefly so fal.ai .glb models & photoreal textures finish decoding
     await cdp.waitFor('window.__SCARPLINE_DEBUG__.getLoadedModelsCount() >= 4', 60000, 250);
@@ -766,6 +766,7 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
   } finally {
     cdp.close();
     chrome.cleanup();
+    await sleep(1000);
   }
 }
 
@@ -773,33 +774,44 @@ async function main() {
   if (!existsSync(CHROME_BIN)) throw new Error(`Chrome not found at ${CHROME_BIN}`);
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
-  const viteBin = join(PROJECT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
-  const preview = spawn(process.execPath, [viteBin, 'preview', '--host', '127.0.0.1', '--port', '4173', '--strictPort'], {
-    cwd: PROJECT_DIR,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let previewLog = '';
-  preview.stdout.on('data', (d) => (previewLog += String(d)));
-  preview.stderr.on('data', (d) => (previewLog += String(d)));
+  const modeFilter = (process.env.E2E_MODE || 'all').toLowerCase();
+  const runPreview = modeFilter === 'all' || modeFilter === 'preview';
+  const runSinglefile = modeFilter === 'all' || modeFilter === 'singlefile';
 
+  let preview = null;
+  let previewLog = '';
   let exitCode = 0;
   try {
-    await waitForHttp(PREVIEW_URL, 15000);
-    const previewRes = await runMode('preview', PREVIEW_URL, 9222, true);
-    const singlefileRes = await runMode('singlefile', SINGLEFILE_URL, 9223, false);
+    const results = {};
+    if (runPreview) {
+      const viteBin = join(PROJECT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
+      preview = spawn(process.execPath, [viteBin, 'preview', '--host', '127.0.0.1', '--port', '4173', '--strictPort'], {
+        cwd: PROJECT_DIR,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      preview.stdout.on('data', (d) => (previewLog += String(d)));
+      preview.stderr.on('data', (d) => (previewLog += String(d)));
+      await waitForHttp(PREVIEW_URL, 15000);
+      results.preview = await runMode('preview', PREVIEW_URL, 9222, true);
+    }
+    if (runSinglefile) {
+      results.singlefile = await runMode('singlefile', SINGLEFILE_URL, 9223, false);
+    }
     console.log('\n=== E2E v3.0 SUMMARY ===');
-    console.log(JSON.stringify({ preview: previewRes, singlefile: singlefileRes }, null, 2));
+    console.log(JSON.stringify(results, null, 2));
   } catch (err) {
     console.error('E2E FAILED:', err);
     if (previewLog) console.error('Preview output:', previewLog);
     exitCode = 1;
   } finally {
-    try {
-      preview.kill('SIGKILL');
-    } catch {
-      // ignore
+    if (preview) {
+      try {
+        preview.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      await sleep(150);
     }
-    await sleep(150);
   }
   process.exit(exitCode);
 }

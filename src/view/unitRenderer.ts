@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { FPV_LORRY_JAM_RADIUS } from '../sim/constants';
 import type {
   DroneState,
@@ -17,9 +18,320 @@ import {
   createContactShadowTexture,
   createFireballAtlasTexture,
   createMuzzleFlashTexture,
+  createRedCrossTexture,
   createShockwaveTexture,
   createSmokeAtlasTexture,
+  createSoldierCamoTexture,
+  createSoldierHeadTexture,
 } from './textures';
+
+/**
+ * Merges static part geometries into a single non-indexed BufferGeometry containing
+ * only position, normal, and uv attributes so InstancedMesh rendering stays at 1 draw call.
+ */
+function mergeNormalizedGeos(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const prepared: THREE.BufferGeometry[] = [];
+  for (const raw of parts) {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    if (!g.attributes.uv) {
+      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+    }
+    for (const key of Object.keys(g.attributes)) {
+      if (key !== 'position' && key !== 'normal' && key !== 'uv') {
+        g.deleteAttribute(key);
+      }
+    }
+    prepared.push(g);
+    raw.dispose();
+  }
+  const merged = mergeGeometries(prepared, false);
+  for (const g of prepared) g.dispose();
+  if (!merged) {
+    throw new Error('Failed to merge soldier sub-geometries');
+  }
+  return merged;
+}
+
+function buildSoldierTorsoGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  // Tapered combat tunic
+  const tunic = new THREE.BoxGeometry(0.44, 0.56, 0.28, 1, 2, 1);
+  const pos = tunic.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    if (y > 0.1) {
+      pos.setX(i, pos.getX(i) * 1.15);
+      pos.setZ(i, pos.getZ(i) * 0.94);
+    } else if (y < -0.1) {
+      pos.setX(i, pos.getX(i) * 0.84);
+      pos.setZ(i, pos.getZ(i) * 0.86);
+    } else {
+      pos.setZ(i, pos.getZ(i) * 1.06);
+    }
+  }
+  tunic.computeVertexNormals();
+  parts.push(tunic);
+
+  // Front & back ballistic plate carrier panels
+  const plateF = new THREE.BoxGeometry(0.36, 0.36, 0.08);
+  plateF.translate(0, 0.03, 0.145);
+  parts.push(plateF);
+  const plateB = new THREE.BoxGeometry(0.35, 0.35, 0.07);
+  plateB.translate(0, 0.04, -0.14);
+  parts.push(plateB);
+
+  // Shoulder pads / harness straps
+  for (const sx of [-0.14, 0.14]) {
+    const strap = new THREE.BoxGeometry(0.08, 0.08, 0.30);
+    strap.translate(sx, 0.25, 0);
+    parts.push(strap);
+  }
+
+  // 3 angled chest mag pouches
+  for (const px of [-0.105, 0, 0.105]) {
+    const pouch = new THREE.BoxGeometry(0.085, 0.14, 0.065);
+    pouch.translate(px, -0.05, 0.195);
+    parts.push(pouch);
+  }
+
+  // Tactical hip belt + side utility pouches
+  const belt = new THREE.BoxGeometry(0.42, 0.075, 0.28);
+  belt.translate(0, -0.23, 0);
+  parts.push(belt);
+  for (const sx of [-0.22, 0.22]) {
+    const sp = new THREE.BoxGeometry(0.07, 0.11, 0.12);
+    sp.translate(sx, -0.22, 0.02);
+    parts.push(sp);
+  }
+
+  // Molded assault daypack on rear
+  const pack = new THREE.BoxGeometry(0.30, 0.34, 0.14);
+  pack.translate(0, 0.04, -0.22);
+  parts.push(pack);
+
+  // Neck collar
+  const neck = new THREE.CylinderGeometry(0.095, 0.11, 0.09, 7);
+  neck.translate(0, 0.31, 0);
+  parts.push(neck);
+
+  return mergeNormalizedGeos(parts);
+}
+
+function buildSoldierArmsGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  // Right aiming arm (upper arm down-forward + bent forearm gripping rifle pistol grip)
+  const rShoulder = new THREE.SphereGeometry(0.085, 7, 6);
+  rShoulder.translate(0.25, 0.16, 0.01);
+  parts.push(rShoulder);
+  const rUpper = new THREE.CylinderGeometry(0.062, 0.054, 0.28, 7);
+  rUpper.rotateX(0.55);
+  rUpper.rotateZ(-0.22);
+  rUpper.translate(0.24, 0.07, 0.10);
+  parts.push(rUpper);
+  const rFore = new THREE.CylinderGeometry(0.052, 0.045, 0.24, 7);
+  rFore.rotateX(Math.PI * 0.48);
+  rFore.rotateY(-0.35);
+  rFore.translate(0.18, -0.01, 0.24);
+  parts.push(rFore);
+  const rHand = new THREE.BoxGeometry(0.07, 0.07, 0.08);
+  rHand.translate(0.13, 0.0, 0.31);
+  parts.push(rHand);
+
+  // Left support arm reaching across chest to forward handguard
+  const lShoulder = new THREE.SphereGeometry(0.085, 7, 6);
+  lShoulder.translate(-0.25, 0.16, 0.01);
+  parts.push(lShoulder);
+  const lUpper = new THREE.CylinderGeometry(0.062, 0.054, 0.30, 7);
+  lUpper.rotateX(0.85);
+  lUpper.rotateZ(0.45);
+  lUpper.translate(-0.18, 0.08, 0.14);
+  parts.push(lUpper);
+  const lFore = new THREE.CylinderGeometry(0.052, 0.044, 0.30, 7);
+  lFore.rotateX(Math.PI * 0.46);
+  lFore.rotateY(0.68);
+  lFore.translate(0.02, 0.02, 0.34);
+  parts.push(lFore);
+  const lHand = new THREE.BoxGeometry(0.07, 0.068, 0.08);
+  lHand.translate(0.12, 0.03, 0.46);
+  parts.push(lHand);
+
+  return mergeNormalizedGeos(parts);
+}
+
+function buildSoldierHelmetGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const helmetPts = [
+    new THREE.Vector2(0.14, -0.025),
+    new THREE.Vector2(0.185, -0.04),
+    new THREE.Vector2(0.205, 0.015),
+    new THREE.Vector2(0.18, 0.105),
+    new THREE.Vector2(0.105, 0.165),
+    new THREE.Vector2(0.001, 0.175),
+  ];
+  parts.push(new THREE.LatheGeometry(helmetPts, 10));
+
+  // Forehead NVG mount shroud bracket
+  const nvg = new THREE.BoxGeometry(0.085, 0.085, 0.045);
+  nvg.translate(0, 0.05, 0.185);
+  parts.push(nvg);
+
+  // Side accessory rails & tactical comms headset ear-muffs
+  for (const sx of [-1, 1]) {
+    const rail = new THREE.BoxGeometry(0.028, 0.035, 0.17);
+    rail.translate(sx * 0.19, 0.01, 0.0);
+    parts.push(rail);
+    const muff = new THREE.CylinderGeometry(0.055, 0.055, 0.055, 7);
+    muff.rotateZ(Math.PI * 0.5);
+    muff.translate(sx * 0.165, -0.055, -0.01);
+    parts.push(muff);
+  }
+  return mergeNormalizedGeos(parts);
+}
+
+function buildSoldierLegGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  // Tapered combat trouser thigh
+  const thigh = new THREE.CylinderGeometry(0.09, 0.075, 0.28, 7);
+  thigh.translate(0, -0.14, 0);
+  parts.push(thigh);
+
+  // Molded tactical knee pad
+  const knee = new THREE.SphereGeometry(0.068, 6, 5);
+  knee.scale(0.95, 1.0, 0.85);
+  knee.translate(0, -0.28, 0.042);
+  parts.push(knee);
+
+  // Lower shin trouser
+  const shin = new THREE.CylinderGeometry(0.072, 0.058, 0.22, 7);
+  shin.translate(0, -0.39, 0);
+  parts.push(shin);
+
+  // Combat boot ankle + forward foot
+  const boot = new THREE.BoxGeometry(0.115, 0.095, 0.22);
+  boot.translate(0, -0.495, 0.048);
+  parts.push(boot);
+
+  return mergeNormalizedGeos(parts);
+}
+
+function buildRifleGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const stock = new THREE.BoxGeometry(0.05, 0.095, 0.20);
+  stock.translate(0, -0.01, -0.28);
+  parts.push(stock);
+  const rec = new THREE.BoxGeometry(0.058, 0.088, 0.26);
+  rec.translate(0, 0.01, -0.05);
+  parts.push(rec);
+  const grip = new THREE.BoxGeometry(0.04, 0.10, 0.045);
+  grip.rotateX(0.28);
+  grip.translate(0, -0.065, -0.14);
+  parts.push(grip);
+  const mag = new THREE.BoxGeometry(0.036, 0.15, 0.058);
+  mag.rotateX(-0.22);
+  mag.translate(0, -0.085, 0.0);
+  parts.push(mag);
+  const guard = new THREE.BoxGeometry(0.052, 0.068, 0.24);
+  guard.translate(0, 0.012, 0.19);
+  parts.push(guard);
+  const barrel = new THREE.CylinderGeometry(0.016, 0.018, 0.30, 6);
+  barrel.rotateX(Math.PI * 0.5);
+  barrel.translate(0, 0.018, 0.42);
+  parts.push(barrel);
+  const flash = new THREE.CylinderGeometry(0.022, 0.018, 0.055, 6);
+  flash.rotateX(Math.PI * 0.5);
+  flash.translate(0, 0.018, 0.57);
+  parts.push(flash);
+  const optic = new THREE.BoxGeometry(0.046, 0.052, 0.085);
+  optic.translate(0, 0.075, -0.04);
+  parts.push(optic);
+  return mergeNormalizedGeos(parts);
+}
+
+function buildMgGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const stock = new THREE.BoxGeometry(0.06, 0.11, 0.22);
+  stock.translate(0, -0.01, -0.32);
+  parts.push(stock);
+  const rec = new THREE.BoxGeometry(0.085, 0.105, 0.34);
+  rec.translate(0, 0.01, -0.06);
+  parts.push(rec);
+  const ammoBox = new THREE.BoxGeometry(0.11, 0.14, 0.11);
+  ammoBox.translate(-0.075, -0.065, 0.02);
+  parts.push(ammoBox);
+  const shroud = new THREE.CylinderGeometry(0.036, 0.04, 0.32, 7);
+  shroud.rotateX(Math.PI * 0.5);
+  shroud.translate(0, 0.018, 0.26);
+  parts.push(shroud);
+  const barrel = new THREE.CylinderGeometry(0.02, 0.024, 0.34, 6);
+  barrel.rotateX(Math.PI * 0.5);
+  barrel.translate(0, 0.022, 0.56);
+  parts.push(barrel);
+  // Folded bipod legs under muzzle
+  for (const sx of [-0.032, 0.032]) {
+    const leg = new THREE.CylinderGeometry(0.009, 0.009, 0.24, 4);
+    leg.rotateX(Math.PI * 0.5);
+    leg.translate(sx, -0.032, 0.42);
+    parts.push(leg);
+  }
+  const handle = new THREE.BoxGeometry(0.045, 0.045, 0.09);
+  handle.translate(0, 0.082, 0.04);
+  parts.push(handle);
+  return mergeNormalizedGeos(parts);
+}
+
+function buildAtGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  // Shoulder-fired rocket launcher tube
+  const tube = new THREE.CylinderGeometry(0.056, 0.052, 1.08, 8);
+  tube.rotateX(Math.PI * 0.5);
+  tube.translate(0, 0, 0.08);
+  parts.push(tube);
+  // Rear venturi exhaust cone
+  const cone = new THREE.CylinderGeometry(0.055, 0.088, 0.16, 8);
+  cone.rotateX(Math.PI * 0.5);
+  cone.translate(0, 0, -0.52);
+  parts.push(cone);
+  // Front protective collar & warhead cap
+  const frontRing = new THREE.CylinderGeometry(0.072, 0.072, 0.08, 8);
+  frontRing.rotateX(Math.PI * 0.5);
+  frontRing.translate(0, 0, 0.58);
+  parts.push(frontRing);
+  // Optical sight + trigger grip
+  const sight = new THREE.BoxGeometry(0.055, 0.085, 0.12);
+  sight.translate(-0.065, 0.045, 0.14);
+  parts.push(sight);
+  const grip = new THREE.BoxGeometry(0.04, 0.11, 0.055);
+  grip.translate(0, -0.095, 0.14);
+  parts.push(grip);
+  return mergeNormalizedGeos(parts);
+}
+
+function buildSniperGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const stock = new THREE.BoxGeometry(0.05, 0.10, 0.28);
+  stock.translate(0, -0.015, -0.28);
+  parts.push(stock);
+  const rec = new THREE.BoxGeometry(0.056, 0.08, 0.34);
+  rec.translate(0, 0.008, -0.02);
+  parts.push(rec);
+  const barrel = new THREE.CylinderGeometry(0.014, 0.018, 0.62, 6);
+  barrel.rotateX(Math.PI * 0.5);
+  barrel.translate(0, 0.018, 0.44);
+  parts.push(barrel);
+  const supp = new THREE.CylinderGeometry(0.024, 0.024, 0.18, 7);
+  supp.rotateX(Math.PI * 0.5);
+  supp.translate(0, 0.018, 0.80);
+  parts.push(supp);
+  const scope = new THREE.CylinderGeometry(0.028, 0.024, 0.28, 7);
+  scope.rotateX(Math.PI * 0.5);
+  scope.translate(0, 0.082, 0.02);
+  parts.push(scope);
+  const bipod = new THREE.BoxGeometry(0.08, 0.04, 0.18);
+  bipod.translate(0, -0.032, 0.32);
+  parts.push(bipod);
+  return mergeNormalizedGeos(parts);
+}
 
 const MAX_SOLDIERS = 512;
 const MAX_STRETCHERS = 48;
@@ -246,18 +558,23 @@ export class UnitRenderer {
   private readonly modelLibrary = new ModelLibrary(true);
   private appliedModelVersion = -1;
 
-  // Instanced soldiers (material.color = 0xffffff when using setColorAt!)
+  // Instanced sculpted soldiers (material.color = 0xffffff when using setColorAt!)
   private readonly torsoInst: THREE.InstancedMesh;
+  private readonly armsInst: THREE.InstancedMesh;
   private readonly headInst: THREE.InstancedMesh;
   private readonly helmetInst: THREE.InstancedMesh;
   private readonly legLeftInst: THREE.InstancedMesh;
   private readonly legRightInst: THREE.InstancedMesh;
-  private readonly gunInst: THREE.InstancedMesh;
+  private readonly rifleInst: THREE.InstancedMesh;
+  private readonly mgInst: THREE.InstancedMesh;
+  private readonly atInst: THREE.InstancedMesh;
+  private readonly sniperInst: THREE.InstancedMesh;
   private readonly markerInst: THREE.InstancedMesh;
   private readonly shoulderInst: THREE.InstancedMesh;
   private readonly medicPackInst: THREE.InstancedMesh;
   private readonly antennaInst: THREE.InstancedMesh;
   private readonly contactShadowInst: THREE.InstancedMesh;
+  private readonly weaponMat: THREE.MeshStandardMaterial;
 
   // Instanced stretchers (canvas bed + twin poles)
   private readonly stretcherBedInst: THREE.InstancedMesh;
@@ -319,101 +636,138 @@ export class UnitRenderer {
   constructor(private readonly getHeightAt: (x: number, z: number) => number = () => 0) {
     this.group.name = 'units-root';
 
-    const whiteStd = () =>
+    const camoTex = createSoldierCamoTexture();
+    const headTex = createSoldierHeadTexture();
+    const crossTex = createRedCrossTexture();
+
+    const makeCamoStd = () =>
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
-        roughness: 0.84,
-        metalness: 0.05,
+        map: camoTex.map,
+        bumpMap: camoTex.bumpMap,
+        bumpScale: 0.08,
+        roughness: 0.88,
+        metalness: 0.04,
       });
 
-    // Contoured plate carrier vest torso (scaled 1.25x for heroic RTS readability)
-    const torsoGeo = new THREE.BoxGeometry(0.46, 0.56, 0.30, 1, 2, 1);
-    const tPos = torsoGeo.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < tPos.count; i++) {
-      const y = tPos.getY(i);
-      const x = tPos.getX(i);
-      const z = tPos.getZ(i);
-      if (y > 0.1) {
-        tPos.setX(i, x * 1.12); // broader shoulders
-        tPos.setZ(i, z * 0.92);
-      } else if (y < -0.1) {
-        tPos.setX(i, x * 0.86); // tapered waist/belt
-        tPos.setZ(i, z * 0.86);
-      } else {
-        tPos.setZ(i, z * 1.08); // plate carrier chest bulk
-      }
-    }
-    torsoGeo.computeVertexNormals();
-
-    // Rounded combat helmet with subtle flared brim (bottom-to-top for outward normals)
-    const helmetPts = [
-      new THREE.Vector2(0.15, -0.03),
-      new THREE.Vector2(0.19, -0.045),
-      new THREE.Vector2(0.225, -0.025), // subtle brim flare
-      new THREE.Vector2(0.20, 0.03),
-      new THREE.Vector2(0.17, 0.11),
-      new THREE.Vector2(0.09, 0.16),
-      new THREE.Vector2(0.001, 0.17),
-    ];
-    const helmetGeo = new THREE.LatheGeometry(helmetPts, 9);
-
-    // Distinct left/right legs pivoted at hip (y=0 -> bottom at -0.54 before scale)
-    const legGeo = new THREE.BoxGeometry(0.16, 0.54, 0.19);
-    legGeo.translate(0, -0.27, 0);
-
-    // Apply 1.25x heroic RTS soldier scale to geometries
+    // Sculpted modern infantry geometries scaled by SOLDIER_SCALE (1.25x heroic RTS readability)
+    const torsoGeo = buildSoldierTorsoGeo();
     torsoGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
-    const headGeo = new THREE.SphereGeometry(0.155 * SOLDIER_SCALE, 8, 6);
+
+    const armsGeo = buildSoldierArmsGeo();
+    armsGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+
+    const headGeo = new THREE.SphereGeometry(0.145 * SOLDIER_SCALE, 10, 8);
+    // Align sphere UV face region toward +Z
+    headGeo.rotateY(-Math.PI * 0.5);
+
+    const helmetGeo = buildSoldierHelmetGeo();
     helmetGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+
+    const legGeo = buildSoldierLegGeo();
     legGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
-    const gunGeo = new THREE.BoxGeometry(0.08 * SOLDIER_SCALE, 0.10 * SOLDIER_SCALE, 0.88 * SOLDIER_SCALE);
-    const markerGeo = new THREE.BoxGeometry(0.32 * SOLDIER_SCALE, 0.075 * SOLDIER_SCALE, 0.30 * SOLDIER_SCALE);
-    const shoulderGeo = new THREE.BoxGeometry(0.56 * SOLDIER_SCALE, 0.11 * SOLDIER_SCALE, 0.24 * SOLDIER_SCALE);
-    const medicPackGeo = new THREE.BoxGeometry(0.34 * SOLDIER_SCALE, 0.36 * SOLDIER_SCALE, 0.18 * SOLDIER_SCALE);
-    const antennaGeo = new THREE.CylinderGeometry(0.026 * SOLDIER_SCALE, 0.032 * SOLDIER_SCALE, 1.0 * SOLDIER_SCALE, 4);
+
+    const rifleGeo = buildRifleGeo();
+    rifleGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+    const mgGeo = buildMgGeo();
+    mgGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+    const atGeo = buildAtGeo();
+    atGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+    const sniperGeo = buildSniperGeo();
+    sniperGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+
+    // Subtle tactical faction IFF tape rings (helmet rim band + left upper-sleeve tape)
+    const markerGeo = new THREE.CylinderGeometry(
+      0.194 * SOLDIER_SCALE,
+      0.204 * SOLDIER_SCALE,
+      0.044 * SOLDIER_SCALE,
+      12,
+      1,
+      true
+    );
+    const shoulderGeo = new THREE.CylinderGeometry(
+      0.076 * SOLDIER_SCALE,
+      0.072 * SOLDIER_SCALE,
+      0.068 * SOLDIER_SCALE,
+      8,
+      1,
+      true
+    );
+
+    const medicPackGeo = new THREE.BoxGeometry(0.32 * SOLDIER_SCALE, 0.34 * SOLDIER_SCALE, 0.16 * SOLDIER_SCALE);
+    const antennaGeo = mergeNormalizedGeos([
+      (() => {
+        const box = new THREE.BoxGeometry(0.24, 0.28, 0.13);
+        box.translate(0, -0.34, 0);
+        return box;
+      })(),
+      (() => {
+        const whip = new THREE.CylinderGeometry(0.012, 0.018, 0.92, 4);
+        whip.translate(0.08, 0.20, 0);
+        return whip;
+      })(),
+    ]);
+    antennaGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
+
+    this.weaponMat = new THREE.MeshStandardMaterial({
+      color: 0x202428,
+      roughness: 0.44,
+      metalness: 0.56,
+    });
+
+    const iffMat = () =>
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.55,
+        metalness: 0.06,
+        side: THREE.DoubleSide,
+      });
 
     // Soldier body parts
-    this.torsoInst = new THREE.InstancedMesh(torsoGeo, whiteStd(), MAX_SOLDIERS);
-    this.headInst = new THREE.InstancedMesh(headGeo, whiteStd(), MAX_SOLDIERS);
-    this.helmetInst = new THREE.InstancedMesh(helmetGeo, whiteStd(), MAX_SOLDIERS);
-    this.legLeftInst = new THREE.InstancedMesh(legGeo, whiteStd(), MAX_SOLDIERS);
-    this.legRightInst = new THREE.InstancedMesh(legGeo, whiteStd(), MAX_SOLDIERS);
-    this.gunInst = new THREE.InstancedMesh(
-      gunGeo,
-      new THREE.MeshStandardMaterial({ color: 0x1a1d20, roughness: 0.5, metalness: 0.58 }),
+    this.torsoInst = new THREE.InstancedMesh(torsoGeo, makeCamoStd(), MAX_SOLDIERS);
+    this.armsInst = new THREE.InstancedMesh(armsGeo, makeCamoStd(), MAX_SOLDIERS);
+    this.headInst = new THREE.InstancedMesh(
+      headGeo,
+      new THREE.MeshStandardMaterial({ color: 0xffffff, map: headTex, roughness: 0.72, metalness: 0.08 }),
       MAX_SOLDIERS
     );
-    // High-contrast faction helmet IFF band + shoulder badge strip
-    this.markerInst = new THREE.InstancedMesh(
-      markerGeo,
-      new THREE.MeshBasicMaterial({ color: 0xffffff }),
-      MAX_SOLDIERS
-    );
-    this.shoulderInst = new THREE.InstancedMesh(
-      shoulderGeo,
-      new THREE.MeshBasicMaterial({ color: 0xffffff }),
-      MAX_SOLDIERS
-    );
-    // Medic cross backpack
+    this.helmetInst = new THREE.InstancedMesh(helmetGeo, makeCamoStd(), MAX_SOLDIERS);
+    this.legLeftInst = new THREE.InstancedMesh(legGeo, makeCamoStd(), MAX_SOLDIERS);
+    this.legRightInst = new THREE.InstancedMesh(legGeo, makeCamoStd(), MAX_SOLDIERS);
+
+    this.rifleInst = new THREE.InstancedMesh(rifleGeo, this.weaponMat, MAX_SOLDIERS);
+    this.mgInst = new THREE.InstancedMesh(mgGeo, this.weaponMat, MAX_SOLDIERS);
+    this.atInst = new THREE.InstancedMesh(atGeo, this.weaponMat, MAX_SOLDIERS);
+    this.sniperInst = new THREE.InstancedMesh(sniperGeo, this.weaponMat, MAX_SOLDIERS);
+
+    // Authentic subtle faction IFF tape bands
+    this.markerInst = new THREE.InstancedMesh(markerGeo, iffMat(), MAX_SOLDIERS);
+    this.shoulderInst = new THREE.InstancedMesh(shoulderGeo, iffMat(), MAX_SOLDIERS);
+
+    // Medic trauma backpack with Red Cross panel
     this.medicPackInst = new THREE.InstancedMesh(
       medicPackGeo,
-      new THREE.MeshStandardMaterial({ color: 0xe6e0d0, roughness: 0.82 }),
+      new THREE.MeshStandardMaterial({ map: crossTex, color: 0xe6dfd0, roughness: 0.85 }),
       MAX_SOLDIERS
     );
-    // FPV operator antenna mast
+    // FPV operator radio pack + dark whip antenna
     this.antennaInst = new THREE.InstancedMesh(
       antennaGeo,
-      new THREE.MeshBasicMaterial({ color: 0xf4c542 }),
+      new THREE.MeshStandardMaterial({ color: 0x3b4032, roughness: 0.72, metalness: 0.25 }),
       MAX_SOLDIERS
     );
 
     for (const inst of [
       this.torsoInst,
+      this.armsInst,
       this.headInst,
       this.helmetInst,
       this.legLeftInst,
       this.legRightInst,
-      this.gunInst,
+      this.rifleInst,
+      this.mgInst,
+      this.atInst,
+      this.sniperInst,
       this.markerInst,
       this.shoulderInst,
       this.medicPackInst,
@@ -627,6 +981,9 @@ export class UnitRenderer {
 
   public setEnvMap(tex: THREE.Texture | null): void {
     this.modelLibrary.setEnvMap(tex);
+    this.weaponMat.envMap = tex;
+    this.weaponMat.envMapIntensity = 0.85;
+    this.weaponMat.needsUpdate = true;
   }
 
   public consumeFlashEvents(): FlashEvent[] {
@@ -667,6 +1024,10 @@ export class UnitRenderer {
     soldierMap: Map<number, SoldierState>
   ): void {
     let n = 0;
+    let rifleN = 0;
+    let mgN = 0;
+    let atN = 0;
+    let sniperN = 0;
     let medicN = 0;
     let antN = 0;
     let stretcherN = 0;
@@ -683,52 +1044,68 @@ export class UnitRenderer {
       const sq = squadMap.get(s.squadId);
       const selected = !!sq?.selected;
 
-      // Higher-contrast NATO olive/tan vs East dark EMR forest-green camo tones
-      const uniformHex = isWest ? 0x7b8158 : 0x3f4e43;
-      const vestHex = isWest ? 0x62573f : 0x2d3830;
-      const pantsHex = isWest ? 0x686a4b : 0x344138;
-      const skinHex = 0x9b7e62;
-      const markerHex = isWest ? 0x3da8ff : 0xff4c4c;
+      // Rich European theater MultiCam olive-tan (WEST) vs dark EMR forest green (EAST)
+      const uniformHex = isWest ? 0x9aa072 : 0x4c5d4e;
+      const vestHex = isWest ? 0x7b7152 : 0x3b483d;
+      const pantsHex = isWest ? 0x848660 : 0x425144;
+      const markerHex = isWest ? 0x2e8fe6 : 0xc93a3a;
       const darkFactor = s.downed ? 0.56 : s.suppression > 55 ? 0.84 : 1.0;
 
       // Posture & stride animation scaled by SOLDIER_SCALE (1.25x heroic readability)
       const isMoving = s.targetPos !== null && !s.downed && s.posture !== 'CARRIED' && s.posture !== 'DRAGGED';
       const phase = this.animTime * 9.8 + s.id * 1.7;
-      const bob = isMoving ? Math.abs(Math.sin(phase)) * 0.065 * SOLDIER_SCALE : 0;
-      const stride = isMoving ? Math.sin(phase) * (s.posture === 'CROUCH' ? 0.28 : 0.44) : 0;
+      const bob = isMoving ? Math.abs(Math.sin(phase)) * 0.055 * SOLDIER_SCALE : 0;
+      const stride = isMoving ? Math.sin(phase) * (s.posture === 'CROUCH' ? 0.24 : 0.44) : 0;
 
       const baseY = s.y;
       let torsoY = baseY + 0.83 * SOLDIER_SCALE + bob;
-      let headY = baseY + 1.29 * SOLDIER_SCALE + bob;
-      let hipY = baseY + 0.55 * SOLDIER_SCALE + bob * 0.35;
+      let headY = baseY + 1.28 * SOLDIER_SCALE + bob;
+      let hipY = baseY + 0.55 * SOLDIER_SCALE + bob * 0.3;
       let tiltX = 0;
+      let leftLegRotX = stride;
+      let rightLegRotX = -stride;
+      let leftLegRotZ = 0;
+      let rightLegRotZ = 0;
       let legScaleY = 1.0;
-      let gunY = baseY + 0.89 * SOLDIER_SCALE + bob;
-      let gunZOff = 0.40 * SOLDIER_SCALE;
-      let shadowScale = 0.96;
+      let armPitch = 0;
+      let gunY = baseY + 0.90 * SOLDIER_SCALE + bob;
+      let gunZOff = 0.34 * SOLDIER_SCALE;
+      let shadowScale = 0.98;
 
       if (s.posture === 'CROUCH') {
-        torsoY = baseY + 0.58 * SOLDIER_SCALE + bob * 0.55;
-        headY = baseY + 0.98 * SOLDIER_SCALE + bob * 0.55;
-        hipY = baseY + 0.34 * SOLDIER_SCALE;
-        legScaleY = 0.62;
-        gunY = baseY + 0.64 * SOLDIER_SCALE;
-        tiltX = 0.24;
-        shadowScale = 1.04;
+        // Authentic tactical kneeling stance (right knee planted forward, left braced back)
+        torsoY = baseY + 0.61 * SOLDIER_SCALE + bob * 0.45;
+        headY = baseY + 1.03 * SOLDIER_SCALE + bob * 0.45;
+        hipY = baseY + 0.35 * SOLDIER_SCALE;
+        leftLegRotX = 0.56 + stride * 0.5;
+        rightLegRotX = -0.98 - stride * 0.5;
+        legScaleY = 0.78;
+        gunY = baseY + 0.68 * SOLDIER_SCALE;
+        gunZOff = 0.36 * SOLDIER_SCALE;
+        tiltX = 0.20;
+        armPitch = -0.14;
+        shadowScale = 1.06;
       } else if (s.posture === 'PRONE' || s.posture === 'DOWNED' || s.posture === 'DRAGGED') {
         tiltX = Math.PI * 0.48;
-        torsoY = baseY + 0.20 * SOLDIER_SCALE;
+        torsoY = baseY + 0.19 * SOLDIER_SCALE;
         headY = baseY + 0.24 * SOLDIER_SCALE;
-        hipY = baseY + 0.16 * SOLDIER_SCALE;
-        legScaleY = 0.92;
-        gunY = baseY + 0.28 * SOLDIER_SCALE;
-        gunZOff = 0.58 * SOLDIER_SCALE;
+        hipY = baseY + 0.15 * SOLDIER_SCALE;
+        leftLegRotX = tiltX;
+        rightLegRotX = tiltX;
+        leftLegRotZ = -0.14;
+        rightLegRotZ = 0.14;
+        legScaleY = 0.95;
+        gunY = baseY + 0.24 * SOLDIER_SCALE;
+        gunZOff = 0.52 * SOLDIER_SCALE;
+        armPitch = 0.18;
         shadowScale = 1.48;
       } else if (s.posture === 'CARRIED') {
         tiltX = Math.PI * 0.48;
         torsoY = baseY + 0.72 * SOLDIER_SCALE;
         headY = baseY + 0.76 * SOLDIER_SCALE;
         hipY = baseY + 0.68 * SOLDIER_SCALE;
+        leftLegRotX = tiltX;
+        rightLegRotX = tiltX;
         gunY = baseY + 0.76 * SOLDIER_SCALE;
         shadowScale = 0.72;
       }
@@ -738,14 +1115,14 @@ export class UnitRenderer {
       const rightX = cosF;
       const rightZ = -sinF;
 
-      // Ground contact shadow disc (visually grounds every soldier!)
+      // Ground contact shadow disc
       this.dummy.position.set(s.x, baseY + 0.05, s.z);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.set(shadowScale, 1, shadowScale * (tiltX > 0.8 ? 1.45 : 1.0));
       this.dummy.updateMatrix();
       this.contactShadowInst.setMatrixAt(n, this.dummy.matrix);
 
-      // Contoured plate carrier torso
+      // Sculpted plate carrier torso + belt + assault pack
       this.dummy.position.set(s.x, torsoY, s.z);
       this.dummy.rotation.set(tiltX, s.facing, 0);
       this.dummy.scale.set(1, 1, 1);
@@ -754,84 +1131,101 @@ export class UnitRenderer {
       this.tempColor.setHex(uniformHex).multiplyScalar(darkFactor);
       this.torsoInst.setColorAt(n, this.tempColor);
 
-      // Head / face
-      const headOff = tiltX > 0.8 ? 0.47 * SOLDIER_SCALE : 0;
+      // Articulated two-handed aiming arms
+      const armFwd = tiltX > 0.8 ? 0.18 * SOLDIER_SCALE : 0;
+      const armY = tiltX > 0.8 ? torsoY + 0.04 * SOLDIER_SCALE : torsoY + 0.08 * SOLDIER_SCALE;
+      this.dummy.position.set(s.x + sinF * armFwd, armY, s.z + cosF * armFwd);
+      this.dummy.rotation.set(tiltX > 0.8 ? armPitch : tiltX + armPitch, s.facing, 0);
+      this.dummy.scale.set(1, 1, 1);
+      this.dummy.updateMatrix();
+      this.armsInst.setMatrixAt(n, this.dummy.matrix);
+      this.tempColor.setHex(uniformHex).multiplyScalar(darkFactor * 0.96);
+      this.armsInst.setColorAt(n, this.tempColor);
+
+      // Textured head with balaclava & ballistic goggles (neutral white tint preserves skin/goggle colors)
+      const headOff = tiltX > 0.8 ? 0.46 * SOLDIER_SCALE : 0;
       const hx = s.x + sinF * headOff;
       const hz = s.z + cosF * headOff;
       this.dummy.position.set(hx, headY, hz);
       this.dummy.rotation.set(0, s.facing, 0);
-      this.dummy.scale.set(1, 0.96, 1.02);
+      this.dummy.scale.set(1, 0.98, 1.02);
       this.dummy.updateMatrix();
       this.headInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setHex(skinHex).multiplyScalar(darkFactor);
+      this.tempColor.setScalar(darkFactor);
       this.headInst.setColorAt(n, this.tempColor);
 
-      // Rounded combat helmet with subtle brim
+      // Modern FAST high-cut helmet with NVG shroud, rails & comms ear-muffs
       this.dummy.position.set(hx, headY + 0.045 * SOLDIER_SCALE, hz);
-      this.dummy.rotation.set(tiltX > 0.8 ? 0.1 : 0, s.facing, 0);
-      this.dummy.scale.set(1, 1, 1.06);
+      this.dummy.rotation.set(tiltX > 0.8 ? 0.12 : 0, s.facing, 0);
+      this.dummy.scale.set(1, 1, 1.04);
       this.dummy.updateMatrix();
       this.helmetInst.setMatrixAt(n, this.dummy.matrix);
       this.tempColor.setHex(vestHex).multiplyScalar(darkFactor);
       this.helmetInst.setColorAt(n, this.tempColor);
 
-      // Distinct left & right striding legs
+      // Distinct left & right legs with knee pads & boots
       const legOffFwd = tiltX > 0.8 ? -0.26 * SOLDIER_SCALE : 0;
       const hipSep = 0.115 * SOLDIER_SCALE;
       this.tempColor.setHex(pantsHex).multiplyScalar(darkFactor);
 
-      // Left leg
       this.dummy.position.set(s.x + sinF * legOffFwd - rightX * hipSep, hipY, s.z + cosF * legOffFwd - rightZ * hipSep);
-      this.dummy.rotation.set(tiltX + stride, s.facing, 0);
+      this.dummy.rotation.set(leftLegRotX, s.facing, leftLegRotZ);
       this.dummy.scale.set(1, legScaleY, 1);
       this.dummy.updateMatrix();
       this.legLeftInst.setMatrixAt(n, this.dummy.matrix);
       this.legLeftInst.setColorAt(n, this.tempColor);
 
-      // Right leg
       this.dummy.position.set(s.x + sinF * legOffFwd + rightX * hipSep, hipY, s.z + cosF * legOffFwd + rightZ * hipSep);
-      this.dummy.rotation.set(tiltX - stride, s.facing, 0);
+      this.dummy.rotation.set(rightLegRotX, s.facing, rightLegRotZ);
       this.dummy.scale.set(1, legScaleY, 1);
       this.dummy.updateMatrix();
       this.legRightInst.setMatrixAt(n, this.dummy.matrix);
       this.legRightInst.setColorAt(n, this.tempColor);
 
-      // Weapon barrel
-      this.dummy.position.set(
-        s.x + sinF * gunZOff + rightX * 0.13 * SOLDIER_SCALE,
-        gunY,
-        s.z + cosF * gunZOff + rightZ * 0.13 * SOLDIER_SCALE
-      );
-      this.dummy.rotation.set(s.downed ? Math.PI * 0.45 : 0, s.facing, 0);
-      this.dummy.scale.set(1, 1, s.role === 'MG' || s.role === 'MARKSMAN' ? 1.48 : s.role === 'AT' ? 1.68 : 1.0);
-      this.dummy.updateMatrix();
-      this.gunInst.setMatrixAt(n, this.dummy.matrix);
-
-      // High-contrast faction helmet IFF band
-      this.dummy.position.set(hx, headY + 0.195 * SOLDIER_SCALE, hz);
-      this.dummy.rotation.set(0, s.facing, 0);
+      // Role-specific sculpted weapons (4 instanced pools)
+      const isAt = s.role === 'AT';
+      const wSide = (isAt ? 0.20 : 0.13) * SOLDIER_SCALE;
+      const wY = isAt ? gunY + 0.13 * SOLDIER_SCALE : gunY;
+      const wZ = isAt ? gunZOff - 0.14 * SOLDIER_SCALE : gunZOff;
+      this.dummy.position.set(s.x + sinF * wZ + rightX * wSide, wY, s.z + cosF * wZ + rightZ * wSide);
+      this.dummy.rotation.set(s.downed ? Math.PI * 0.44 : 0, s.facing, 0);
       this.dummy.scale.set(1, 1, 1);
       this.dummy.updateMatrix();
+      if (s.role === 'MG') {
+        this.mgInst.setMatrixAt(mgN++, this.dummy.matrix);
+      } else if (isAt) {
+        this.atInst.setMatrixAt(atN++, this.dummy.matrix);
+      } else if (s.role === 'MARKSMAN') {
+        this.sniperInst.setMatrixAt(sniperN++, this.dummy.matrix);
+      } else {
+        this.rifleInst.setMatrixAt(rifleN++, this.dummy.matrix);
+      }
+
+      // Subtle tactical helmet rim IFF tape ring
+      this.dummy.position.set(hx, headY + 0.05 * SOLDIER_SCALE, hz);
+      this.dummy.rotation.set(tiltX > 0.8 ? 0.12 : 0, s.facing, 0);
+      this.dummy.scale.set(1, 1, 1.04);
+      this.dummy.updateMatrix();
       this.markerInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setHex(s.downed ? 0xff9b28 : markerHex);
+      this.tempColor.setHex(s.downed ? 0xd98a22 : markerHex);
       this.markerInst.setColorAt(n, this.tempColor);
 
-      // High-contrast faction shoulder / collar badge bar
-      const shOffFwd = tiltX > 0.8 ? 0.20 * SOLDIER_SCALE : 0;
-      const shY = tiltX > 0.8 ? torsoY + 0.08 * SOLDIER_SCALE : torsoY + 0.21 * SOLDIER_SCALE;
-      this.dummy.position.set(s.x + sinF * shOffFwd, shY, s.z + cosF * shOffFwd);
-      this.dummy.rotation.set(tiltX, s.facing, 0);
+      // Subtle left upper-sleeve IFF tape band
+      const slFwd = (tiltX > 0.8 ? 0.20 : 0.06) * SOLDIER_SCALE;
+      const slY = tiltX > 0.8 ? torsoY + 0.08 * SOLDIER_SCALE : torsoY + 0.18 * SOLDIER_SCALE;
+      this.dummy.position.set(s.x + sinF * slFwd - rightX * 0.24 * SOLDIER_SCALE, slY, s.z + cosF * slFwd - rightZ * 0.24 * SOLDIER_SCALE);
+      this.dummy.rotation.set(tiltX + 0.45, s.facing, 0.3);
       this.dummy.scale.set(1, 1, 1);
       this.dummy.updateMatrix();
       this.shoulderInst.setMatrixAt(n, this.dummy.matrix);
       this.shoulderInst.setColorAt(n, this.tempColor);
 
-      // Medic white backpack
+      // Medic trauma pack with Red Cross emblem
       if ((s.role === 'MEDIC' || s.role === 'STRETCHER') && medicN < MAX_SOLDIERS) {
         this.dummy.position.set(
-          s.x - sinF * 0.22 * SOLDIER_SCALE,
+          s.x - sinF * 0.26 * SOLDIER_SCALE,
           torsoY + 0.04 * SOLDIER_SCALE,
-          s.z - cosF * 0.22 * SOLDIER_SCALE
+          s.z - cosF * 0.26 * SOLDIER_SCALE
         );
         this.dummy.rotation.set(tiltX, s.facing, 0);
         this.dummy.scale.set(1, 1, 1);
@@ -839,14 +1233,14 @@ export class UnitRenderer {
         this.medicPackInst.setMatrixAt(medicN++, this.dummy.matrix);
       }
 
-      // FPV operator antenna
+      // FPV operator radio pack + whip antenna
       if (s.role === 'FPV_OP' && antN < MAX_SOLDIERS) {
         this.dummy.position.set(
-          s.x - sinF * 0.18 * SOLDIER_SCALE,
-          torsoY + 0.46 * SOLDIER_SCALE,
-          s.z - cosF * 0.18 * SOLDIER_SCALE
+          s.x - sinF * 0.24 * SOLDIER_SCALE,
+          torsoY + 0.38 * SOLDIER_SCALE,
+          s.z - cosF * 0.24 * SOLDIER_SCALE
         );
-        this.dummy.rotation.set(0, 0, 0);
+        this.dummy.rotation.set(tiltX * 0.5, s.facing, 0);
         this.dummy.scale.set(1, 1, 1);
         this.dummy.updateMatrix();
         this.antennaInst.setMatrixAt(antN++, this.dummy.matrix);
@@ -932,11 +1326,15 @@ export class UnitRenderer {
     }
 
     this.torsoInst.count = n;
+    this.armsInst.count = n;
     this.headInst.count = n;
     this.helmetInst.count = n;
     this.legLeftInst.count = n;
     this.legRightInst.count = n;
-    this.gunInst.count = n;
+    this.rifleInst.count = rifleN;
+    this.mgInst.count = mgN;
+    this.atInst.count = atN;
+    this.sniperInst.count = sniperN;
     this.markerInst.count = n;
     this.shoulderInst.count = n;
     this.contactShadowInst.count = n;
@@ -948,11 +1346,15 @@ export class UnitRenderer {
     this.downedRingInst.count = downN;
 
     this.torsoInst.instanceMatrix.needsUpdate = true;
+    this.armsInst.instanceMatrix.needsUpdate = true;
     this.headInst.instanceMatrix.needsUpdate = true;
     this.helmetInst.instanceMatrix.needsUpdate = true;
     this.legLeftInst.instanceMatrix.needsUpdate = true;
     this.legRightInst.instanceMatrix.needsUpdate = true;
-    this.gunInst.instanceMatrix.needsUpdate = true;
+    this.rifleInst.instanceMatrix.needsUpdate = true;
+    this.mgInst.instanceMatrix.needsUpdate = true;
+    this.atInst.instanceMatrix.needsUpdate = true;
+    this.sniperInst.instanceMatrix.needsUpdate = true;
     this.markerInst.instanceMatrix.needsUpdate = true;
     this.shoulderInst.instanceMatrix.needsUpdate = true;
     this.contactShadowInst.instanceMatrix.needsUpdate = true;
@@ -964,6 +1366,7 @@ export class UnitRenderer {
     this.downedRingInst.instanceMatrix.needsUpdate = true;
 
     if (this.torsoInst.instanceColor) this.torsoInst.instanceColor.needsUpdate = true;
+    if (this.armsInst.instanceColor) this.armsInst.instanceColor.needsUpdate = true;
     if (this.headInst.instanceColor) this.headInst.instanceColor.needsUpdate = true;
     if (this.helmetInst.instanceColor) this.helmetInst.instanceColor.needsUpdate = true;
     if (this.legLeftInst.instanceColor) this.legLeftInst.instanceColor.needsUpdate = true;
@@ -2144,11 +2547,15 @@ export class UnitRenderer {
   public dispose(): void {
     const insts = [
       this.torsoInst,
+      this.armsInst,
       this.headInst,
       this.helmetInst,
       this.legLeftInst,
       this.legRightInst,
-      this.gunInst,
+      this.rifleInst,
+      this.mgInst,
+      this.atInst,
+      this.sniperInst,
       this.markerInst,
       this.shoulderInst,
       this.medicPackInst,
@@ -2168,8 +2575,10 @@ export class UnitRenderer {
     ];
     for (const inst of insts) {
       inst.geometry.dispose();
-      (inst.material as THREE.Material).dispose();
+      const m = inst.material as THREE.Material;
+      if (m !== this.weaponMat) m.dispose();
     }
+    this.weaponMat.dispose();
     this.modelLibrary.dispose();
     this.ropeGeo.dispose();
     (this.ropeLines.material as THREE.Material).dispose();

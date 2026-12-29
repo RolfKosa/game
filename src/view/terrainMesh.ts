@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   CELL_SIZE,
   CHUNKS_PER_SIDE,
@@ -6,6 +7,7 @@ import {
   GRID_SIZE,
   MAP_SIZE,
 } from '../sim/constants';
+import type { PropModelKind } from '../assets/manifest';
 import type {
   BuildingState,
   FlagPoint,
@@ -16,7 +18,9 @@ import type {
   Vec2,
   WreckState,
 } from '../sim/types';
+import { PropModelLibrary } from './modelLibrary';
 import {
+  createBarkTextures,
   createBuildingWallTextures,
   createCanvasTentTextures,
   createContactShadowTexture,
@@ -24,7 +28,9 @@ import {
   createCraterDecalTexture,
   createFieldTextures,
   createFoliageTexture,
+  createGrassTuftTexture,
   createGroundTextures,
+  createPineFoliageTexture,
   createRoadTextures,
   createWoodSandbagTextures,
 } from './textures';
@@ -50,11 +56,15 @@ const MAX_WIRE_COILS = 1024;
 const MAX_TREES = 1024;
 const MAX_CRATERS = 512;
 const MAX_BUSHES = 1200;
+const MAX_GRASS = 480;
 const MAX_FENCE_POSTS = 640;
 const MAX_FENCE_RAILS = 640;
 const MAX_STONE_WALLS = 256;
 const MAX_BOULDERS = 384;
 const MAX_TELEGRAPH_POLES = 96;
+const MAX_BARRELS = 160;
+const MAX_CRATES = 160;
+const MAX_BOLLARDS = 80;
 
 interface TerrainAnchor {
   x: number;
@@ -185,21 +195,6 @@ function createJitteredBlobGeo(radius: number, detail: number, seed: number, sca
   return geo;
 }
 
-function createJitteredIcoGeo(radius: number, detail: number, seed: number, scaleY = 1): THREE.IcosahedronGeometry {
-  const geo = new THREE.IcosahedronGeometry(radius, detail);
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    const z = pos.getZ(i);
-    const h = hash2D(Math.round(x * 100) * 0.13 + seed, Math.round(z * 100) * 0.17 + Math.round(y * 100) * 0.09);
-    const factor = 0.78 + h * 0.38;
-    pos.setXYZ(i, x * factor, y * factor * scaleY, z * factor);
-  }
-  geo.computeVertexNormals();
-  return geo;
-}
-
 function distToSegmentSq(
   px: number,
   pz: number,
@@ -281,6 +276,216 @@ function createRedCrossTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function mergeNormalizedGeos(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const anyColor = parts.some((p) => Boolean(p.attributes.color));
+  const prepared: THREE.BufferGeometry[] = [];
+  for (const raw of parts) {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    if (!g.attributes.uv) {
+      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+    }
+    if (anyColor && !g.attributes.color) {
+      const cnt = g.attributes.position.count;
+      const arr = new Float32Array(cnt * 3);
+      arr.fill(1);
+      g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+    }
+    for (const key of Object.keys(g.attributes)) {
+      if (key !== 'position' && key !== 'normal' && key !== 'uv' && key !== 'color') {
+        g.deleteAttribute(key);
+      }
+    }
+    prepared.push(g);
+    raw.dispose();
+  }
+  const merged = mergeGeometries(prepared, false);
+  for (const g of prepared) g.dispose();
+  if (!merged) throw new Error('Failed to merge terrain foliage geometries');
+  return merged;
+}
+
+/** Lean gnarled branching trunk (~52 tris, open-ended cylinders): flared stem + upper crook + 3 limbs. */
+function buildTreeTrunkGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const lower = new THREE.CylinderGeometry(0.18, 0.38, 0.56, 6, 1, true);
+  lower.rotateZ(0.03);
+  lower.translate(0.01, 0.28, 0);
+  parts.push(lower);
+
+  const upper = new THREE.CylinderGeometry(0.10, 0.18, 0.48, 5, 1, true);
+  upper.rotateZ(-0.04);
+  upper.rotateX(0.03);
+  upper.translate(0.0, 0.78, 0.01);
+  parts.push(upper);
+
+  for (let i = 0; i < 3; i++) {
+    const ang = (i / 3) * Math.PI * 2 + 0.42;
+    const limb = new THREE.CylinderGeometry(0.038, 0.08, 0.52, 5, 1, true);
+    limb.translate(0, 0.26, 0);
+    limb.rotateZ(0.66 + (i % 2) * 0.12);
+    limb.rotateY(ang);
+    limb.translate(0, 0.74 + (i % 2) * 0.12, 0);
+    parts.push(limb);
+  }
+  return mergeNormalizedGeos(parts);
+}
+
+/** Recomputes smooth outward radial spherical normals so sculpted crowns shade smoothly without facets. */
+function applySphericalNormals(geo: THREE.BufferGeometry, centerY: number, upBias = 0.22): void {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const nrm = geo.attributes.normal as THREE.BufferAttribute;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    v.set(pos.getX(i), pos.getY(i) - centerY + upBias, pos.getZ(i));
+    if (v.lengthSq() < 1e-5) v.set(0, 1, 0);
+    else v.normalize();
+    nrm.setXYZ(i, v.x, v.y, v.z);
+  }
+  nrm.needsUpdate = true;
+}
+
+/** Helper to jitter vertices deterministically & scale UVs on organic foliage lobes. */
+function buildOrganicLobe(
+  radius: number,
+  detail: number,
+  seed: number,
+  scaleY: number,
+  uvScale: number,
+  ox: number,
+  oy: number,
+  oz: number
+): THREE.IcosahedronGeometry {
+  const g = new THREE.IcosahedronGeometry(radius, detail);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const h = hash2D(Math.round(x * 100) * 0.19 + seed, Math.round(z * 100) * 0.23 + Math.round(y * 100) * 0.11);
+    const factor = 0.82 + h * 0.36; // +/-18% organic lobe variation
+    pos.setXYZ(i, x * factor, y * factor * scaleY, z * factor);
+  }
+  const uv = g.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, uv.getX(i) * uvScale, uv.getY(i) * uvScale);
+  }
+  g.translate(ox, oy, oz);
+  g.computeVertexNormals();
+  return g;
+}
+
+/** Bakes smooth vertical AO gradient into a `color` vertex attribute. */
+function bakeVerticalAo(
+  geo: THREE.BufferGeometry,
+  yMin: number,
+  yMax: number,
+  aoMin: number,
+  aoMax: number
+): void {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const cols = new Float32Array(pos.count * 3);
+  const span = Math.max(0.001, yMax - yMin);
+  for (let i = 0; i < pos.count; i++) {
+    const t = Math.max(0, Math.min(1, (pos.getY(i) - yMin) / span));
+    const v = aoMin + t * (aoMax - aoMin);
+    cols[i * 3] = v;
+    cols[i * 3 + 1] = v;
+    cols[i * 3 + 2] = v;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+}
+
+/** Sculpted opaque 3-lobe broadleaf crown (240 tris, zero alphaTest, zero black holes). */
+function buildLeafCanopyGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [
+    buildOrganicLobe(0.88, 1, 17, 0.78, 2.2, -0.34, -0.02, 0.20),
+    buildOrganicLobe(0.80, 1, 41, 0.75, 2.2, 0.36, 0.12, -0.22),
+    buildOrganicLobe(0.68, 1, 73, 0.76, 2.2, 0.04, 0.46, 0.06),
+  ];
+  const geo = mergeNormalizedGeos(parts);
+  applySphericalNormals(geo, 0.08, 0.22);
+  bakeVerticalAo(geo, -0.8, 1.1, 0.64, 1.1);
+  return geo;
+}
+
+/** Sculpted opaque drooping scalloped 3-tier European spruce crown (~96 tris, zero alphaTest). */
+function buildPineCanopyGeo(): THREE.BufferGeometry {
+  const tiers = [
+    { r: 1.05, h: 1.05, y: -0.14, rotY: 0.0 },
+    { r: 0.78, h: 0.96, y: 0.44, rotY: 0.39 },
+    { r: 0.50, h: 0.92, y: 1.0, rotY: 0.78 },
+  ];
+  const parts: THREE.BufferGeometry[] = [];
+  for (const t of tiers) {
+    const g = new THREE.ConeGeometry(t.r, t.h, 8, 2, false);
+    const pos = g.attributes.position as THREE.BufferAttribute;
+    const cols = new Float32Array(pos.count * 3);
+    const halfH = t.h * 0.5;
+    for (let i = 0; i < pos.count; i++) {
+      let x = pos.getX(i);
+      let y = pos.getY(i);
+      let z = pos.getZ(i);
+      const u = Math.max(0, Math.min(1, (y + halfH) / t.h));
+      // Ripple & droop lower rim vertices so tiers read like organic bough whorls
+      const rimMask = Math.max(0, 1 - u * 1.4);
+      if (rimMask > 0.05 && Math.hypot(x, z) > 0.01) {
+        const ang = Math.atan2(z, x);
+        const radScale = 1 + (0.86 + 0.18 * Math.sin(ang * 4) - 1) * rimMask;
+        x *= radScale;
+        z *= radScale;
+        y -= 0.08 * Math.cos(ang * 4) * rimMask;
+        pos.setXYZ(i, x, y, z);
+      }
+      // Bake per-tier overhang AO (dark spruce underneath -> sunlit olive tips at top)
+      const shade = 0.6 + u * 0.48;
+      cols[i * 3] = shade;
+      cols[i * 3 + 1] = shade;
+      cols[i * 3 + 2] = shade;
+    }
+    const uv = g.attributes.uv as THREE.BufferAttribute;
+    for (let i = 0; i < uv.count; i++) {
+      uv.setXY(i, uv.getX(i) * 2.2, uv.getY(i) * 2.2);
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    g.rotateY(t.rotY);
+    g.translate(0, t.y, 0);
+    g.computeVertexNormals();
+    parts.push(g);
+  }
+  return mergeNormalizedGeos(parts);
+}
+
+/** Sculpted opaque 2-lobe hedgerow shrub geometry seated cleanly at y=0. */
+function buildBushGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [
+    buildOrganicLobe(0.62, 1, 53, 0.68, 1.8, 0, 0.34, 0),
+    buildOrganicLobe(0.46, 0, 89, 0.68, 1.8, 0.34, 0.3, 0.2),
+  ];
+  const geo = mergeNormalizedGeos(parts);
+  applySphericalNormals(geo, 0.18, 0.28);
+  bakeVerticalAo(geo, 0.0, 0.82, 0.64, 1.06);
+  return geo;
+}
+
+/** 3-card crossed meadow grass tuft (6 tris total) with upward-biased normals. */
+function buildGrassTuftGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let i = 0; i < 3; i++) {
+    const p = new THREE.PlaneGeometry(0.95, 0.72);
+    p.translate(0, 0.33, 0);
+    p.rotateY((i / 3) * Math.PI);
+    parts.push(p);
+  }
+  const geo = mergeNormalizedGeos(parts);
+  const nrm = geo.attributes.normal as THREE.BufferAttribute;
+  for (let i = 0; i < nrm.count; i++) {
+    nrm.setXYZ(i, 0, 1, 0);
+  }
+  nrm.needsUpdate = true;
+  return geo;
+}
+
 export class TerrainMeshManager {
   public readonly group = new THREE.Group();
   public readonly terrainMeshes: THREE.Mesh[] = [];
@@ -312,7 +517,10 @@ export class TerrainMeshManager {
   private readonly woodSandTex = createWoodSandbagTextures();
   private readonly metalTex = createCorrugatedMetalTextures();
   private readonly tentTex = createCanvasTentTextures();
+  private readonly barkTex = createBarkTextures();
   private readonly foliageTex = createFoliageTexture();
+  private readonly pineFoliageTex = createPineFoliageTexture();
+  private readonly grassTuftTex = createGrassTuftTexture();
   private readonly craterTex = createCraterDecalTexture();
   private readonly contactShadowTex = createContactShadowTexture();
 
@@ -327,21 +535,41 @@ export class TerrainMeshManager {
   private readonly netTex: THREE.CanvasTexture;
   private readonly crossTex: THREE.CanvasTexture;
 
-  // Organic multi-cluster instanced trees (NO cones; lean 80-tri foliage casts real directional shadows!)
+  // Sculpted opaque instanced trees (3-lobe broadleaf + drooping scalloped 3-tier spruce)
   private readonly trunkInst: THREE.InstancedMesh;
-  private readonly foliageClusterInst: THREE.InstancedMesh;
+  private readonly broadleafCanopyInst: THREE.InstancedMesh;
+  private readonly pineCanopyInst: THREE.InstancedMesh;
   private readonly treeShadowInst: THREE.InstancedMesh;
   private readonly stumpInst: THREE.InstancedMesh;
 
-  // Undergrowth bushes & battlefield dressing (all InstancedMesh, lean draw calls!)
+  // Undergrowth bushes, grass tufts & battlefield dressing (all InstancedMesh, lean draw calls!)
   private readonly bushInst: THREE.InstancedMesh;
+  private readonly grassTuftInst: THREE.InstancedMesh;
   private readonly fencePostInst: THREE.InstancedMesh;
   private readonly fenceRailInst: THREE.InstancedMesh;
   private readonly stoneWallInst: THREE.InstancedMesh;
   private readonly boulderInst: THREE.InstancedMesh;
+  private readonly barrelInst: THREE.InstancedMesh;
+  private readonly crateInst: THREE.InstancedMesh;
+  private readonly bollardInst: THREE.InstancedMesh;
   private readonly telegraphPoleInst: THREE.InstancedMesh;
   private readonly telegraphArmInst: THREE.InstancedMesh;
   private telegraphWireLines: THREE.LineSegments | null = null;
+
+  // Hero low-poly PBR GLB props (wrecked cars, farm tractors, field generators)
+  private readonly propLibrary = new PropModelLibrary(true);
+  private readonly propsGroup = new THREE.Group();
+  private readonly propContactShadowMat: THREE.MeshBasicMaterial;
+  private propPlacements: Array<{
+    kind: PropModelKind;
+    x: number;
+    z: number;
+    yaw: number;
+    scale: number;
+    shadowScale: number;
+  }> = [];
+  private appliedPropVersion = -1;
+  private propPlacementsDirty = false;
 
   // Feathered crater scorch decals
   private readonly craterInst: THREE.InstancedMesh;
@@ -369,19 +597,26 @@ export class TerrainMeshManager {
   constructor() {
     this.group.name = 'terrain-root';
 
-    // Smooth-shaded textured ground with GPU dual-scale anti-tiling + biome soil blending (0 extra draw calls!)
+    // Smooth-shaded textured ground with normal mapping, GPU dual-scale anti-tiling, slope shale blend & damp sheen (0 extra draw calls!)
     this.terrainMat = new THREE.MeshStandardMaterial({
       map: this.groundTex.map,
-      bumpMap: this.groundTex.bumpMap,
-      bumpScale: 0.36,
+      ...(this.groundTex.normalMap
+        ? { normalMap: this.groundTex.normalMap, normalScale: new THREE.Vector2(0.85, 0.85) }
+        : { bumpMap: this.groundTex.bumpMap, bumpScale: 0.36 }),
       vertexColors: true,
       roughness: 0.94,
       metalness: 0.02,
     });
-    this.terrainMat.customProgramCacheKey = () => 'scarpline-terrain-v1';
+    this.terrainMat.customProgramCacheKey = () => 'scarpline-terrain-v2';
     this.terrainMat.onBeforeCompile = (shader) => {
       shader.uniforms.uFieldMap = { value: this.fieldTex.map };
-      shader.fragmentShader = `uniform sampler2D uFieldMap;\n${shader.fragmentShader}`;
+      shader.vertexShader = `varying float vWorldNormalY;\n${shader.vertexShader}`;
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        vWorldNormalY = objectNormal.y;`
+      );
+      shader.fragmentShader = `uniform sampler2D uFieldMap;\nvarying float vWorldNormalY;\n${shader.fragmentShader}`;
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <map_fragment>',
         `#ifdef USE_MAP
@@ -397,6 +632,10 @@ export class TerrainMeshManager {
             vec4 tField = texture2D(uFieldMap, vMapUv * 0.68);
             blendedGround.rgb = mix(blendedGround.rgb, tField.rgb * 1.35, mudW * 0.65);
           #endif
+          // Steep-slope dark shale/clay subsoil breakup so trenches & ridges read authentically
+          float slopeMask = smoothstep(0.92, 0.62, vWorldNormalY);
+          vec3 subsoil = vec3(0.30, 0.26, 0.21) * (0.82 + 0.34 * tMacro.r);
+          blendedGround.rgb = mix(blendedGround.rgb, subsoil, slopeMask * 0.6);
           diffuseColor *= blendedGround;
         #endif`
       );
@@ -405,7 +644,7 @@ export class TerrainMeshManager {
         `#include <roughnessmap_fragment>
         #ifdef USE_COLOR
           float dampW = clamp((0.095 - vColor.g) * 8.0 + (vColor.b - vColor.r) * 8.0, 0.0, 1.0);
-          roughnessFactor *= mix(1.0, 0.68, dampW);
+          roughnessFactor *= mix(1.0, 0.56, dampW);
         #endif`
       );
     };
@@ -522,13 +761,15 @@ export class TerrainMeshManager {
     this.wireCoilInst.castShadow = false;
     this.wireCoilInst.frustumCulled = false;
 
-    // Organic multi-cluster trees with real directional sun shadows & dappled autumn leaf detail
-    const trunkGeo = new THREE.CylinderGeometry(0.10, 0.27, 1, 7);
-    trunkGeo.translate(0, 0.5, 0);
+    // Gnarled branching oak/spruce trunks with fissured bark & moss map
+    const trunkGeo = buildTreeTrunkGeo();
     const trunkMat = new THREE.MeshStandardMaterial({
-      color: 0x3f2f23,
-      map: this.woodSandTex.woodMap,
+      color: 0xffffff,
+      map: this.barkTex.map,
+      bumpMap: this.barkTex.bumpMap,
+      bumpScale: 0.28,
       roughness: 0.96,
+      metalness: 0.0,
     });
     this.trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, MAX_TREES * 2);
     this.trunkInst.count = 0;
@@ -544,23 +785,41 @@ export class TerrainMeshManager {
     this.stumpInst.receiveShadow = true;
     this.stumpInst.frustumCulled = false;
 
-    // 80-tri jittered icosahedron (55% leaner than 180-tri dodecahedron!) so castShadow stays fast
-    const folGeo = createJitteredIcoGeo(1.0, 1, 17, 0.86);
-    const folMat = new THREE.MeshStandardMaterial({
+    // Opaque sculpted volumetric broadleaf crowns (fast crisp shadows, zero alphaTest overdraw!)
+    const leafCanopyGeo = buildLeafCanopyGeo();
+    const leafMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: this.foliageTex,
       bumpMap: this.foliageTex,
-      bumpScale: 0.16,
-      roughness: 0.94,
+      bumpScale: 0.22,
+      vertexColors: true,
+      roughness: 0.9,
       metalness: 0.0,
     });
-    this.foliageClusterInst = new THREE.InstancedMesh(folGeo, folMat, MAX_TREES * 3);
-    this.foliageClusterInst.count = 0;
-    this.foliageClusterInst.castShadow = true;
-    this.foliageClusterInst.receiveShadow = true;
-    this.foliageClusterInst.frustumCulled = false;
+    this.broadleafCanopyInst = new THREE.InstancedMesh(leafCanopyGeo, leafMat, MAX_TREES);
+    this.broadleafCanopyInst.count = 0;
+    this.broadleafCanopyInst.castShadow = true;
+    this.broadleafCanopyInst.receiveShadow = true;
+    this.broadleafCanopyInst.frustumCulled = false;
 
-    // Soft canopy ground AO complementing real directional tree shadows
+    // Opaque sculpted drooping scalloped 3-tier European spruce/pine crowns
+    const pineCanopyGeo = buildPineCanopyGeo();
+    const pineMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.pineFoliageTex,
+      bumpMap: this.pineFoliageTex,
+      bumpScale: 0.22,
+      vertexColors: true,
+      roughness: 0.9,
+      metalness: 0.0,
+    });
+    this.pineCanopyInst = new THREE.InstancedMesh(pineCanopyGeo, pineMat, MAX_TREES);
+    this.pineCanopyInst.count = 0;
+    this.pineCanopyInst.castShadow = true;
+    this.pineCanopyInst.receiveShadow = true;
+    this.pineCanopyInst.frustumCulled = false;
+
+    // Soft subtle canopy ground AO complementing crisp opaque directional tree shadows
     const treeShadowGeo = new THREE.PlaneGeometry(1, 1);
     treeShadowGeo.rotateX(-Math.PI / 2);
     this.treeShadowInst = new THREE.InstancedMesh(
@@ -568,7 +827,7 @@ export class TerrainMeshManager {
       new THREE.MeshBasicMaterial({
         map: this.contactShadowTex,
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.28,
         depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -1,
@@ -581,13 +840,31 @@ export class TerrainMeshManager {
     this.treeShadowInst.receiveShadow = false;
     this.treeShadowInst.frustumCulled = false;
 
-    // Undergrowth bushes (same leafy texture, NO castShadow to save shadow pass)
-    const bushGeo = createJitteredIcoGeo(0.75, 1, 53, 0.62);
-    this.bushInst = new THREE.InstancedMesh(bushGeo, folMat, MAX_BUSHES);
+    // Sculpted opaque 2-lobe hedgerow bushes (shares leafMat to save shader compiles!)
+    const bushGeo = buildBushGeo();
+    this.bushInst = new THREE.InstancedMesh(bushGeo, leafMat, MAX_BUSHES);
     this.bushInst.count = 0;
     this.bushInst.castShadow = false;
     this.bushInst.receiveShadow = true;
     this.bushInst.frustumCulled = false;
+
+    // Meadow & verge grass tufts (3-card alpha-cutout cluster, 6 tris each)
+    const grassGeo = buildGrassTuftGeo();
+    const grassMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.grassTuftTex,
+      alphaTest: 0.28,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    this.grassTuftInst = new THREE.InstancedMesh(grassGeo, grassMat, MAX_GRASS);
+    this.grassTuftInst.count = 0;
+    this.grassTuftInst.castShadow = false;
+    this.grassTuftInst.receiveShadow = true;
+    this.grassTuftInst.frustumCulled = false;
 
     // Weathered village fences
     const fPostGeo = new THREE.BoxGeometry(0.14, 1.15, 0.14);
@@ -611,8 +888,9 @@ export class TerrainMeshManager {
     const sWallMat = new THREE.MeshStandardMaterial({
       color: 0x7e796f,
       map: this.wallTex.plasterMap,
-      bumpMap: this.wallTex.bumpMap,
-      bumpScale: 0.22,
+      ...(this.wallTex.normalMap
+        ? { normalMap: this.wallTex.normalMap, normalScale: new THREE.Vector2(0.75, 0.75) }
+        : { bumpMap: this.wallTex.bumpMap, bumpScale: 0.22 }),
       roughness: 0.96,
     });
     this.stoneWallInst = new THREE.InstancedMesh(sWallGeo, sWallMat, MAX_STONE_WALLS);
@@ -635,6 +913,46 @@ export class TerrainMeshManager {
     this.boulderInst.receiveShadow = true;
     this.boulderInst.frustumCulled = false;
 
+    // Yard steel barrels, wooden supply crates & roadside concrete bollards
+    const barrelGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.94, 10);
+    barrelGeo.translate(0, 0.47, 0);
+    const barrelMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.metalTex.map,
+      bumpMap: this.metalTex.bumpMap,
+      bumpScale: 0.14,
+      roughness: 0.62,
+      metalness: 0.42,
+    });
+    this.barrelInst = new THREE.InstancedMesh(barrelGeo, barrelMat, MAX_BARRELS);
+    this.barrelInst.count = 0;
+    this.barrelInst.castShadow = false;
+    this.barrelInst.receiveShadow = true;
+    this.barrelInst.frustumCulled = false;
+
+    const crateGeo = new THREE.BoxGeometry(0.96, 0.62, 0.68);
+    crateGeo.translate(0, 0.31, 0);
+    const crateMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.woodSandTex.woodMap,
+      bumpMap: this.woodSandTex.woodMap,
+      bumpScale: 0.16,
+      roughness: 0.92,
+    });
+    this.crateInst = new THREE.InstancedMesh(crateGeo, crateMat, MAX_CRATES);
+    this.crateInst.count = 0;
+    this.crateInst.castShadow = false;
+    this.crateInst.receiveShadow = true;
+    this.crateInst.frustumCulled = false;
+
+    const bollardGeo = new THREE.CylinderGeometry(0.11, 0.13, 0.88, 6);
+    bollardGeo.translate(0, 0.44, 0);
+    this.bollardInst = new THREE.InstancedMesh(bollardGeo, sWallMat, MAX_BOLLARDS);
+    this.bollardInst.count = 0;
+    this.bollardInst.castShadow = false;
+    this.bollardInst.receiveShadow = true;
+    this.bollardInst.frustumCulled = false;
+
     // Roadside wooden telegraph poles + crossarms
     const tPoleGeo = new THREE.CylinderGeometry(0.11, 0.16, 7.6, 6);
     tPoleGeo.translate(0, 3.8, 0);
@@ -649,6 +967,18 @@ export class TerrainMeshManager {
     this.telegraphArmInst.count = 0;
     this.telegraphArmInst.castShadow = false;
     this.telegraphArmInst.frustumCulled = false;
+
+    // Contact shadow material reused beneath hero GLB battlefield props
+    this.propContactShadowMat = new THREE.MeshBasicMaterial({
+      map: this.contactShadowTex,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
+    this.propsGroup.name = 'hero-props-root';
 
     // Feathered crater scorch decals (no hard flat circle!)
     const craterGeo = new THREE.PlaneGeometry(2.35, 2.35);
@@ -676,16 +1006,22 @@ export class TerrainMeshManager {
       this.wireCoilInst,
       this.trunkInst,
       this.stumpInst,
-      this.foliageClusterInst,
+      this.broadleafCanopyInst,
+      this.pineCanopyInst,
       this.treeShadowInst,
       this.bushInst,
+      this.grassTuftInst,
       this.fencePostInst,
       this.fenceRailInst,
       this.stoneWallInst,
       this.boulderInst,
+      this.barrelInst,
+      this.crateInst,
+      this.bollardInst,
       this.telegraphPoleInst,
       this.telegraphArmInst,
       this.craterInst,
+      this.propsGroup,
       this.flagsGroup,
       this.buildingsGroup,
       this.fortsGroup,
@@ -695,6 +1031,7 @@ export class TerrainMeshManager {
 
   public setEnvMap(tex: THREE.Texture | null): void {
     this.envMap = tex;
+    this.propLibrary.setEnvMap(tex);
     this.buildingsGroup.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -706,6 +1043,14 @@ export class TerrainMeshManager {
         }
       }
     });
+  }
+
+  public getLoadedPropModelsCount(): number {
+    return this.propLibrary.getLoadedCount();
+  }
+
+  public getTexturedPropModelsCount(): number {
+    return this.propLibrary.getTexturedModelsCount();
   }
 
   private initSuperChunks(): void {
@@ -1195,6 +1540,10 @@ export class TerrainMeshManager {
     this.updateBuildings(snapshot.buildings, snapshot.playerFaction, fpvActive);
     this.updateFortifications(snapshot.fortifications);
     this.updateWrecks(snapshot.wrecks);
+
+    if (this.propPlacementsDirty || this.propLibrary.getLoadedVersion() !== this.appliedPropVersion) {
+      this.syncHeroProps();
+    }
   }
 
   private computeTrenchSig(trenches: TrenchSegment[]): string {
@@ -1457,9 +1806,14 @@ export class TerrainMeshManager {
 
   private updateTrees(trees: TreeState[]): void {
     let trunkN = 0;
-    let folN = 0;
+    let broadN = 0;
+    let pineN = 0;
     let shadN = 0;
     let stumpN = 0;
+
+    // Natural European autumn-forest tint palettes multiplying neutral-sage/spruce foliage maps
+    const broadleafTints = [0x6b7c46, 0x7a884d, 0x5c6e3f, 0x9b894c, 0x9c6e42];
+    const pineTints = [0x506b4a, 0x5b7652, 0x4b634e];
 
     for (let i = 0; i < trees.length; i++) {
       const t = trees[i];
@@ -1467,63 +1821,58 @@ export class TerrainMeshManager {
       const seedB = hash2D(t.z * 0.77, t.x * 1.37);
 
       if (t.standing) {
-        if (trunkN >= MAX_TREES * 2 || folN >= MAX_TREES * 3 - 3 || shadN >= MAX_TREES) continue;
+        if (trunkN >= MAX_TREES * 2 || shadN >= MAX_TREES) continue;
 
-        // Slightly tilted crooked dark-bark tapering trunk
-        const trunkH = t.height * (0.48 + seedA * 0.14);
-        const tiltX = (seedA - 0.5) * 0.11;
-        const tiltZ = (seedB - 0.5) * 0.11;
+        const isPine = seedA >= 0.6;
+        if (isPine && pineN >= MAX_TREES) continue;
+        if (!isPine && broadN >= MAX_TREES) continue;
+
+        // Gnarled branching dark-bark trunk
+        const trunkH = t.height * (0.5 + seedA * 0.14);
+        const tiltX = (seedA - 0.5) * 0.08;
+        const tiltZ = (seedB - 0.5) * 0.08;
+        const trunkRad = t.radius * (isPine ? 1.05 : 1.18);
         this.dummy.position.set(t.x, t.y - 0.12, t.z);
         this.dummy.rotation.set(tiltX, seedA * Math.PI * 2, tiltZ);
-        this.dummy.scale.set(t.radius * 1.18, trunkH, t.radius * 1.18);
+        this.dummy.scale.set(trunkRad, trunkH, trunkRad);
         this.dummy.updateMatrix();
         this.trunkInst.setMatrixAt(trunkN++, this.dummy.matrix);
 
-        // Ground contact shadow disc right beneath every standing tree
-        const shRad = t.radius * (8.4 + seedB * 2.2);
-        this.dummy.position.set(t.x, t.y + 0.08, t.z);
+        // Subtle ground contact AO complementing crisp opaque directional crown shadows
+        const shRad = t.radius * (isPine ? 6.2 + seedB * 1.6 : 7.8 + seedB * 2.0);
+        this.dummy.position.set(t.x, t.y + 0.07, t.z);
         this.dummy.rotation.set(0, seedA * Math.PI, 0);
         this.dummy.scale.set(shRad, 1, shRad);
         this.dummy.updateMatrix();
         this.treeShadowInst.setMatrixAt(shadN++, this.dummy.matrix);
 
-        // Rich varied species palette: deep pine, muted olive, autumn russet/ochre
-        const species = seedA;
-        let baseHex: number;
-        if (species < 0.42) {
-          baseHex = seedB < 0.5 ? 0x2e3c26 : 0x36462d; // deep pine
-        } else if (species < 0.78) {
-          baseHex = seedB < 0.5 ? 0x46512c : 0x525d33; // muted olive
-        } else {
-          baseHex = seedB < 0.5 ? 0x6c4e2e : 0x7d6134; // autumn russet / ochre
-        }
-        const shadeVar = 0.84 + seedB * 0.3;
+        const topX = t.x + Math.sin(tiltZ) * trunkH * 0.32;
+        const topZ = t.z + Math.sin(tiltX) * trunkH * 0.32;
+        const rBase = Math.max(1.5, t.radius * 4.5);
+        const shadeVar = 0.88 + seedB * 0.22;
 
-        // 3 overlapping jittered DodecahedronGeometry(1, 1) foliage clusters (NO cones, NO castShadow!)
-        const topX = t.x + Math.sin(tiltZ) * trunkH * 0.35;
-        const topZ = t.z + Math.sin(tiltX) * trunkH * 0.35;
-        const baseY = t.y + trunkH * 0.82;
-        const rBase = Math.max(1.35, t.radius * 4.4);
-
-        const clusterSpecs = [
-          { ox: -rBase * 0.28, oy: -t.height * 0.02, oz: rBase * 0.16, sx: rBase * 0.92, sy: rBase * 0.78, sz: rBase * 0.88, bright: 0.84 },
-          { ox: rBase * 0.30, oy: t.height * 0.07, oz: -rBase * 0.22, sx: rBase * 0.86, sy: rBase * 0.74, sz: rBase * 0.82, bright: 0.98 },
-          { ox: (seedB - 0.5) * rBase * 0.25, oy: t.height * 0.21, oz: (seedA - 0.5) * rBase * 0.25, sx: rBase * 0.72, sy: rBase * 0.76, sz: rBase * 0.70, bright: 1.12 },
-        ];
-
-        for (let c = 0; c < 3; c++) {
-          const cs = clusterSpecs[c];
-          const rotAng = seedA * 6.28 + c * 2.1;
-          const rx = cs.ox * Math.cos(rotAng) - cs.oz * Math.sin(rotAng);
-          const rz = cs.ox * Math.sin(rotAng) + cs.oz * Math.cos(rotAng);
-          this.dummy.position.set(topX + rx, baseY + cs.oy, topZ + rz);
-          this.dummy.rotation.set(c * 0.65 + seedB, rotAng, c * 0.42);
-          this.dummy.scale.set(cs.sx, cs.sy, cs.sz);
+        if (isPine) {
+          // Sculpted scalloped 3-tier spruce/pine crown draped naturally over the upper trunk
+          this.dummy.position.set(topX, t.y + trunkH * 0.78, topZ);
+          this.dummy.rotation.set(tiltX * 0.6, seedB * Math.PI * 2, tiltZ * 0.6);
+          this.dummy.scale.set(rBase * 1.12, rBase * 1.28, rBase * 1.12);
           this.dummy.updateMatrix();
-          this.foliageClusterInst.setMatrixAt(folN, this.dummy.matrix);
-          this.tempColor.setHex(baseHex).multiplyScalar(shadeVar * cs.bright);
-          this.foliageClusterInst.setColorAt(folN, this.tempColor);
-          folN++;
+          this.pineCanopyInst.setMatrixAt(pineN, this.dummy.matrix);
+          const hex = pineTints[Math.floor(seedB * pineTints.length) % pineTints.length];
+          this.tempColor.setHex(hex).multiplyScalar(shadeVar);
+          this.pineCanopyInst.setColorAt(pineN, this.tempColor);
+          pineN++;
+        } else {
+          // Sculpted opaque 3-lobe broadleaf oak/birch/autumn crown seated on forked limbs
+          this.dummy.position.set(topX, t.y + trunkH * 0.94, topZ);
+          this.dummy.rotation.set(tiltX * 0.5, seedA * Math.PI * 2, tiltZ * 0.5);
+          this.dummy.scale.set(rBase * 1.05, rBase * 0.96, rBase * 1.05);
+          this.dummy.updateMatrix();
+          this.broadleafCanopyInst.setMatrixAt(broadN, this.dummy.matrix);
+          const hex = broadleafTints[Math.floor((seedA / 0.6) * broadleafTints.length) % broadleafTints.length];
+          this.tempColor.setHex(hex).multiplyScalar(shadeVar);
+          this.broadleafCanopyInst.setColorAt(broadN, this.tempColor);
+          broadN++;
         }
       } else {
         if (stumpN < MAX_TREES) {
@@ -1535,9 +1884,9 @@ export class TerrainMeshManager {
         }
         // Fallen splintered log lying on ground
         if (t.fallAngle > 0.2 && trunkN < MAX_TREES * 2) {
-          this.dummy.position.set(t.x, t.y + t.radius * 0.28, t.z);
+          this.dummy.position.set(t.x, t.y + t.radius * 0.26, t.z);
           this.dummy.rotation.set(Math.PI * 0.48, t.fallDir, 0);
-          this.dummy.scale.set(t.radius * 0.95, t.height * 0.65, t.radius * 0.95);
+          this.dummy.scale.set(t.radius * 0.88, t.height * 0.58, t.radius * 0.88);
           this.dummy.updateMatrix();
           this.trunkInst.setMatrixAt(trunkN++, this.dummy.matrix);
         }
@@ -1546,9 +1895,12 @@ export class TerrainMeshManager {
 
     this.trunkInst.count = trunkN;
     this.trunkInst.instanceMatrix.needsUpdate = true;
-    this.foliageClusterInst.count = folN;
-    this.foliageClusterInst.instanceMatrix.needsUpdate = true;
-    if (this.foliageClusterInst.instanceColor) this.foliageClusterInst.instanceColor.needsUpdate = true;
+    this.broadleafCanopyInst.count = broadN;
+    this.broadleafCanopyInst.instanceMatrix.needsUpdate = true;
+    if (this.broadleafCanopyInst.instanceColor) this.broadleafCanopyInst.instanceColor.needsUpdate = true;
+    this.pineCanopyInst.count = pineN;
+    this.pineCanopyInst.instanceMatrix.needsUpdate = true;
+    if (this.pineCanopyInst.instanceColor) this.pineCanopyInst.instanceColor.needsUpdate = true;
     this.treeShadowInst.count = shadN;
     this.treeShadowInst.instanceMatrix.needsUpdate = true;
     this.stumpInst.count = stumpN;
@@ -1582,19 +1934,69 @@ export class TerrainMeshManager {
     return false;
   }
 
+  private isInsideOtherBuilding(
+    x: number,
+    z: number,
+    snapshot: RenderSnapshot,
+    skipBuildingId: number,
+    pad: number
+  ): boolean {
+    for (const wb of snapshot.worldBuildings) {
+      const dx = x - wb.x;
+      const dz = z - wb.z;
+      const r = Math.hypot(wb.width, wb.depth) * 0.52 + pad;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    for (const b of snapshot.buildings) {
+      if (b.id === skipBuildingId) continue;
+      const dx = x - b.x;
+      const dz = z - b.z;
+      const r = b.radius + pad + 1.5;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
   private buildBattlefieldDressing(snapshot: RenderSnapshot): void {
     const roads = snapshot.roadPolylines;
     let bushN = 0;
+    let grassN = 0;
     let fPostN = 0;
     let fRailN = 0;
     let wallN = 0;
     let boulderN = 0;
+    let barrelN = 0;
+    let crateN = 0;
+    let bollardN = 0;
     let tPoleN = 0;
     const wireVerts: number[] = [];
 
-    // 1. Undergrowth bushes clustered organically near woodlines & hedgerows
-    const bushPalette = [0x334124, 0x454f2a, 0x574c2c, 0x3b4827];
-    for (let i = 0; i < snapshot.trees.length && bushN < MAX_BUSHES; i++) {
+    const grassTints = [0xdce2c4, 0xd6d4b2, 0xcad4b0, 0xddd8ba];
+    const barrelTints = [0x556045, 0x7a5542, 0x4d6272, 0x43484c];
+    const crateTints = [0xb4966e, 0x6b7454, 0x8c7052];
+
+    const pushGrass = (gx: number, gz: number, minS: number, maxS: number): void => {
+      if (grassN >= MAX_GRASS) return;
+      if (gx < 6 || gx > MAP_SIZE - 6 || gz < 6 || gz > MAP_SIZE - 6) return;
+      if (this.isNearRoad(gx, gz, roads, 3.85)) return;
+      const gy = this.getHeightAt(gx, gz);
+      const lo = Math.max(0.64, minS);
+      const hi = Math.min(1.05, maxS);
+      const s = lo + hash2D(gx * 1.7, gz * 1.3) * Math.max(0.08, hi - lo);
+      this.dummy.position.set(gx, gy - 0.04, gz);
+      this.dummy.rotation.set(0, hash2D(gz * 2.1, gx * 0.9) * Math.PI * 2, 0);
+      this.dummy.scale.set(s * 1.05, s * (0.72 + hash2D(gx, gz) * 0.34), s * 1.05);
+      this.dummy.updateMatrix();
+      this.grassTuftInst.setMatrixAt(grassN, this.dummy.matrix);
+      const gHex = grassTints[Math.floor(hash2D(gx * 0.6, gz * 0.8) * grassTints.length) % grassTints.length];
+      this.tempColor.setHex(gHex).multiplyScalar(0.9 + hash2D(gz, gx) * 0.16);
+      this.grassTuftInst.setColorAt(grassN, this.tempColor);
+      grassN++;
+    };
+
+    // 1. Undergrowth bushes & grass tufts clustered organically near woodlines & hedgerows
+    const bushPalette = [0x5e6e3e, 0x6f7c46, 0x826f44, 0x56663a];
+    for (let i = 0; i < snapshot.trees.length; i++) {
       const t = snapshot.trees[i];
       if (!t.standing) continue;
       const h0 = hash2D(t.x * 2.1, t.z * 1.9);
@@ -1608,16 +2010,27 @@ export class TerrainMeshManager {
         if (this.isNearRoad(bx, bz, roads, 4.6) || this.isInsideBuilding(bx, bz, snapshot, 1.5)) continue;
 
         const by = this.getHeightAt(bx, bz);
-        const s = 0.72 + hash2D(bx, bz) * 0.92;
-        this.dummy.position.set(bx, by + 0.16 * s, bz);
+        const s = 0.78 + hash2D(bx, bz) * 0.92;
+        this.dummy.position.set(bx, by - 0.04, bz);
         this.dummy.rotation.set(0, ang, 0);
-        this.dummy.scale.set(s * 1.15, s * 0.78, s * 0.96);
+        this.dummy.scale.set(s * 1.2, s * 0.95, s * 1.1);
         this.dummy.updateMatrix();
         this.bushInst.setMatrixAt(bushN, this.dummy.matrix);
         const colHex = bushPalette[Math.floor(hash2D(bx * 0.5, bz * 0.5) * bushPalette.length) % bushPalette.length];
-        this.tempColor.setHex(colHex).multiplyScalar(0.85 + hash2D(bz, bx) * 0.28);
+        this.tempColor.setHex(colHex).multiplyScalar(0.84 + hash2D(bz, bx) * 0.24);
         this.bushInst.setColorAt(bushN, this.tempColor);
         bushN++;
+      }
+
+      // Grass tufts nestled around standing tree roots
+      for (let g = 0; g < 2 && grassN < MAX_GRASS; g++) {
+        const ga = hash2D(t.x - g * 4.1, t.z + g * 6.3) * Math.PI * 2;
+        const gd = 1.25 + hash2D(t.z + g * 1.9, t.x - g * 2.7) * 2.8;
+        const gx = t.x + Math.cos(ga) * gd;
+        const gz = t.z + Math.sin(ga) * gd;
+        if (!this.isInsideBuilding(gx, gz, snapshot, 0.8)) {
+          pushGrass(gx, gz, 0.82, 1.38);
+        }
       }
     }
 
@@ -1637,7 +2050,7 @@ export class TerrainMeshManager {
       this.boulderInst.setMatrixAt(boulderN++, this.dummy.matrix);
     }
 
-    // 3. Weathered wooden fences & low stone walls bordering village buildings
+    // 3. Weathered village fences, low stone walls, yard barrels/crates & plinth grass tufts
     for (let i = 0; i < snapshot.worldBuildings.length; i++) {
       const wb = snapshot.worldBuildings[i];
       const cosR = Math.cos(wb.rotation);
@@ -1684,10 +2097,110 @@ export class TerrainMeshManager {
             this.fenceRailInst.setMatrixAt(fRailN++, this.dummy.matrix);
           }
         }
+        pushGrass(wx + (hash2D(wx, wz) - 0.5) * 1.1, wz + (hash2D(wz, wx) - 0.5) * 1.1, 0.68, 1.15);
+      }
+
+      // Grass clumps hugging building plinth corners
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const lx = sx * (wb.width * 0.5 + 0.85);
+          const lz = sz * (wb.depth * 0.5 + 0.85);
+          pushGrass(wb.x + lx * cosR - lz * sinR, wb.z + lx * sinR + lz * cosR, 0.64, 1.1);
+        }
+      }
+
+      // Yard steel barrels & wooden supply crates tucked beside buildings
+      const yardSide = wb.id % 2 === 0 ? -1 : 1;
+      for (let bIdx = 0; bIdx < 2 && barrelN < MAX_BARRELS; bIdx++) {
+        const lx = yardSide * (wb.width * 0.5 + 0.95 + bIdx * 0.62);
+        const lz = (side * (wb.depth * 0.25)) + (bIdx - 0.5) * 0.72;
+        const px = wb.x + lx * cosR - lz * sinR;
+        const pz = wb.z + lx * sinR + lz * cosR;
+        if (this.isNearRoad(px, pz, roads, 4.15)) continue;
+        this.dummy.position.set(px, this.getHeightAt(px, pz) - 0.02, pz);
+        this.dummy.rotation.set(0, hash2D(px, pz) * Math.PI * 2, 0);
+        this.dummy.scale.setScalar(0.92 + hash2D(pz, px) * 0.16);
+        this.dummy.updateMatrix();
+        this.barrelInst.setMatrixAt(barrelN, this.dummy.matrix);
+        const bHex = barrelTints[(wb.id + bIdx) % barrelTints.length];
+        this.tempColor.setHex(bHex);
+        this.barrelInst.setColorAt(barrelN, this.tempColor);
+        barrelN++;
+      }
+
+      for (let cIdx = 0; cIdx < 2 && crateN < MAX_CRATES; cIdx++) {
+        const lx = -yardSide * (wb.width * 0.5 + 1.05);
+        const lz = -side * (wb.depth * 0.18) + (cIdx - 0.5) * 0.96;
+        const px = wb.x + lx * cosR - lz * sinR;
+        const pz = wb.z + lx * sinR + lz * cosR;
+        if (this.isNearRoad(px, pz, roads, 4.15)) continue;
+        this.dummy.position.set(px, this.getHeightAt(px, pz) - 0.02, pz);
+        this.dummy.rotation.set(0, wb.rotation + (hash2D(px, pz) - 0.5) * 0.45, 0);
+        this.dummy.scale.setScalar(0.9 + hash2D(pz, px) * 0.24);
+        this.dummy.updateMatrix();
+        this.crateInst.setMatrixAt(crateN, this.dummy.matrix);
+        const cHex = crateTints[(wb.id + cIdx) % crateTints.length];
+        this.tempColor.setHex(cHex);
+        this.crateInst.setColorAt(crateN, this.tempColor);
+        crateN++;
       }
     }
 
-    // 4. Roadside wooden telegraph poles + sagging catenary wires along main road polylines
+    // 4. Roadside wooden telegraph poles + sagging catenary wires + road-verge grass & Flag B bollards
+    const flagB = snapshot.flags.find((f) => f.id === 'B');
+    const villageCx = flagB ? flagB.x : MAP_SIZE * 0.5;
+    const villageCz = flagB ? flagB.z : MAP_SIZE * 0.5;
+
+    for (let pIdx = 0; pIdx < roads.length; pIdx++) {
+      const poly = roads[pIdx];
+      let bollardAcc = 8;
+      for (let i = 0; i < poly.length - 1; i++) {
+        const a = poly[i];
+        const b = poly[i + 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.8) continue;
+        const nx = -dz / len;
+        const nz = dx / len;
+
+        // Road-verge grass tufts
+        const gSteps = Math.max(1, Math.floor(len / 8));
+        for (let s = 0; s < gSteps && grassN < MAX_GRASS; s++) {
+          const u = (s + 0.35 + hash2D(a.x + s, b.z) * 0.3) / gSteps;
+          const side = s % 2 === 0 ? 1 : -1;
+          const off = 4.05 + hash2D(b.x, a.z + s) * 2.1;
+          const gx = a.x + dx * u + nx * side * off;
+          const gz = a.z + dz * u + nz * side * off;
+          if (!this.isInsideBuilding(gx, gz, snapshot, 0.9)) {
+            pushGrass(gx, gz, 0.72, 1.32);
+          }
+        }
+
+        // Flag B village roadside concrete bollards
+        let bd = 16 - bollardAcc;
+        while (bd < len && bollardN < MAX_BOLLARDS) {
+          const u = bd / len;
+          const mx = a.x + dx * u;
+          const mz = a.z + dz * u;
+          if (Math.hypot(mx - villageCx, mz - villageCz) < 52) {
+            const side = bollardN % 2 === 0 ? 1 : -1;
+            const px = mx + nx * side * 4.15;
+            const pz = mz + nz * side * 4.15;
+            if (!this.isInsideBuilding(px, pz, snapshot, 1.2) && !this.isNearRoad(px, pz, roads, 3.85)) {
+              this.dummy.position.set(px, this.getHeightAt(px, pz) - 0.04, pz);
+              this.dummy.rotation.set(0, hash2D(px, pz) * Math.PI, (hash2D(pz, px) - 0.5) * 0.08);
+              this.dummy.scale.setScalar(0.92 + hash2D(px, pz) * 0.16);
+              this.dummy.updateMatrix();
+              this.bollardInst.setMatrixAt(bollardN++, this.dummy.matrix);
+            }
+          }
+          bd += 16;
+        }
+        bollardAcc = (bollardAcc + len) % 16;
+      }
+    }
+
     const mainPoly = roads[0];
     if (mainPoly && mainPoly.length >= 2) {
       let acc = 14;
@@ -1754,9 +2267,148 @@ export class TerrainMeshManager {
       }
     }
 
+    // 5. Hero low-poly PBR GLB prop placements (wrecked cars, farm tractors, field generators)
+    const nextProps: typeof this.propPlacements = [];
+    const usedPropCoords: Array<{ x: number; z: number }> = [];
+    const tooCloseToOtherProp = (x: number, z: number, minDist: number): boolean =>
+      usedPropCoords.some((p) => Math.hypot(p.x - x, p.z - z) < minDist);
+
+    // 5a. Up to 3 WRECKED_CAR props parked/abandoned along village road verges near Flag B
+    if (mainPoly && mainPoly.length >= 2) {
+      let carsPlaced = 0;
+      for (let i = 0; i < mainPoly.length - 1 && carsPlaced < 3; i++) {
+        const a = mainPoly[i];
+        const b = mainPoly[i + 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 6) continue;
+        const mx = (a.x + b.x) * 0.5;
+        const mz = (a.z + b.z) * 0.5;
+        if (Math.hypot(mx - villageCx, mz - villageCz) > 70) continue;
+        const nx = -dz / len;
+        const nz = dx / len;
+        const roadYaw = Math.atan2(dx, dz);
+
+        for (const side of [carsPlaced % 2 === 0 ? 1 : -1, carsPlaced % 2 === 0 ? -1 : 1]) {
+          const off = 5.4 + (carsPlaced % 2) * 1.1;
+          const px = mx + nx * side * off;
+          const pz = mz + nz * side * off;
+          if (
+            px < 16 ||
+            px > MAP_SIZE - 16 ||
+            pz < 16 ||
+            pz > MAP_SIZE - 16 ||
+            this.isNearRoad(px, pz, roads, 4.45) ||
+            this.isInsideBuilding(px, pz, snapshot, 2.3) ||
+            tooCloseToOtherProp(px, pz, 16)
+          ) {
+            continue;
+          }
+          nextProps.push({
+            kind: 'WRECKED_CAR',
+            x: px,
+            z: pz,
+            yaw: roadYaw + (carsPlaced % 2 === 0 ? 0.36 : -0.52),
+            scale: 1.0,
+            shadowScale: 4.8,
+          });
+          usedPropCoords.push({ x: px, z: pz });
+          carsPlaced++;
+          break;
+        }
+      }
+    }
+
+    // 5b. 2 FARM_TRACTOR props in open farmland outside village & base perimeters
+    const tractorCandidates: Array<{ x: number; z: number; yaw: number }> = [
+      { x: villageCx - 28, z: villageCz - 56, yaw: 0.65 },
+      { x: villageCx + 34, z: villageCz + 58, yaw: -2.1 },
+      { x: villageCx - 48, z: villageCz + 46, yaw: 1.3 },
+      { x: villageCx + 52, z: villageCz - 44, yaw: -0.9 },
+    ];
+    let tractorsPlaced = 0;
+    for (const baseCand of tractorCandidates) {
+      if (tractorsPlaced >= 2) break;
+      let placed = false;
+      for (let attempt = 0; attempt < 8 && !placed; attempt++) {
+        const ang = attempt * 0.78;
+        const rad = attempt === 0 ? 0 : 10 + attempt * 4;
+        const px = Math.max(24, Math.min(MAP_SIZE - 24, baseCand.x + Math.cos(ang) * rad));
+        const pz = Math.max(24, Math.min(MAP_SIZE - 24, baseCand.z + Math.sin(ang) * rad));
+        if (
+          this.isNearRoad(px, pz, roads, 7.5) ||
+          this.isInsideBuilding(px, pz, snapshot, 6.5) ||
+          tooCloseToOtherProp(px, pz, 28)
+        ) {
+          continue;
+        }
+        nextProps.push({
+          kind: 'FARM_TRACTOR',
+          x: px,
+          z: pz,
+          yaw: baseCand.yaw,
+          scale: 1.0,
+          shadowScale: 4.5,
+        });
+        usedPropCoords.push({ x: px, z: pz });
+        tractorsPlaced++;
+        placed = true;
+      }
+    }
+
+    // 5c. Up to 3 FIELD_GENERATOR props tucked cleanly beside West HQ / FACTORY / RESEARCH pads
+    const genTargets = snapshot.buildings.filter(
+      (b) => b.alive && (b.kind === 'HQ' || b.kind === 'FACTORY' || b.kind === 'RESEARCH')
+    );
+    // Prioritize player/WEST base pads first so base overview always showcases them
+    genTargets.sort((a, b) => {
+      const aw = a.faction === snapshot.playerFaction ? 0 : 1;
+      const bw = b.faction === snapshot.playerFaction ? 0 : 1;
+      return aw - bw;
+    });
+    let gensPlaced = 0;
+    for (const b of genTargets) {
+      if (gensPlaced >= 3) break;
+      const angles = [0.65, -0.75, 2.35, -2.25, 1.57, -1.57];
+      for (const ang of angles) {
+        const dist = b.radius + 2.85;
+        const px = b.x + Math.cos(ang) * dist;
+        const pz = b.z + Math.sin(ang) * dist;
+        if (
+          px < 14 ||
+          px > MAP_SIZE - 14 ||
+          pz < 14 ||
+          pz > MAP_SIZE - 14 ||
+          this.isNearRoad(px, pz, roads, 4.4) ||
+          this.isInsideOtherBuilding(px, pz, snapshot, b.id, 1.4) ||
+          tooCloseToOtherProp(px, pz, 5.5)
+        ) {
+          continue;
+        }
+        nextProps.push({
+          kind: 'FIELD_GENERATOR',
+          x: px,
+          z: pz,
+          yaw: ang + Math.PI * 0.5,
+          scale: 1.0,
+          shadowScale: 2.9,
+        });
+        usedPropCoords.push({ x: px, z: pz });
+        gensPlaced++;
+        break;
+      }
+    }
+
+    this.propPlacements = nextProps;
+    this.propPlacementsDirty = true;
+
     this.bushInst.count = bushN;
     this.bushInst.instanceMatrix.needsUpdate = true;
     if (this.bushInst.instanceColor) this.bushInst.instanceColor.needsUpdate = true;
+    this.grassTuftInst.count = grassN;
+    this.grassTuftInst.instanceMatrix.needsUpdate = true;
+    if (this.grassTuftInst.instanceColor) this.grassTuftInst.instanceColor.needsUpdate = true;
     this.boulderInst.count = boulderN;
     this.boulderInst.instanceMatrix.needsUpdate = true;
     this.fencePostInst.count = fPostN;
@@ -1765,6 +2417,14 @@ export class TerrainMeshManager {
     this.fenceRailInst.instanceMatrix.needsUpdate = true;
     this.stoneWallInst.count = wallN;
     this.stoneWallInst.instanceMatrix.needsUpdate = true;
+    this.barrelInst.count = barrelN;
+    this.barrelInst.instanceMatrix.needsUpdate = true;
+    if (this.barrelInst.instanceColor) this.barrelInst.instanceColor.needsUpdate = true;
+    this.crateInst.count = crateN;
+    this.crateInst.instanceMatrix.needsUpdate = true;
+    if (this.crateInst.instanceColor) this.crateInst.instanceColor.needsUpdate = true;
+    this.bollardInst.count = bollardN;
+    this.bollardInst.instanceMatrix.needsUpdate = true;
     this.telegraphPoleInst.count = tPoleN;
     this.telegraphPoleInst.instanceMatrix.needsUpdate = true;
     this.telegraphArmInst.count = tPoleN;
@@ -1785,6 +2445,38 @@ export class TerrainMeshManager {
       );
       this.group.add(this.telegraphWireLines);
     }
+  }
+
+  private syncHeroProps(): void {
+    // Clear existing clones without disposing geometries/materials owned by propLibrary
+    while (this.propsGroup.children.length > 0) {
+      const child = this.propsGroup.children[this.propsGroup.children.length - 1];
+      this.propsGroup.remove(child);
+      if (child instanceof THREE.Mesh && child.userData?.ownsGeo) {
+        child.geometry.dispose();
+      }
+    }
+
+    for (const p of this.propPlacements) {
+      const model = this.propLibrary.getModel(p.kind);
+      if (!model) continue;
+      const y = this.getHeightAt(p.x, p.z);
+      model.position.set(p.x, y - 0.03, p.z);
+      model.rotation.y = p.yaw;
+      model.scale.setScalar(p.scale);
+      this.propsGroup.add(model);
+
+      const shadowGeo = new THREE.PlaneGeometry(p.shadowScale, p.shadowScale * 0.65);
+      shadowGeo.rotateX(-Math.PI / 2);
+      const shadowMesh = new THREE.Mesh(shadowGeo, this.propContactShadowMat);
+      shadowMesh.position.set(p.x, y + 0.05, p.z);
+      shadowMesh.rotation.y = p.yaw;
+      shadowMesh.userData.ownsGeo = true;
+      this.propsGroup.add(shadowMesh);
+    }
+
+    this.appliedPropVersion = this.propLibrary.getLoadedVersion();
+    this.propPlacementsDirty = false;
   }
 
   private updateCraters(craters: RenderSnapshot['craters']): void {
@@ -2766,8 +3458,17 @@ export class TerrainMeshManager {
     }
     this.terrainMat.dispose();
     this.roadMat.dispose();
+    this.propContactShadowMat.dispose();
     this.netTex.dispose();
     this.crossTex.dispose();
+    while (this.propsGroup.children.length > 0) {
+      const child = this.propsGroup.children[this.propsGroup.children.length - 1];
+      this.propsGroup.remove(child);
+      if (child instanceof THREE.Mesh && child.userData?.ownsGeo) {
+        child.geometry.dispose();
+      }
+    }
+    this.propLibrary.dispose();
     for (const vis of this.flagVisuals.values()) {
       vis.signTex.dispose();
       (vis.signSprite.material as THREE.SpriteMaterial).dispose();
@@ -2794,13 +3495,18 @@ export class TerrainMeshManager {
       this.wireCoilInst,
       this.trunkInst,
       this.stumpInst,
-      this.foliageClusterInst,
+      this.broadleafCanopyInst,
+      this.pineCanopyInst,
       this.treeShadowInst,
       this.bushInst,
+      this.grassTuftInst,
       this.fencePostInst,
       this.fenceRailInst,
       this.stoneWallInst,
       this.boulderInst,
+      this.barrelInst,
+      this.crateInst,
+      this.bollardInst,
       this.telegraphPoleInst,
       this.telegraphArmInst,
       this.craterInst,

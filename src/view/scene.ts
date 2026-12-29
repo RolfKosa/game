@@ -635,6 +635,14 @@ export class WorldRenderer implements IWorldRenderer {
     return this.units.getTexturedModelsCount();
   }
 
+  public getLoadedPropModelsCount(): number {
+    return this.terrain.getLoadedPropModelsCount();
+  }
+
+  public getTexturedPropModelsCount(): number {
+    return this.terrain.getTexturedPropModelsCount();
+  }
+
   public getDebugStats(): { webglActive: boolean; drawCalls: number; triangles: number; fpvActive: boolean } {
     return {
       webglActive: !this.webglFailed && this.renderer !== null,

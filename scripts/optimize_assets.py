@@ -246,8 +246,12 @@ def optimize_glb(src_path: str, dst_path: str, max_tex: int = 512, jpeg_q: int =
 
 
 def main() -> None:
-    textures_only = "--textures-only" in sys.argv[1:]
-    if os.path.isdir(RAW_TEX):
+    args = sys.argv[1:]
+    textures_only = "--textures-only" in args
+    props_only = "--props-only" in args
+    prop_names = {"wrecked_car.glb", "field_generator.glb", "farm_tractor.glb"}
+
+    if not props_only and os.path.isdir(RAW_TEX):
         for fn in sorted(os.listdir(RAW_TEX)):
             if fn.endswith((".jpg", ".jpeg", ".png")):
                 base = os.path.splitext(fn)[0]
@@ -256,7 +260,7 @@ def main() -> None:
     if textures_only:
         return
 
-    if os.path.isdir(RAW_PORT):
+    if not props_only and os.path.isdir(RAW_PORT):
         for fn in sorted(os.listdir(RAW_PORT)):
             if fn.endswith((".jpg", ".jpeg", ".png")):
                 base = os.path.splitext(fn)[0]
@@ -264,8 +268,11 @@ def main() -> None:
 
     if os.path.isdir(RAW_MOD):
         for fn in sorted(os.listdir(RAW_MOD)):
-            if fn.endswith(".glb"):
-                optimize_glb(os.path.join(RAW_MOD, fn), os.path.join(OUT_MOD, fn), max_tex=512, jpeg_q=72)
+            if not fn.endswith(".glb"):
+                continue
+            if props_only and fn not in prop_names:
+                continue
+            optimize_glb(os.path.join(RAW_MOD, fn), os.path.join(OUT_MOD, fn), max_tex=512, jpeg_q=72)
 
 
 if __name__ == "__main__":
