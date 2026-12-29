@@ -102,9 +102,11 @@ interface FlagVisual {
   group: THREE.Group;
   banner: THREE.Mesh;
   bannerMat: THREE.MeshStandardMaterial;
+  ring: THREE.Mesh;
   ringMat: THREE.MeshBasicMaterial;
   progressArc: THREE.Mesh;
   lastOwner: string | null;
+  terrainSig: number;
 }
 
 interface BuildingVisual {
@@ -141,6 +143,39 @@ interface WreckVisual {
 function hash2D(x: number, z: number): number {
   const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453123;
   return n - Math.floor(n);
+}
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function valueNoise2D(x: number, z: number): number {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = hash2D(ix, iz);
+  const b = hash2D(ix + 1, iz);
+  const c = hash2D(ix, iz + 1);
+  const d = hash2D(ix + 1, iz + 1);
+  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+
+function fbm2D(x: number, z: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let freq = 1;
+  for (let i = 0; i < 3; i++) {
+    sum += valueNoise2D(x * freq + i * 19.7, z * freq - i * 11.3) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.04;
+  }
+  return sum / norm;
 }
 
 function createJitteredBlobGeo(radius: number, detail: number, seed: number, scaleY = 1): THREE.DodecahedronGeometry {
@@ -715,6 +750,8 @@ export class TerrainMeshManager {
 
   private readonly superChunks: SuperChunkEntry[] = [];
   private readonly terrainMat: THREE.MeshStandardMaterial;
+  private readonly rawSplatData = new Uint8Array(GRID_SIZE * GRID_SIZE * 4);
+  private readonly splatTmp = new Uint8Array(GRID_SIZE * GRID_SIZE * 4);
   private readonly splatData = new Uint8Array(GRID_SIZE * GRID_SIZE * 4);
   private readonly splatTex: THREE.DataTexture;
 
@@ -725,6 +762,7 @@ export class TerrainMeshManager {
   private rawSurface: Uint8Array | null = null;
   private cachedRoadPolylines: Vec2[][] = [];
   private hasInitializedFromSnapshot = false;
+  private terrainGeoVersion = 0;
   private lastTrenchSig = '';
   private lastCraterCount = -1;
   private lastRoadCount = -1;
@@ -845,6 +883,7 @@ export class TerrainMeshManager {
     this.group.name = 'terrain-root';
 
     this.splatTex = new THREE.DataTexture(this.splatData, GRID_SIZE, GRID_SIZE, THREE.RGBAFormat);
+    this.splatTex.flipY = false;
     this.splatTex.magFilter = THREE.LinearFilter;
     this.splatTex.minFilter = THREE.LinearFilter;
     this.splatTex.wrapS = THREE.ClampToEdgeWrapping;
@@ -861,7 +900,7 @@ export class TerrainMeshManager {
       roughness: 1.0,
       metalness: 0.02,
     });
-    this.terrainMat.customProgramCacheKey = () => 'scarpline-terrain-pbr-v4';
+    this.terrainMat.customProgramCacheKey = () => 'scarpline-terrain-pbr-v5';
     this.terrainMat.onBeforeCompile = (shader) => {
       shader.uniforms.uFieldMap = { value: this.fieldTex.map };
       shader.uniforms.uForestMap = { value: this.forestTex.map };
@@ -890,13 +929,25 @@ export class TerrainMeshManager {
         varying float vWorldNormalY;
         varying vec2 vTerrainWorldXZ;
         float gPuddleMask;
+        float terrainOrgNoise(vec2 p) {
+          float n1 = sin(p.x * 0.13 + cos(p.y * 0.11) * 1.6) * cos(p.y * 0.12 - sin(p.x * 0.09) * 1.4);
+          float n2 = sin(p.x * 0.31 - p.y * 0.27 + 1.7) * cos(p.y * 0.29 + p.x * 0.23 - 0.9);
+          return n1 * 0.65 + n2 * 0.35;
+        }
         ${shader.fragmentShader}
       `;
 
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <map_fragment>',
         `#ifdef USE_MAP
-          vec2 splatUv = clamp(vTerrainWorldXZ / uMapSize, vec2(0.002), vec2(0.998));
+          // Subtle world-space organic fBM warp so splat borders never read as straight grid lines
+          float warpA = terrainOrgNoise(vTerrainWorldXZ);
+          float warpB = terrainOrgNoise(vTerrainWorldXZ * 1.37 + vec2(37.4, -21.9));
+          vec2 splatUv = clamp(
+            (vTerrainWorldXZ + vec2(warpA, warpB) * 3.2) / uMapSize,
+            vec2(0.002),
+            vec2(0.998)
+          );
           vec4 splat = texture2D(uSplatMap, splatUv);
 
           // Crisp 1024px micro tile + rotated macro breakup (eliminates tiling repeats)
@@ -907,13 +958,18 @@ export class TerrainMeshManager {
           vec3 colForest = texture2D(uForestMap, tMicroUv * 0.95).rgb * 1.14;
           vec3 colGravel = texture2D(uGravelMap, tMicroUv * 1.25).rgb * 1.08;
 
-          // Height/luminance-modulated sharp splat transitions
-          float wField = smoothstep(0.12, 0.72, splat.r + (colField.r - 0.5) * 0.18);
-          float wForest = smoothstep(0.10, 0.70, splat.g + (colForest.g - 0.5) * 0.16);
-          float slopeMask = smoothstep(0.93, 0.64, vWorldNormalY);
-          float wGravel = clamp(smoothstep(0.14, 0.72, splat.b) + slopeMask * 0.68, 0.0, 0.92);
+          // Height- and organic-noise modulated feathered transitions across all 4 ground layers
+          float edgeGrain = warpB * 0.11;
+          float hField = (colField.r - colMeadow.g) * 0.24;
+          float hForest = (colForest.g - colMeadow.g) * 0.22;
+          float hGravel = (colGravel.r - 0.5) * 0.22;
 
-          vec3 groundRgb = mix(colMeadow, colField, wField * 0.82);
+          float wField = smoothstep(0.10, 0.78, splat.r + edgeGrain + hField);
+          float wForest = smoothstep(0.10, 0.76, splat.g - edgeGrain * 0.8 + hForest);
+          float slopeMask = smoothstep(0.93, 0.64, vWorldNormalY);
+          float wGravel = clamp(smoothstep(0.14, 0.76, splat.b + hGravel) + slopeMask * 0.68, 0.0, 0.92);
+
+          vec3 groundRgb = mix(colMeadow, colField, wField * 0.84);
           groundRgb = mix(groundRgb, colForest, wForest * 0.78);
           groundRgb = mix(groundRgb, colGravel, wGravel * 0.80);
 
@@ -1747,14 +1803,21 @@ export class TerrainMeshManager {
     }
   }
 
+  private readonly biomeMeadowCol = new THREE.Color(0x8e986e);
+  private readonly biomeStrawCol = new THREE.Color(0xb09d74);
+  private readonly biomeSoilCol = new THREE.Color(0x856d51);
+  private readonly biomeForestCol = new THREE.Color(0x75845c);
+
   /**
-   * Computes both subtle macro vertex color tint AND 4-channel PBR terrain splatmap weights
+   * Computes both smooth organic macro vertex colors AND 4-channel PBR terrain splatmap weights
    * (`R=field/mud/trench`, `G=forest floor`, `B=gravel/rock/base yard`, `A=rainwater puddle wetness`).
+   * Uses continuous multi-octave fBM biomes so farmland, meadow, forest, and mud blend organically
+   * with zero rectangular checkerboard borders!
    */
   private computeCellColorAndSplat(gx: number, gz: number, h: number, surf: number, slope: number): void {
     const wx = (gx + 0.5) * CELL_SIZE;
     const wz = (gz + 0.5) * CELL_SIZE;
-    const micro = (hash2D(gx * 0.73, gz * 0.73) - 0.5) * 0.06;
+    const micro = (hash2D(gx * 0.73, gz * 0.73) - 0.5) * 0.05;
     const macro = Math.sin(wx * 0.022 + wz * 0.015) * Math.cos(wz * 0.019 - wx * 0.012);
     const ny = 1 / Math.hypot(1, slope);
 
@@ -1767,14 +1830,14 @@ export class TerrainMeshManager {
     const dWestBase = Math.hypot(wx - 52, wz - 192);
     const dEastBase = Math.hypot(wx - 332, wz - 192);
     const baseGravel = Math.max(
-      Math.max(0, 1 - Math.max(0, dWestBase - 14) / 20),
-      Math.max(0, 1 - Math.max(0, dEastBase - 14) / 20)
+      Math.max(0, 1 - Math.max(0, dWestBase - 14) / 22),
+      Math.max(0, 1 - Math.max(0, dEastBase - 14) / 22)
     );
-    splatB = Math.max(splatB, baseGravel * 0.88);
+    splatB = Math.max(splatB, baseGravel * 0.85);
 
     if (surf === SURF_ROAD) {
       this.tempColor.setHex(0x6e6a62);
-      splatB = 0.85;
+      splatB = 0.82;
       splatA = 0.35;
     } else if (surf === SURF_TRENCH) {
       this.tempColor.setHex(0x524232);
@@ -1796,51 +1859,40 @@ export class TerrainMeshManager {
       splatR = 0.4;
       splatA = 1.0;
     } else {
-      // Deterministic rotated Eastern European agricultural field patchwork
-      const cosR = 0.928;
-      const sinR = 0.371;
-      const warpX = Math.sin(wz * 0.016) * 4.2;
-      const warpZ = Math.cos(wx * 0.014) * 3.8;
-      const rx = (wx + warpX) * cosR - (wz + warpZ) * sinR;
-      const rz = (wx + warpX) * sinR + (wz + warpZ) * cosR;
+      // Smooth multi-octave organic European landscape biomes (ZERO rigid rectangular grid blocks!)
+      const warpX = (fbm2D(wx * 0.0085 + 2.3, wz * 0.0085 - 4.1) - 0.5) * 34;
+      const warpZ = (fbm2D(wx * 0.0085 - 6.7, wz * 0.0085 + 5.9) - 0.5) * 34;
+      const ox = wx + warpX;
+      const oz = wz + warpZ;
 
-      const fw = 58;
-      const fd = 44;
-      const fx = Math.floor(rx / fw);
-      const fz = Math.floor(rz / fd);
-      const fid = hash2D(fx * 3.17 + 7.1, fz * 5.23 + 1.9);
+      const nSoil = fbm2D(ox * 0.0115 + 3.1, oz * 0.0115 - 2.4);
+      const nStraw = fbm2D(ox * 0.0135 - 7.3, oz * 0.0135 + 5.2);
+      const nForest = fbm2D(ox * 0.0125 + 11.7, oz * 0.0125 + 8.9);
 
-      const uInField = ((rx % fw) + fw) % fw;
-      const vInField = ((rz % fd) + fd) % fd;
-      const edgeDist = Math.min(uInField, fw - uInField, vInField, fd - vInField);
+      const wStraw = smoothstep01(0.42, 0.72, nStraw);
+      const wSoil = smoothstep01(0.47, 0.73, nSoil);
+      const wForest = smoothstep01(0.46, 0.74, nForest);
 
-      if (fid < 0.28) {
-        this.tempColor.setHex(0x8c966b); // autumn olive meadow
-        splatG = 0.18;
-      } else if (fid < 0.52) {
-        this.tempColor.setHex(0xb09b72); // dry autumn straw meadow
-        splatR = 0.18;
-      } else if (fid < 0.76) {
-        this.tempColor.setHex(0x886e52); // plowed brown farm soil
-        const furrow = Math.sin(uInField * 1.45) * 0.05;
+      // Blend organically: olive meadow -> dry autumn straw -> plowed farmland loam -> woodland floor
+      this.tempColor.copy(this.biomeMeadowCol);
+      this.tempColor.lerp(this.biomeStrawCol, wStraw * 0.68);
+      this.tempColor.lerp(this.biomeSoilCol, wSoil * 0.76);
+      this.tempColor.lerp(this.biomeForestCol, wForest * 0.62);
+
+      // Subtle organic plow furrow ripple inside rich soil zones
+      if (wSoil > 0.25) {
+        const furrow = Math.sin((wx * 0.928 - wz * 0.371) * 1.15) * 0.032 * wSoil;
         this.tempColor.multiplyScalar(1.0 + furrow);
-        splatR = 0.88;
-        splatA = 0.42;
-      } else {
-        this.tempColor.setHex(0x7c8a62); // woodland/forest floor pasture
-        splatG = 0.78;
       }
 
-      if (edgeDist < 3.2) {
-        const hedgeT = (1 - edgeDist / 3.2) * 0.55;
-        this.tempColor.lerp(this.borderColor, hedgeT * 0.65);
-        splatG = Math.max(splatG, hedgeT * 0.92);
-      }
+      splatR = Math.max(splatR, wSoil * 0.86 + wStraw * 0.14);
+      splatG = Math.max(splatG, wForest * 0.84 + (1 - wSoil) * 0.12);
+      splatA = Math.max(splatA, wSoil * 0.34);
 
       if (surf === SURF_RIDGE || h > 4.6) {
-        const rt = Math.min(0.54, Math.max(0.14, (h - 3.6) * 0.15));
+        const rt = Math.min(0.48, Math.max(0.12, (h - 3.6) * 0.14));
         this.tempColor.lerp(this.ridgeGrassColor, rt);
-        splatB = Math.max(splatB, rt * 0.45);
+        splatB = Math.max(splatB, rt * 0.42);
       }
 
       // Damp low hollows collect subtle rainwater glints
@@ -1848,13 +1900,13 @@ export class TerrainMeshManager {
         splatA = Math.max(splatA, Math.min(0.75, (1.9 - h) * 0.85));
       }
 
-      this.tempColor.multiplyScalar(1.04 + macro * 0.05 + micro);
+      this.tempColor.multiplyScalar(1.03 + macro * 0.045 + micro);
     }
 
     if (ny < 0.972 && surf !== SURF_ROAD && surf !== SURF_WATER) {
       const screeT = Math.min(0.76, (0.972 - ny) / 0.18);
       this.tempColor.lerp(this.rockColor, screeT * 0.65);
-      splatB = Math.max(splatB, screeT * 0.92);
+      splatB = Math.max(splatB, screeT * 0.9);
       if (ny < 0.88) {
         this.tempColor.lerp(this.slateColor, Math.min(0.45, (0.88 - ny) * 2.8));
       }
@@ -1862,15 +1914,90 @@ export class TerrainMeshManager {
 
     const edgeM = Math.min(wx, wz, MAP_SIZE - wx, MAP_SIZE - wz);
     if (edgeM < 18 && surf !== SURF_ROAD) {
-      const bt = (1 - Math.max(0, edgeM) / 18) * 0.52;
+      const bt = (1 - Math.max(0, edgeM) / 18) * 0.48;
       this.tempColor.lerp(this.borderColor, bt);
     }
 
     const sOff = (gz * GRID_SIZE + gx) * 4;
-    this.splatData[sOff] = Math.max(0, Math.min(255, Math.round(splatR * 255)));
-    this.splatData[sOff + 1] = Math.max(0, Math.min(255, Math.round(splatG * 255)));
-    this.splatData[sOff + 2] = Math.max(0, Math.min(255, Math.round(splatB * 255)));
-    this.splatData[sOff + 3] = Math.max(0, Math.min(255, Math.round(splatA * 255)));
+    this.rawSplatData[sOff] = Math.max(0, Math.min(255, Math.round(splatR * 255)));
+    this.rawSplatData[sOff + 1] = Math.max(0, Math.min(255, Math.round(splatG * 255)));
+    this.rawSplatData[sOff + 2] = Math.max(0, Math.min(255, Math.round(splatB * 255)));
+    this.rawSplatData[sOff + 3] = Math.max(0, Math.min(255, Math.round(splatA * 255)));
+  }
+
+  /** Multi-pass separable box blur (radius = 3 texels x 2 passes ≈ smooth Gaussian) on RGBA splatmap. */
+  private blurSplatMap(passes = 2, radius = 3): void {
+    const N = GRID_SIZE;
+    this.splatData.set(this.rawSplatData);
+    const invSpan = 1 / (radius * 2 + 1);
+
+    for (let pass = 0; pass < passes; pass++) {
+      // Horizontal pass: splatData -> splatTmp
+      for (let z = 0; z < N; z++) {
+        const row = z * N;
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let aSum = 0;
+        for (let k = -radius; k <= radius; k++) {
+          const sx = k < 0 ? 0 : k >= N ? N - 1 : k;
+          const o = (row + sx) * 4;
+          rSum += this.splatData[o];
+          gSum += this.splatData[o + 1];
+          bSum += this.splatData[o + 2];
+          aSum += this.splatData[o + 3];
+        }
+        for (let x = 0; x < N; x++) {
+          const dst = (row + x) * 4;
+          this.splatTmp[dst] = Math.round(rSum * invSpan);
+          this.splatTmp[dst + 1] = Math.round(gSum * invSpan);
+          this.splatTmp[dst + 2] = Math.round(bSum * invSpan);
+          this.splatTmp[dst + 3] = Math.round(aSum * invSpan);
+
+          const outX = x - radius < 0 ? 0 : x - radius;
+          const inX = x + radius + 1 >= N ? N - 1 : x + radius + 1;
+          const oOut = (row + outX) * 4;
+          const oIn = (row + inX) * 4;
+          rSum += this.splatData[oIn] - this.splatData[oOut];
+          gSum += this.splatData[oIn + 1] - this.splatData[oOut + 1];
+          bSum += this.splatData[oIn + 2] - this.splatData[oOut + 2];
+          aSum += this.splatData[oIn + 3] - this.splatData[oOut + 3];
+        }
+      }
+
+      // Vertical pass: splatTmp -> splatData
+      for (let x = 0; x < N; x++) {
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let aSum = 0;
+        for (let k = -radius; k <= radius; k++) {
+          const sz = k < 0 ? 0 : k >= N ? N - 1 : k;
+          const o = (sz * N + x) * 4;
+          rSum += this.splatTmp[o];
+          gSum += this.splatTmp[o + 1];
+          bSum += this.splatTmp[o + 2];
+          aSum += this.splatTmp[o + 3];
+        }
+        for (let z = 0; z < N; z++) {
+          const dst = (z * N + x) * 4;
+          this.splatData[dst] = Math.round(rSum * invSpan);
+          this.splatData[dst + 1] = Math.round(gSum * invSpan);
+          this.splatData[dst + 2] = Math.round(bSum * invSpan);
+          this.splatData[dst + 3] = Math.round(aSum * invSpan);
+
+          const outZ = z - radius < 0 ? 0 : z - radius;
+          const inZ = z + radius + 1 >= N ? N - 1 : z + radius + 1;
+          const oOut = (outZ * N + x) * 4;
+          const oIn = (inZ * N + x) * 4;
+          rSum += this.splatTmp[oIn] - this.splatTmp[oOut];
+          gSum += this.splatTmp[oIn + 1] - this.splatTmp[oOut + 1];
+          bSum += this.splatTmp[oIn + 2] - this.splatTmp[oOut + 2];
+          aSum += this.splatTmp[oIn + 3] - this.splatTmp[oOut + 3];
+        }
+      }
+    }
+    this.splatTex.needsUpdate = true;
   }
 
   private rebuildChunk(chunkIndex: number): void {
@@ -1918,7 +2045,7 @@ export class TerrainMeshManager {
     (sc.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     (sc.geo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
     sc.geo.computeVertexNormals();
-    this.splatTex.needsUpdate = true;
+    this.terrainGeoVersion++;
   }
 
   public rebuildAllChunks(): void {
@@ -1953,7 +2080,8 @@ export class TerrainMeshManager {
       sc.geo.computeVertexNormals();
       sc.geo.computeBoundingSphere();
     }
-    this.splatTex.needsUpdate = true;
+    this.blurSplatMap(2, 3);
+    this.terrainGeoVersion++;
   }
 
   public update(snapshot: RenderSnapshot, dtSec: number, fpvActive = false): void {
@@ -1993,6 +2121,7 @@ export class TerrainMeshManager {
         for (const ci of unique) {
           this.rebuildChunk(ci);
         }
+        this.blurSplatMap(2, 3);
       } else if (!this.rawHeights && (cratersChanged || trenchesChanged)) {
         terrainDeformed = true;
         this.rebuildFallbackFromSnapshot(snapshot);
@@ -2250,6 +2379,7 @@ export class TerrainMeshManager {
 
     this.curbInst.count = curbN;
     this.curbInst.instanceMatrix.needsUpdate = true;
+    this.terrainGeoVersion++;
   }
 
   private updateTrenchProps(trenches: TrenchSegment[]): void {
@@ -3176,36 +3306,34 @@ export class TerrainMeshManager {
         banner.receiveShadow = true;
         group.add(banner);
 
-        // Restrained tactical capture ring (tagged noAO = true!)
-        const ringGeo = new THREE.RingGeometry(f.radius - 0.38, f.radius, 48);
-        ringGeo.rotateX(-Math.PI / 2);
+        // Terrain/road/plaza-conformal tactical capture ring & progress disc (ZERO slicing arcs!)
+        const ringGeo = this.buildConformalRingGeo(f.x, f.z, f.radius - 0.38, f.radius, 72, 0.055);
         const ringMat = new THREE.MeshBasicMaterial({
           color: 0xded6be,
           transparent: true,
-          opacity: 0.28,
+          opacity: 0.32,
+          side: THREE.DoubleSide,
           depthWrite: false,
           polygonOffset: true,
           polygonOffsetFactor: -2,
           polygonOffsetUnits: -4,
         });
         const ring = new THREE.Mesh(ringGeo, ringMat);
-        ring.position.y = 0.08;
         ring.userData.noAO = true;
         group.add(ring);
 
-        const arcGeo = new THREE.CircleGeometry(f.radius - 0.45, 36);
-        arcGeo.rotateX(-Math.PI / 2);
+        const arcGeo = this.buildConformalDiscGeo(f.x, f.z, f.radius - 0.42, 5, 48, 0.042);
         const arcMat = new THREE.MeshBasicMaterial({
           color: 0x3b8eea,
           transparent: true,
-          opacity: 0.06,
+          opacity: 0.05,
+          side: THREE.DoubleSide,
           depthWrite: false,
           polygonOffset: true,
           polygonOffsetFactor: -2,
           polygonOffsetUnits: -4,
         });
         const progressArc = new THREE.Mesh(arcGeo, arcMat);
-        progressArc.position.y = 0.06;
         progressArc.userData.noAO = true;
         group.add(progressArc);
 
@@ -3214,11 +3342,21 @@ export class TerrainMeshManager {
           group,
           banner,
           bannerMat,
+          ring,
           ringMat,
           progressArc,
           lastOwner: null,
+          terrainSig: this.terrainGeoVersion,
         };
         this.flagVisuals.set(f.id, vis);
+      }
+
+      if (vis.terrainSig !== this.terrainGeoVersion) {
+        vis.ring.geometry.dispose();
+        vis.ring.geometry = this.buildConformalRingGeo(f.x, f.z, f.radius - 0.38, f.radius, 72, 0.055);
+        vis.progressArc.geometry.dispose();
+        vis.progressArc.geometry = this.buildConformalDiscGeo(f.x, f.z, f.radius - 0.42, 5, 48, 0.042);
+        vis.terrainSig = this.terrainGeoVersion;
       }
 
       vis.group.position.set(f.x, this.getVisualSurfaceHeightAt(f.x, f.z), f.z);
@@ -3238,9 +3376,110 @@ export class TerrainMeshManager {
 
       const arcMat = vis.progressArc.material as THREE.MeshBasicMaterial;
       arcMat.color.copy(this.tempColor);
-      arcMat.opacity = 0.05 + Math.abs(f.captureProgress) * 0.08;
+      arcMat.opacity = 0.045 + Math.abs(f.captureProgress) * 0.075;
       vis.lastOwner = f.owner;
     }
+  }
+
+  /** Builds an annulus ring whose inner & outer vertices conform directly to terrain + road + plaza elevation. */
+  private buildConformalRingGeo(
+    cx: number,
+    cz: number,
+    innerR: number,
+    outerR: number,
+    segs: number,
+    liftM: number
+  ): THREE.BufferGeometry {
+    const baseY = this.getVisualSurfaceHeightAt(cx, cz);
+    const positions = new Float32Array((segs + 1) * 2 * 3);
+    const indices: number[] = [];
+
+    for (let i = 0; i <= segs; i++) {
+      const ang = (i / segs) * Math.PI * 2;
+      const cos = Math.cos(ang);
+      const sin = Math.sin(ang);
+
+      const ix = cos * innerR;
+      const iz = sin * innerR;
+      const iy = this.getVisualSurfaceHeightAt(cx + ix, cz + iz) - baseY + liftM;
+
+      const ox = cos * outerR;
+      const oz = sin * outerR;
+      const oy = this.getVisualSurfaceHeightAt(cx + ox, cz + oz) - baseY + liftM;
+
+      const p0 = i * 6;
+      positions[p0] = ix;
+      positions[p0 + 1] = iy;
+      positions[p0 + 2] = iz;
+      positions[p0 + 3] = ox;
+      positions[p0 + 4] = oy;
+      positions[p0 + 5] = oz;
+
+      if (i < segs) {
+        const a = i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setIndex(indices);
+    geo.computeBoundingSphere();
+    return geo;
+  }
+
+  /** Builds a multi-ring radial fill disc conformally draped over terrain + roads + cobblestone plaza. */
+  private buildConformalDiscGeo(
+    cx: number,
+    cz: number,
+    radius: number,
+    radialRings: number,
+    segs: number,
+    liftM: number
+  ): THREE.BufferGeometry {
+    const baseY = this.getVisualSurfaceHeightAt(cx, cz);
+    const positions: number[] = [0, liftM, 0];
+    const indices: number[] = [];
+
+    for (let r = 1; r <= radialRings; r++) {
+      const rad = (r / radialRings) * radius;
+      for (let s = 0; s < segs; s++) {
+        const ang = (s / segs) * Math.PI * 2;
+        const lx = Math.cos(ang) * rad;
+        const lz = Math.sin(ang) * rad;
+        const ly = this.getVisualSurfaceHeightAt(cx + lx, cz + lz) - baseY + liftM;
+        positions.push(lx, ly, lz);
+      }
+    }
+
+    // Center fan (ring 1)
+    for (let s = 0; s < segs; s++) {
+      const a = 1 + s;
+      const b = 1 + ((s + 1) % segs);
+      indices.push(0, b, a);
+    }
+    // Concentric quads (rings 1..radialRings)
+    for (let r = 1; r < radialRings; r++) {
+      const rowA = 1 + (r - 1) * segs;
+      const rowB = 1 + r * segs;
+      for (let s = 0; s < segs; s++) {
+        const sNext = (s + 1) % segs;
+        const a = rowA + s;
+        const b = rowA + sNext;
+        const c = rowB + s;
+        const d = rowB + sNext;
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setIndex(indices);
+    geo.computeBoundingSphere();
+    return geo;
   }
 
   /** Builds a realistic concave parabolic radar dish (`LatheGeometry` + tripod feed horn) for RESEARCH. */

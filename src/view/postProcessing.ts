@@ -235,18 +235,18 @@ const CinematicGradeShader = {
           float dist = length(toFrag);
           vec3 viewDir = toFrag / max(dist, 0.001);
 
-          // Foreground stays 100% crisp; aerial haze builds gently on distant ridges & horizon
-          float distFactor = smoothstep(135.0, 520.0, dist);
-          float heightAtten = exp(-max(0.0, worldPos.y - 1.5) * 0.042);
-          float haze = clamp(distFactor * (0.48 + 0.52 * heightAtten) * 0.42, 0.0, 0.48);
+          // Keep entire default tactical viewport (incl. upper corners) 100% crisp; subtle haze only on distant horizons
+          float distFactor = smoothstep(205.0, 475.0, dist);
+          float heightAtten = exp(-max(0.0, worldPos.y - 1.5) * 0.036);
+          float haze = clamp(distFactor * (0.55 + 0.45 * heightAtten) * 0.26, 0.0, 0.28);
 
           float sunScatter = pow(max(dot(viewDir, normalize(uSunDir)), 0.0), 5.0);
-          vec3 hazeCol = mix(uHorizonColor, uSunHazeColor, sunScatter * 0.42);
+          vec3 hazeCol = mix(uHorizonColor, uSunHazeColor, sunScatter * 0.38);
           col = mix(col, hazeCol, haze);
         }
       } else if (uIsFpv < 0.5) {
         // Lightweight top-horizon atmospheric mist cue when GTAO depth is unavailable (STANDARD)
-        float topMist = smoothstep(0.74, 1.0, vUv.y) * 0.075;
+        float topMist = smoothstep(0.78, 1.0, vUv.y) * 0.045;
         col = mix(col, uHorizonColor, topMist);
       }
 
