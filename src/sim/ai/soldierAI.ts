@@ -6,7 +6,14 @@ import {
   throwFragGrenade,
   throwSmokeGrenade,
 } from '../combat/ballistics';
-import { clamp, dist2D, oppositeFaction, type SimContext } from '../combat/context';
+import {
+  clamp,
+  dist2D,
+  normalizeAngle,
+  oppositeFaction,
+  stepAngleToward,
+  type SimContext,
+} from '../combat/context';
 
 export const WEST_NAMES = [
   'Becker', 'Hoffmann', 'Schulz', 'Wagner', 'Richter', 'Klein', 'Krüger', 'Brandt',
@@ -386,8 +393,11 @@ function stepSoldierUtilityBrain(ctx: SimContext, soldier: SoldierState): void {
       if (slot) {
         soldier.x = slot.worldX;
         soldier.z = slot.worldZ;
-        soldier.y = wb.y;
+        soldier.y = slot.worldY;
         soldier.floorIndex = slot.floor;
+        soldier.vx = 0;
+        soldier.vz = 0;
+        soldier.speed = 0;
         soldier.posture = choosePostureForSoldier(soldier, squad, false);
         return;
       }
@@ -396,6 +406,7 @@ function stepSoldierUtilityBrain(ctx: SimContext, soldier: SoldierState): void {
       soldier.inBuildingId = null;
       soldier.buildingSlotId = null;
       soldier.floorIndex = 0;
+      soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
     }
   }
 
@@ -412,7 +423,11 @@ function stepSoldierUtilityBrain(ctx: SimContext, soldier: SoldierState): void {
           soldier.floorIndex = slot.floor;
           soldier.x = slot.worldX;
           soldier.z = slot.worldZ;
-          soldier.y = wb.y;
+          soldier.y = slot.worldY;
+          soldier.vx = 0;
+          soldier.vz = 0;
+          soldier.speed = 0;
+          soldier.turnVel = 0;
           soldier.path = [];
           soldier.targetPos = null;
           return;
@@ -527,56 +542,152 @@ function stepSoldierUtilityBrain(ctx: SimContext, soldier: SoldierState): void {
   soldier.posture = choosePostureForSoldier(soldier, squad, false);
 }
 
+const SOLDIER_ACCEL = 14.0; // m/s^2
+const SOLDIER_DECEL = 18.0; // m/s^2
+const SOLDIER_TURN_RATE = 10.0; // rad/s
+const SEP_RADIUS = 1.15;
+
 export function stepSoldierMovement(ctx: SimContext, soldier: SoldierState, dt: number): void {
   if (!soldier.alive || soldier.downed) return;
   if (soldier.rescueState !== 'NONE') return;
-  if (soldier.inBuildingId !== null) return;
 
-  if (soldier.path.length === 0) {
-    soldier.inTrenchId = ctx.world.getTrenchAt(soldier.x, soldier.z)?.id ?? null;
+  if (soldier.inBuildingId !== null) {
+    soldier.vx = 0;
+    soldier.vz = 0;
+    soldier.speed = 0;
+    const wb = ctx.world.getBuildingById(soldier.inBuildingId);
+    const slot = wb?.windows.find((w) => w.occupantId === soldier.id);
+    if (slot) {
+      soldier.y = slot.worldY;
+      soldier.floorIndex = slot.floor;
+    }
     return;
   }
 
-  // Slow/pin movement under heavy suppression unless retreating or fleeing drone
-  const squad = ctx.getSquadById(soldier.squadId);
-  const spec = UNIT_SPECS[squad?.kind ?? 'RIFLE_SQUAD'];
-  let speed = spec.speed;
-  if (soldier.posture === 'CROUCH') speed *= 0.72;
-  else if (soldier.posture === 'PRONE') speed *= 0.36;
-  if (soldier.suppression > 70 && squad?.order !== 'RETREAT') speed *= 0.25;
-  if (ctx.world.isInsideBarbedWire(soldier.x, soldier.z)) speed *= 0.38;
+  let desVx = 0;
+  let desVz = 0;
+  let hasWaypoint = false;
+  let wpDx = 0;
+  let wpDz = 0;
 
-  const wp = soldier.path[0];
-  const dx = wp.x - soldier.x;
-  const dz = wp.z - soldier.z;
-  const d = Math.hypot(dx, dz);
-  if (d <= 0.65) {
-    soldier.path.shift();
-    if (soldier.path.length === 0) soldier.targetPos = null;
-  } else {
-    const step = Math.min(d, speed * dt);
-    const nx = clamp(soldier.x + (dx / d) * step, 3, ctx.world.mapSize - 3);
-    const nz = clamp(soldier.z + (dz / d) * step, 3, ctx.world.mapSize - 3);
-    soldier.x = nx;
-    soldier.z = nz;
-    soldier.y = ctx.world.getHeightAt(nx, nz);
-    soldier.facing = Math.atan2(dx, dz);
+  if (soldier.path.length > 0) {
+    // Pop reached waypoints cleanly
+    while (soldier.path.length > 0) {
+      const wp = soldier.path[0];
+      const dx = wp.x - soldier.x;
+      const dz = wp.z - soldier.z;
+      const d = Math.hypot(dx, dz);
+      if (d <= 0.65) {
+        soldier.path.shift();
+        if (soldier.path.length === 0) {
+          soldier.targetPos = null;
+        }
+      } else {
+        // Slow/pin movement under heavy suppression unless retreating or fleeing drone
+        const squad = ctx.getSquadById(soldier.squadId);
+        const spec = UNIT_SPECS[squad?.kind ?? 'RIFLE_SQUAD'];
+        let maxSpeed = spec.speed;
+        if (soldier.posture === 'CROUCH') maxSpeed *= 0.72;
+        else if (soldier.posture === 'PRONE') maxSpeed *= 0.36;
+        if (soldier.suppression > 70 && squad?.order !== 'RETREAT') maxSpeed *= 0.25;
+        if (ctx.world.isInsideBarbedWire(soldier.x, soldier.z)) maxSpeed *= 0.38;
+
+        // Smooth deceleration approaching the final destination
+        let targetSpeed = maxSpeed;
+        if (soldier.path.length === 1 && d < 1.8) {
+          targetSpeed = Math.min(maxSpeed, Math.max(0.85, (d / 1.8) * maxSpeed));
+        }
+
+        desVx = (dx / d) * targetSpeed;
+        desVz = (dz / d) * targetSpeed;
+        hasWaypoint = true;
+        wpDx = dx;
+        wpDz = dz;
+        break;
+      }
+    }
   }
 
-  soldier.inTrenchId = ctx.world.getTrenchAt(soldier.x, soldier.z)?.id ?? null;
-
-  // Check if squadmate can grab a building or avoid overlapping soldiers slightly
-  for (const other of ctx.soldiers) {
-    if (other.id <= soldier.id || !other.alive || other.downed || other.inBuildingId !== null) continue;
+  // Soft separation steering force against nearby alive allies (replaces hard position teleports)
+  let sepX = 0;
+  let sepZ = 0;
+  const sepRadiusSq = SEP_RADIUS * SEP_RADIUS;
+  for (let i = 0; i < ctx.soldiers.length; i++) {
+    const other = ctx.soldiers[i];
+    if (other.id === soldier.id || !other.alive || other.downed || other.inBuildingId !== null) continue;
     if (other.squadId !== soldier.squadId && oppositeFaction(other.faction) === soldier.faction) continue;
     const odx = soldier.x - other.x;
+    if (odx > SEP_RADIUS || odx < -SEP_RADIUS) continue;
     const odz = soldier.z - other.z;
-    const od = Math.hypot(odx, odz);
-    if (od > 0.01 && od < 1.1) {
-      const push = (1.1 - od) * 0.28;
-      soldier.x = clamp(soldier.x + (odx / od) * push, 3, ctx.world.mapSize - 3);
-      soldier.z = clamp(soldier.z + (odz / od) * push, 3, ctx.world.mapSize - 3);
+    if (odz > SEP_RADIUS || odz < -SEP_RADIUS) continue;
+    const odSq = odx * odx + odz * odz;
+    if (odSq >= sepRadiusSq) continue;
+    if (odSq > 1e-4) {
+      const od = Math.sqrt(odSq);
+      const strength = ((SEP_RADIUS - od) / SEP_RADIUS) * 2.5;
+      sepX += (odx / od) * strength;
+      sepZ += (odz / od) * strength;
+    } else {
+      const angle = ((soldier.id * 2.39996) % (Math.PI * 2));
+      sepX += Math.cos(angle) * 1.8;
+      sepZ += Math.sin(angle) * 1.8;
     }
+  }
+
+  const sepLen = Math.hypot(sepX, sepZ);
+  if (sepLen > 2.6) {
+    const inv = 2.6 / sepLen;
+    sepX *= inv;
+    sepZ *= inv;
+  }
+  if (hasWaypoint || sepLen > 0.14) {
+    desVx += sepX;
+    desVz += sepZ;
+  }
+
+  // Smooth acceleration (14 m/s^2) & deceleration (18 m/s^2)
+  const desSpeed = Math.hypot(desVx, desVz);
+  const curSpeed = Math.hypot(soldier.vx, soldier.vz);
+  const dvx = desVx - soldier.vx;
+  const dvz = desVz - soldier.vz;
+  const dv = Math.hypot(dvx, dvz);
+  const accelRate = desSpeed < curSpeed ? SOLDIER_DECEL : SOLDIER_ACCEL;
+  const maxDelta = accelRate * dt;
+
+  if (dv <= maxDelta) {
+    soldier.vx = desVx;
+    soldier.vz = desVz;
+  } else if (dv > 1e-6) {
+    soldier.vx += (dvx / dv) * maxDelta;
+    soldier.vz += (dvz / dv) * maxDelta;
+  }
+
+  let newSpeed = Math.hypot(soldier.vx, soldier.vz);
+  if (desSpeed === 0 && newSpeed < 0.04) {
+    soldier.vx = 0;
+    soldier.vz = 0;
+    newSpeed = 0;
+  }
+  soldier.speed = newSpeed;
+
+  if (newSpeed > 0) {
+    soldier.x = clamp(soldier.x + soldier.vx * dt, 3, ctx.world.mapSize - 3);
+    soldier.z = clamp(soldier.z + soldier.vz * dt, 3, ctx.world.mapSize - 3);
+  }
+
+  // Always refresh terrain elevation & trench status (covers separation, craters & trenches under stationary units!)
+  soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
+  soldier.inTrenchId = ctx.world.getTrenchAt(soldier.x, soldier.z)?.id ?? null;
+
+  // Smooth angular velocity toward travel heading
+  if (hasWaypoint) {
+    const prevFacing = soldier.facing;
+    const desiredHeading = newSpeed > 0.35 ? Math.atan2(soldier.vx, soldier.vz) : Math.atan2(wpDx, wpDz);
+    soldier.facing = stepAngleToward(soldier.facing, desiredHeading, SOLDIER_TURN_RATE * dt);
+    soldier.turnVel = normalizeAngle(soldier.facing - prevFacing) / Math.max(dt, 1e-4);
+  } else {
+    soldier.turnVel *= Math.max(0, 1 - 12 * dt);
+    if (Math.abs(soldier.turnVel) < 0.05) soldier.turnVel = 0;
   }
 }
 
@@ -595,7 +706,14 @@ export function stepAllSoldierAI(ctx: SimContext, dt: number): void {
   // Tier 2: Individual Soldier Utility Brain at staggered 4 Hz buckets (id % 5 === tick % 5)
   const bucket = ctx.tick % 5;
   for (const s of ctx.soldiers) {
-    if (!s.alive || s.downed) continue;
+    if (!s.alive) continue;
+    if (s.downed) {
+      // Keep grounded downed casualties aligned with deformed terrain (craters/trenches)
+      if (s.posture !== 'CARRIED' && s.inBuildingId === null) {
+        s.y = ctx.world.getHeightAt(s.x, s.z);
+      }
+      continue;
+    }
     if (s.id % 5 === bucket) {
       stepSoldierUtilityBrain(ctx, s);
     }

@@ -23,8 +23,9 @@ export const SURFACE_NAMES: readonly TerrainSurface[] = [
   'WATER',
 ];
 
-export const ROAD_HALF_WIDTH = 2.8;
-export const ROAD_CORE_HALF_WIDTH = 2.1;
+export const ROAD_HALF_WIDTH = 3.65;
+export const ROAD_CORE_HALF_WIDTH = 2.65;
+export const ROAD_GRADE_HALF_WIDTH = 5.4;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -307,38 +308,91 @@ export class TerrainHeightmap {
       }
     }
 
-    // 3. Carve & grade smooth road polylines and mark roadMask
-    const gradeHalf = ROAD_HALF_WIDTH + 3.2;
+    // 3. Carve & grade smooth road polylines (1.0 full flattening across <= 3.65m + smooth Hermite taper to 5.4m)
+    const gradeHalf = ROAD_GRADE_HALF_WIDTH;
+    const preRoadSegs: {
+      ax: number;
+      az: number;
+      bx: number;
+      bz: number;
+      ya: number;
+      yb: number;
+    }[] = [];
     for (const poly of this.roadPolylines) {
       for (let s = 0; s < poly.length - 1; s++) {
         const a = poly[s];
         const b = poly[s + 1];
-        const minGx = clamp(Math.floor((Math.min(a.x, b.x) - gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
-        const maxGx = clamp(Math.ceil((Math.max(a.x, b.x) + gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
-        const minGz = clamp(Math.floor((Math.min(a.z, b.z) - gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
-        const maxGz = clamp(Math.ceil((Math.max(a.z, b.z) + gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
+        preRoadSegs.push({
+          ax: a.x,
+          az: a.z,
+          bx: b.x,
+          bz: b.z,
+          ya: this.getHeightAt(a.x, a.z),
+          yb: this.getHeightAt(b.x, b.z),
+        });
+      }
+    }
 
-        const ya = this.getHeightAt(a.x, a.z);
-        const yb = this.getHeightAt(b.x, b.z);
+    const bestRoadDist = new Float32Array(GRID_SIZE * GRID_SIZE);
+    bestRoadDist.fill(Infinity);
+    const bestRoadTargetY = new Float32Array(GRID_SIZE * GRID_SIZE);
 
-        for (let gz = minGz; gz <= maxGz; gz++) {
-          const wz = (gz + 0.5) * CELL_SIZE;
-          for (let gx = minGx; gx <= maxGx; gx++) {
-            const wx = (gx + 0.5) * CELL_SIZE;
-            const res = pointToSegmentDistSq(wx, wz, a.x, a.z, b.x, b.z);
-            const dist = Math.sqrt(res.distSq);
-            if (dist > gradeHalf) continue;
-            const idx = gz * GRID_SIZE + gx;
-            const targetRoadY = ya + (yb - ya) * res.t;
-            const blend = 1 - smoothstep(ROAD_HALF_WIDTH * 0.85, gradeHalf, dist);
-            this.heights[idx] = this.heights[idx] + (targetRoadY - this.heights[idx]) * blend * 0.65;
-            if (dist <= ROAD_CORE_HALF_WIDTH) {
-              this.roadMask[idx] = 2;
-            } else if (dist <= ROAD_HALF_WIDTH && this.roadMask[idx] < 1) {
-              this.roadMask[idx] = 1;
-            }
+    for (const seg of preRoadSegs) {
+      const minGx = clamp(Math.floor((Math.min(seg.ax, seg.bx) - gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
+      const maxGx = clamp(Math.ceil((Math.max(seg.ax, seg.bx) + gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
+      const minGz = clamp(Math.floor((Math.min(seg.az, seg.bz) - gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
+      const maxGz = clamp(Math.ceil((Math.max(seg.az, seg.bz) + gradeHalf) / CELL_SIZE), 0, GRID_SIZE - 1);
+
+      for (let gz = minGz; gz <= maxGz; gz++) {
+        const wz = (gz + 0.5) * CELL_SIZE;
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          const wx = (gx + 0.5) * CELL_SIZE;
+          const res = pointToSegmentDistSq(wx, wz, seg.ax, seg.az, seg.bx, seg.bz);
+          const dist = Math.sqrt(res.distSq);
+          if (dist > gradeHalf) continue;
+          const idx = gz * GRID_SIZE + gx;
+          if (dist < bestRoadDist[idx]) {
+            bestRoadDist[idx] = dist;
+            bestRoadTargetY[idx] = seg.ya + (seg.yb - seg.ya) * res.t;
+          }
+          if (dist <= ROAD_CORE_HALF_WIDTH) {
+            this.roadMask[idx] = 2;
+          } else if (dist <= ROAD_HALF_WIDTH && this.roadMask[idx] < 1) {
+            this.roadMask[idx] = 1;
           }
         }
+      }
+    }
+
+    // Pad flat cell-center plateau by half a grid cell so bilinear getHeightAt() stays 100% flat across <= 3.65m
+    const flatHalf = ROAD_HALF_WIDTH + CELL_SIZE * 0.5;
+    for (let idx = 0; idx < this.heights.length; idx++) {
+      const dist = bestRoadDist[idx];
+      if (dist > gradeHalf) continue;
+      const blend = dist <= flatHalf ? 1.0 : 1.0 - smoothstep(flatHalf, gradeHalf, dist);
+      this.heights[idx] = this.heights[idx] + (bestRoadTargetY[idx] - this.heights[idx]) * blend;
+    }
+
+    // 3b. Grade Flag B crossroads center (192, 192) as a dead-flat plaza (radius ~10.5m) so overlapping roads never fight
+    const plazaX = 192;
+    const plazaZ = 192;
+    const plazaInnerR = 10.5;
+    const plazaOuterR = 16.5;
+    const plazaY = 7.4;
+    const pMinGx = clamp(Math.floor((plazaX - plazaOuterR) / CELL_SIZE), 0, GRID_SIZE - 1);
+    const pMaxGx = clamp(Math.ceil((plazaX + plazaOuterR) / CELL_SIZE), 0, GRID_SIZE - 1);
+    const pMinGz = clamp(Math.floor((plazaZ - plazaOuterR) / CELL_SIZE), 0, GRID_SIZE - 1);
+    const pMaxGz = clamp(Math.ceil((plazaZ + plazaOuterR) / CELL_SIZE), 0, GRID_SIZE - 1);
+
+    for (let gz = pMinGz; gz <= pMaxGz; gz++) {
+      const wz = (gz + 0.5) * CELL_SIZE;
+      for (let gx = pMinGx; gx <= pMaxGx; gx++) {
+        const wx = (gx + 0.5) * CELL_SIZE;
+        const d = Math.hypot(wx - plazaX, wz - plazaZ);
+        if (d >= plazaOuterR) continue;
+        const blend = d <= plazaInnerR ? 1.0 : 1.0 - smoothstep(plazaInnerR, plazaOuterR, d);
+        const idx = gz * GRID_SIZE + gx;
+        this.heights[idx] = this.heights[idx] + (plazaY - this.heights[idx]) * blend;
       }
     }
 

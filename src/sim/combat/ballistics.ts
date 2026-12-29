@@ -142,13 +142,38 @@ export function downOrKillSoldier(
   const killerSoldier = killerSoldierId !== null ? ctx.getSoldierById(killerSoldierId) : undefined;
   const killerVehicle = killerVehicleId !== null ? ctx.getVehicleById(killerVehicleId) : undefined;
 
+  const syncSquadCounts = (squadId: number): void => {
+    const sq = ctx.getSquadById(squadId);
+    if (!sq) return;
+    let aliveCount = 0;
+    let downedCount = 0;
+    for (const id of sq.soldierIds) {
+      const member = ctx.getSoldierById(id);
+      if (!member || !member.alive) continue;
+      if (member.downed) downedCount++;
+      else aliveCount++;
+    }
+    sq.aliveCount = aliveCount;
+    sq.downedCount = downedCount;
+  };
+
   if (lethalInstant || soldier.downCount >= 2) {
     soldier.hp = 0;
     soldier.alive = false;
     soldier.downed = false;
     soldier.bleedTimer = 0;
     soldier.posture = 'DOWNED';
+    soldier.vx = 0;
+    soldier.vz = 0;
+    soldier.speed = 0;
+    soldier.turnVel = 0;
+    soldier.deathTimer = 14.0;
+    soldier.path = [];
+    soldier.targetPos = null;
+    soldier.inTrenchId = null;
     ctx.releaseSoldierResources(soldier);
+    soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
+    syncSquadCounts(soldier.squadId);
     ctx.economy[soldier.faction].losses += 1;
     ctx.economy[soldier.faction].tickets = Math.max(0, ctx.economy[soldier.faction].tickets - 1);
     ctx.updateRosterEntry(soldier, 'KIA');
@@ -170,9 +195,14 @@ export function downOrKillSoldier(
     soldier.downCount += 1;
     soldier.bleedTimer = BLEEDOUT_SEC;
     soldier.posture = 'DOWNED';
+    soldier.vx = 0;
+    soldier.vz = 0;
+    soldier.speed = 0;
+    soldier.turnVel = 0;
     soldier.path = [];
     soldier.targetPos = null;
     soldier.jammed = false;
+    syncSquadCounts(soldier.squadId);
 
     // Slight XP credit for incapacitating
     if (killerSoldier && killerSoldier.alive) {
@@ -384,7 +414,7 @@ export function applyExplosion(
         const falloff = clamp(1 - Math.max(0, d) / radius, 0.15, 1);
         const res = ctx.world.damageBuilding(wb.id, maxDamage * falloff * 1.1);
         if (res.collapsedFloor) {
-          ctx.addExplosion(wb.x, wb.y + wb.intactFloors * 2.8, wb.z, 8.5, 'COLLAPSE', 1.0);
+          ctx.addExplosion(wb.x, wb.y + wb.intactFloors * 3.0, wb.z, 8.5, 'COLLAPSE', 1.0);
           for (const occId of res.crushedOccupantIds) {
             const occ = ctx.getSoldierById(occId);
             if (occ && occ.alive) {
@@ -560,8 +590,7 @@ function getPreferredTargetsForSoldier(
     const limit = Math.min(4, candidates.length);
     for (let i = 0; i < limit; i++) {
       const e = candidates[i].s;
-      const tBaseY = e.y + (e.inBuildingId !== null ? e.floorIndex * 2.8 : 0);
-      const los = ctx.world.checkLOS(soldier.x, eyeY, soldier.z, e.x, e.z, tBaseY, e.posture);
+      const los = ctx.world.checkLOS(soldier.x, eyeY, soldier.z, e.x, e.z, e.y, e.posture);
       if (los.status !== 'FULL_COVER') {
         return { targetSoldier: e, dist: candidates[i].d };
       }
@@ -607,6 +636,9 @@ function applyNearMissSuppression(
 
 const firstContactLogged = new WeakMap<SimContext, boolean>();
 const lastContactFeedSec = new WeakMap<SimContext, number>();
+const soldierAimTrack = new WeakMap<SoldierState, { heading: number; untilSec: number }>();
+
+const SOLDIER_COMBAT_TURN_RATE = 10.0; // rad/s
 
 function notifyContact(ctx: SimContext, shooterFaction: Faction, enemyFaction: Faction, x: number, z: number): void {
   ctx.emitRadio('CONTACT', shooterFaction);
@@ -639,6 +671,14 @@ export function stepSoldierCombat(ctx: SimContext, soldier: SoldierState, dt: nu
     return;
   }
 
+  // Smoothly continue rotating toward the active combat heading between shots (no 1-frame snap)
+  const trackedAim = soldierAimTrack.get(soldier);
+  if (trackedAim && ctx.timeSec <= trackedAim.untilSec && soldier.path.length === 0) {
+    const prevFacing = soldier.facing;
+    soldier.facing = stepAngleToward(soldier.facing, trackedAim.heading, SOLDIER_COMBAT_TURN_RATE * dt);
+    soldier.turnVel = normalizeAngle(soldier.facing - prevFacing) / Math.max(dt, 1e-4);
+  }
+
   if (soldier.fireCooldown > 0 || soldier.ammo <= 0) return;
 
   const squad = ctx.getSquadById(soldier.squadId);
@@ -658,16 +698,20 @@ export function stepSoldierCombat(ctx: SimContext, soldier: SoldierState, dt: nu
     return;
   }
 
-  // Face target
+  // Smoothly turn toward target (~10 rad/s)
   const tx = target.targetSoldier?.x ?? target.targetVehicle?.x ?? target.targetBuilding!.x;
   const tz = target.targetSoldier?.z ?? target.targetVehicle?.z ?? target.targetBuilding!.z;
   const ty =
     target.targetSoldier !== undefined
-      ? target.targetSoldier.y + (target.targetSoldier.inBuildingId !== null ? target.targetSoldier.floorIndex * 2.8 : 0) + 0.85
+      ? target.targetSoldier.y + 0.85
       : target.targetVehicle !== undefined
         ? target.targetVehicle.y + 1.0
         : target.targetBuilding!.y + 2.0;
-  soldier.facing = Math.atan2(tx - soldier.x, tz - soldier.z);
+  const desiredAim = Math.atan2(tx - soldier.x, tz - soldier.z);
+  soldierAimTrack.set(soldier, { heading: desiredAim, untilSec: ctx.timeSec + 1.4 });
+  const prevFacing = soldier.facing;
+  soldier.facing = stepAngleToward(soldier.facing, desiredAim, SOLDIER_COMBAT_TURN_RATE * dt);
+  soldier.turnVel = normalizeAngle(soldier.facing - prevFacing) / Math.max(dt, 1e-4);
   soldier.inContact = true;
   soldier.lastHitTime = ctx.timeSec;
   if (squad) squad.inContact = true;
@@ -738,8 +782,7 @@ export function stepSoldierCombat(ctx: SimContext, soldier: SoldierState, dt: nu
 
   if (target.targetSoldier) {
     const ts = target.targetSoldier;
-    const tBaseY = ts.y + (ts.inBuildingId !== null ? ts.floorIndex * 2.8 : 0);
-    const los = ctx.world.checkLOS(soldier.x, eyeY, soldier.z, ts.x, ts.z, tBaseY, ts.posture);
+    const los = ctx.world.checkLOS(soldier.x, eyeY, soldier.z, ts.x, ts.z, ts.y, ts.posture);
     const hitChance = computeShooterAccuracy(soldier, target.dist, weaponRange, los.status);
     const baseDmg =
       soldier.role === 'MARKSMAN'
@@ -818,7 +861,7 @@ export function stepVehicleCombat(ctx: SimContext, vehicle: VehicleState, dt: nu
       if (!es.alive || es.downed || es.faction !== enemy) continue;
       const d = dist2D(vehicle.x, vehicle.z, es.x, es.z);
       if (d > spec.weaponRange * 0.92) continue;
-      const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, es.x, es.z, es.y + (es.inBuildingId !== null ? es.floorIndex * 2.8 : 0), es.posture);
+      const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, es.x, es.z, es.y, es.posture);
       if (los.status === 'FULL_COVER') continue;
       if (d < bestScore) {
         bestScore = d;
@@ -846,7 +889,7 @@ export function stepVehicleCombat(ctx: SimContext, vehicle: VehicleState, dt: nu
     targetV !== undefined
       ? targetV.y + 1.0
       : targetS !== undefined
-        ? targetS.y + (targetS.inBuildingId !== null ? targetS.floorIndex * 2.8 : 0) + 0.8
+        ? targetS.y + 0.8
         : targetB!.y + 2.0;
 
   const desiredTurret = Math.atan2(tx - vehicle.x, tz - vehicle.z);

@@ -1,45 +1,101 @@
 ================================================================
-  SCARPLINE v3.0 — SCHNELLSTART FÜR DEINEN MAC
+  SCARPLINE — AAA Mac Edition (Schnellstart & Anleitung)
 ================================================================
 
-VARIANTE 1 — AM ALLEREINFACHSTEN (keine Apple-Warnung!):
-  Einfach die Datei "Scarpline-Sofortstart.html"
-  doppelklicken. Das Spiel startet sofort in Safari oder Chrome!
-  (Alle echten Sounds, Funksprüche, 3D-Modelle & Texturen sind
-   komplett offline in dieser Datei enthalten!)
+1. STARTEN AUF DEINEM MAC (Apple Silicon & Intel)
+----------------------------------------------------------------
+  Starte das Spiel per Doppelklick auf:
+    Start-Scarpline.command
 
-VARIANTE 2 — MIT LOKALEM STARTER (für automatisches Speichern):
+  Wichtig: Das Terminal-Fenster einfach offen lassen, solange
+  du spielst (Beenden mit Strg+C oder Fenster schließen).
+
   Beim allerersten Start blockiert macOS 15+ eigene Skripte:
   1. Im Warnfenster auf "Fertig" klicken (NICHT Papierkorb!).
   2. Systemeinstellungen -> "Datenschutz & Sicherheit" ->
      ganz unten bei Start-Scarpline.command auf "Dennoch öffnen".
-  Ab dann startet "Start-Scarpline.command" per Doppelklick!
+  Ab dann startet Scarpline sofort per Doppelklick!
+
+  Voraussetzung: Node.js (empfohlen) oder Python 3 (falls
+  Xcode Command Line Tools bereits installiert sind).
+
+  Tipp: Entpacke scarpline-mac.zip immer komplett, sodass die
+  Ordner "dist/" und "custom-assets/" direkt neben
+  "Start-Scarpline.command" liegen.
 
 ----------------------------------------------------------------
-  NEU IN v3.0 (SOUND, GRAFIK & GLASKLARE ORIENTIERUNG)
+  2. NEUE 3D-GRAFIK & HIGHLIGHTS DER AAA EDITION
 ----------------------------------------------------------------
+  - Echte 3D-Perspektivkamera mit dynamischem Himmel (HDR-Sky),
+    sanftem Fern-Dunst, Umgebungsverdeckung (GTAO), Lichtglanz
+    (Bloom) und AgX-Farbmapping
+  - Voll geriggte & animierte Soldaten (West & Ost) mit 8
+    Bewegungsabläufen (Stehen, Gehen, Rennen, Ducken, Schießen,
+    Kriechen, Fallen) und Waffen direkt an den Händen
+  - 6 neue 3D-Basisgebäude (HQ, Fabrik, Kaserne, Forschung,
+    Lazarett, FOB) auf Betonfundamenten mit Hesco-Bastionen
+  - 10 detailreiche Dorf-Wahrzeichen (u. a. Kirche St. Martin,
+    Rathaus, Wachturm Nord, Gasthof Krone) mit 30 cm tiefen
+    Fenstern, begehbarem Etagenschnitt und botanischen Bäumen
+  - 4-Layer-1024px-Bodenmaterialien, 20.000 Grashalme (AAA),
+    Pfützenglanz auf Asphalt/Kratern & echte 3D-Fahrzeugwracks
+  - Scharfe Retina-Symbole (Flaggen A/B/C, Trupp-Pins & dezente
+    Basis-Labels) statt riesiger 3D-Banner
   - Echte Waffen-/Explosions-Sounds & 10 deutsche Funksprüche
-    (ElevenLabs, durch echten Militär-Funkfilter!)
-  - Echte texturierte 3D-GLB-Modelle (Leopard 2A7V, Bradley,
-    T-90, BMP-3, Nachschub-LKW, Bagger) + fotorealistische
-    Boden-, Asphalt-, Putz-/Backstein- & Dachtexturen (fal.ai)
-  - Einheiten-Porträts auf allen Trupp- & Baukarten
-  - Näherer Start-Zoom + große Schilder über Flaggen (A/B/C)
-    & Basisgebäuden (HQ, Kaserne, Fabrik, Forschung, Lazarett)
-  - Immer sichtbare Ziel-Anzeige oben links ("Nächstes Ziel")
-    mit "Hinfliegen"-Knopf + Live-Funkspruch-Ticker + Warnpfeile
-  - NEU: "Artillerie" (180 Nachschub) — Ziel anklicken,
-    Rauchmarker, Pfeifton & 5-Schuss-Salve mit echten Kratern!
+    (ElevenLabs mit Funkfilter) + Artillerie-Salve
 
 ----------------------------------------------------------------
-  SO LERNST DU IN 3 MINUTEN & STEUERST EINFACH:
+  3. GRAFIK-QUALITÄT (PRESETS)
 ----------------------------------------------------------------
+  Im Hauptmenü und im Pause-Menü kannst du jederzeit umschalten:
+  - AAA (Hoch):  GTAO-Umgebungsverdeckung, Bloom, MSAA,
+                 4096px-Schatten & 20.000 Grashalme (empfohlen
+                 für Apple Silicon M1/M2/M3/M4 & starke GPUs)
+  - Standard:    Bloom, Farbgrading, 2048px-Schatten &
+                 8.000 Grashalme (gut für ältere Intel-Macs)
+  - Kompakt:     Direktes Rendering, 1024px-Schatten &
+                 2.000 Grashalme (maximal flüssig)
+
+  Scarpline erkennt deine GPU beim ersten Start automatisch und
+  merkt sich deine Wahl lokal im Browser.
+  Optionaler URL-Parameter: ?quality=aaa | standard | kompakt
+
+----------------------------------------------------------------
+  4. STEUERUNG (3D-PERSPEKTIVKAMERA)
+----------------------------------------------------------------
+  - WASD / 2-Finger-Wischen (Trackpad) = Karte schwenken
+  - Scroll / Pinch (2 Finger)          = Zoomen (neigt automatisch
+                                         in den flachen Nahwinkel)
+  - Q / E                              = Kamera drehen
+                                         (bzw. Befestigung drehen)
+  - Option (Alt) halten                = Basis-Labels &
+                                         Deckungslinse einblenden
+  - V                                  = Deckungslinse umschalten
+  - F                                  = Etagenschnitt (zeigt
+                                         Innenwände, Treppen &
+                                         besetzte Etagen!)
+  - Space                              = Pause / Weiter
+  - Esc                                = FPV / Bau / Dialog beenden
+
+  Schnellstart zum Lernen:
   1. Im Hauptmenü goldenen Knopf klicken:
-     "Bootcamp starten (3 Min. lernen)" (ohne Verlieren!).
+     "Bootcamp starten (3 Min. lernen)" (ohne Verlieren!)
   2. Danach "Gefecht starten" auf "Anfänger" (startet pausiert,
-     75 Sek. Ruhezeit, keine feindlichen Panzer/Drohnen).
-  3. 2-Finger-Wischen / WASD = Karte schwenken
-     Pinch (2 Finger) / Scroll = Zoomen | Q / E = Drehen
-     Space = Pause | Option (Alt) o. V = Deckungslinse
-     F = Etagenschnitt | Esc = FPV / Bau / Dialog beenden
+     mit 75 Sek. Ruhezeit zum Aufbau).
+
+----------------------------------------------------------------
+  5. EIGENE 3D-MODELLE (HIGGSFIELD / MIXAMO) EINBINDEN
+----------------------------------------------------------------
+  Im Ordner "custom-assets/" kannst du eigene exportierte .glb-
+  Modelle (z. B. aus Higgsfield, Tripo, Meshy oder Adobe Mixamo)
+  ablegen und ganz ohne Rebuild aktivieren:
+  1. Datei in "custom-assets/" kopieren (z. B. mein_leopard.glb)
+  2. In "custom-assets/manifest.json" beim passenden Schlüssel
+     null durch "mein_leopard.glb" ersetzen (14 Schlüssel:
+     soldier_west, soldier_east, hq, factory, barracks, research,
+     medic_tent, fob, leopard, bradley, t90, bmp3, lorry, digger)
+  3. Spiel über Start-Scarpline.command neu laden (Cmd+R)
+
+  Ausführliche Tipps zu Skelett, Clips & Dateigrößen stehen in:
+    custom-assets/ANLEITUNG-HIGGSFIELD.txt
 ================================================================

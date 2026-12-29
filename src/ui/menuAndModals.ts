@@ -10,6 +10,8 @@ import type {
   TimelineSample,
 } from '../sim/types';
 
+import type { QualityPreset } from '../view/api';
+
 export type ActiveModal = 'NONE' | 'MAIN_MENU' | 'SAVE_LOAD' | 'AAR' | 'HELP';
 export type AarTab = 'battle' | 'general' | 'men';
 
@@ -32,6 +34,7 @@ export interface MenuAndModalsState {
   mode: GameMode;
   difficulty: Difficulty;
   personality: CommanderPersonality;
+  qualityPreset: QualityPreset;
   playerFaction: Faction;
   winner: Faction | null;
   saveSlots: SaveSlotMeta[];
@@ -43,6 +46,7 @@ export interface MenuAndModalsState {
 export interface MenuAndModalsCallbacks {
   onChangeLang: (lang: Language) => void;
   onChangeMenuConfig: (cfg: { mode?: GameMode; difficulty?: Difficulty; personality?: CommanderPersonality }) => void;
+  onChangeQuality: (preset: QualityPreset) => void;
   onStartBootcamp: () => void;
   onStartMatch: () => void;
   onResumeMatch: () => void;
@@ -197,6 +201,7 @@ export class MenuAndModals {
       mode: state.mode,
       difficulty: state.difficulty,
       personality: state.personality,
+      qualityPreset: state.qualityPreset,
       winner: state.winner,
       storageAvailable: state.storageAvailable,
       modalNotice: state.modalNotice,
@@ -244,6 +249,24 @@ export class MenuAndModals {
     const diffs: Difficulty[] = ['BEGINNER', 'EASY', 'NORMAL', 'HARD', 'BRUTAL'];
     const modes: GameMode[] = ['SKIRMISH', 'SANDBOX'];
     const pers: CommanderPersonality[] = ['ECHELON', 'SPEARHEAD'];
+    const qualities: QualityPreset[] = ['AAA', 'STANDARD', 'KOMPAKT'];
+    const qualityLabels: Record<QualityPreset, string> =
+      state.lang === 'de'
+        ? { AAA: 'AAA (Hoch)', STANDARD: 'Standard', KOMPAKT: 'Kompakt' }
+        : { AAA: 'AAA (High)', STANDARD: 'Standard', KOMPAKT: 'Compact' };
+    const qualityDescs: Record<QualityPreset, string> =
+      state.lang === 'de'
+        ? {
+            AAA: 'GTAO · HDR-Bloom · 4K-Schatten · AgX (Apple Silicon / GPU)',
+            STANDARD: 'HDR-Bloom · 2K-Schatten · AgX · Flotte Mittelklasse-Grafik',
+            KOMPAKT: 'Direkt-Render · 1K-Schatten · Maximale Kompatibilität / E2E',
+          }
+        : {
+            AAA: 'GTAO · HDR Bloom · 4K Shadows · AgX (Apple Silicon / GPU)',
+            STANDARD: 'HDR Bloom · 2K Shadows · AgX · Balanced mid-tier visuals',
+            KOMPAKT: 'Direct render · 1K Shadows · Max compatibility / E2E',
+          };
+    const qualityHeading = state.lang === 'de' ? 'Grafik-Qualität' : 'Graphics Quality';
     const startLabel = state.mode === 'SANDBOX' ? t.menu.startSandbox : t.menu.startSkirmish;
 
     return `
@@ -307,6 +330,18 @@ export class MenuAndModals {
                 .join('')}
             </div>
             <div class="menu-field-desc">${escapeHtml(t.menu.personalityDesc[state.personality])}</div>
+          </div>
+
+          <div class="menu-field">
+            <span class="menu-field-label">${escapeHtml(qualityHeading)}</span>
+            <div class="menu-options three">
+              ${qualities
+                .map(
+                  (q) => `<button type="button" data-action="quality" data-quality="${q}" data-testid="quality-btn-${q}" class="${state.qualityPreset === q ? 'active' : ''}">${escapeHtml(qualityLabels[q])}</button>`
+                )
+                .join('')}
+            </div>
+            <div class="menu-field-desc" data-testid="menu-quality-desc">${escapeHtml(qualityDescs[state.qualityPreset])}</div>
           </div>
 
           <div class="menu-guide">
@@ -564,6 +599,8 @@ export class MenuAndModals {
           this.callbacks.onChangeMenuConfig({ difficulty: btn.dataset.diff as Difficulty });
         } else if (action === 'pers') {
           this.callbacks.onChangeMenuConfig({ personality: btn.dataset.pers as CommanderPersonality });
+        } else if (action === 'quality') {
+          this.callbacks.onChangeQuality(btn.dataset.quality as QualityPreset);
         } else if (action === 'start-bootcamp') {
           this.callbacks.onStartBootcamp();
         } else if (action === 'start') {

@@ -25,9 +25,19 @@ import radioFlagUrl from './audio/radio_flag.mp3?url';
 
 import groundGrassMudUrl from './textures/ground_grass_mud.jpg?url';
 import groundFieldUrl from './textures/ground_field.jpg?url';
+import groundForestUrl from './textures/ground_forest.jpg?url';
+import groundGravelUrl from './textures/ground_gravel.jpg?url';
 import roadAsphaltUrl from './textures/road_asphalt.jpg?url';
 import wallEasternUrl from './textures/wall_eastern.jpg?url';
+import wallBrickUrl from './textures/wall_brick.jpg?url';
+import wallTimberUrl from './textures/wall_timber.jpg?url';
 import roofTilesUrl from './textures/roof_tiles.jpg?url';
+import cobblestoneUrl from './textures/cobblestone.jpg?url';
+
+import leafOakUrl from './textures/leaf_oak.png?url';
+import leafBirchUrl from './textures/leaf_birch.png?url';
+import leafSpruceUrl from './textures/leaf_spruce.png?url';
+import grassTuftUrl from './textures/grass_tuft.png?url';
 
 import portraitRifleUrl from './portraits/rifle.jpg?url';
 import portraitMgUrl from './portraits/mg.jpg?url';
@@ -48,7 +58,17 @@ import propWreckedCarUrl from './models/wrecked_car.glb?url';
 import propFieldGeneratorUrl from './models/field_generator.glb?url';
 import propFarmTractorUrl from './models/farm_tractor.glb?url';
 
-import type { RadioCueKind, UnitKind } from '../sim/types';
+import soldierWestUrl from './models/soldier_west.glb?url';
+import soldierEastUrl from './models/soldier_east.glb?url';
+
+import baseHqUrl from './models/hq.glb?url';
+import baseFactoryUrl from './models/factory.glb?url';
+import baseBarracksUrl from './models/barracks.glb?url';
+import baseResearchUrl from './models/research.glb?url';
+import baseMedicTentUrl from './models/medic_tent.glb?url';
+import baseFobUrl from './models/fob.glb?url';
+
+import type { BuildingKind, Faction, RadioCueKind, UnitKind } from '../sim/types';
 
 export const AUDIO_SFX_ASSETS = {
   rifle_1: rifle1Url,
@@ -82,9 +102,21 @@ export const AUDIO_RADIO_ASSETS: Record<RadioCueKind, string> = {
 export const TEXTURE_ASSETS = {
   ground_grass_mud: groundGrassMudUrl,
   ground_field: groundFieldUrl,
+  ground_forest: groundForestUrl,
+  ground_gravel: groundGravelUrl,
   road_asphalt: roadAsphaltUrl,
   wall_eastern: wallEasternUrl,
+  wall_brick: wallBrickUrl,
+  wall_timber: wallTimberUrl,
   roof_tiles: roofTilesUrl,
+  cobblestone: cobblestoneUrl,
+} as const;
+
+export const FOLIAGE_ASSETS = {
+  leaf_oak: leafOakUrl,
+  leaf_birch: leafBirchUrl,
+  leaf_spruce: leafSpruceUrl,
+  grass_tuft: grassTuftUrl,
 } as const;
 
 export const PORTRAIT_ASSETS: Partial<Record<UnitKind, string>> = {
@@ -117,6 +149,20 @@ export const PROP_MODEL_ASSETS = {
 } as const;
 
 export type PropModelKind = keyof typeof PROP_MODEL_ASSETS;
+
+export const SOLDIER_MODEL_ASSETS: Record<Faction, string> = {
+  WEST: soldierWestUrl,
+  EAST: soldierEastUrl,
+};
+
+export const BASE_BUILDING_MODEL_ASSETS: Record<BuildingKind, string> = {
+  HQ: baseHqUrl,
+  FACTORY: baseFactoryUrl,
+  BARRACKS: baseBarracksUrl,
+  RESEARCH: baseResearchUrl,
+  MEDIC_TENT: baseMedicTentUrl,
+  FOB: baseFobUrl,
+};
 
 /**
  * Decodes data URIs (inlined by vite-plugin-singlefile) purely in JS with zero

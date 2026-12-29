@@ -132,6 +132,10 @@ export class CoverOverlay {
 
   constructor(private readonly getHeightAt: (x: number, z: number) => number) {
     this.group.name = 'cover-overlay-root';
+    this.group.userData.noAO = true;
+    this.trenchPreviewGroup.userData.noAO = true;
+    this.ghostGroup.userData.noAO = true;
+    this.beaconGroup.userData.noAO = true;
     this.group.add(this.trenchPreviewGroup, this.ghostGroup);
 
     // Order lines (vertex-colored dashed animated segments)
@@ -148,6 +152,7 @@ export class CoverOverlay {
         depthWrite: false,
       })
     );
+    this.orderLines.userData.noAO = true;
     this.orderLines.renderOrder = 6;
     this.orderLines.frustumCulled = false;
     this.group.add(this.orderLines);
@@ -167,6 +172,7 @@ export class CoverOverlay {
       MAX_ORDER_RINGS
     );
     this.orderRingInst.count = 0;
+    this.orderRingInst.userData.noAO = true;
     this.orderRingInst.renderOrder = 6;
     this.orderRingInst.frustumCulled = false;
     this.group.add(this.orderRingInst);
@@ -186,6 +192,7 @@ export class CoverOverlay {
       MAX_PINGS
     );
     this.pingOuterInst.count = 0;
+    this.pingOuterInst.userData.noAO = true;
     this.pingOuterInst.renderOrder = 7;
     this.pingOuterInst.frustumCulled = false;
 
@@ -203,6 +210,7 @@ export class CoverOverlay {
       MAX_PINGS
     );
     this.pingInnerInst.count = 0;
+    this.pingInnerInst.userData.noAO = true;
     this.pingInnerInst.renderOrder = 7;
     this.pingInnerInst.frustumCulled = false;
 
@@ -221,6 +229,7 @@ export class CoverOverlay {
       MAX_PINGS * 4
     );
     this.pingCrossInst.count = 0;
+    this.pingCrossInst.userData.noAO = true;
     this.pingCrossInst.renderOrder = 8;
     this.pingCrossInst.frustumCulled = false;
     this.group.add(this.pingOuterInst, this.pingInnerInst, this.pingCrossInst);
@@ -240,6 +249,7 @@ export class CoverOverlay {
       MAX_STRIKE_ZONES
     );
     this.strikeOuterInst.count = 0;
+    this.strikeOuterInst.userData.noAO = true;
     this.strikeOuterInst.renderOrder = 6;
     this.strikeOuterInst.frustumCulled = false;
 
@@ -257,6 +267,7 @@ export class CoverOverlay {
       MAX_STRIKE_ZONES
     );
     this.strikeFillInst.count = 0;
+    this.strikeFillInst.userData.noAO = true;
     this.strikeFillInst.renderOrder = 5;
     this.strikeFillInst.frustumCulled = false;
 
@@ -274,6 +285,7 @@ export class CoverOverlay {
       MAX_STRIKE_ZONES
     );
     this.strikeCountdownInst.count = 0;
+    this.strikeCountdownInst.userData.noAO = true;
     this.strikeCountdownInst.renderOrder = 7;
     this.strikeCountdownInst.frustumCulled = false;
 
@@ -291,6 +303,7 @@ export class CoverOverlay {
       MAX_STRIKE_ZONES * 2
     );
     this.strikeCrossInst.count = 0;
+    this.strikeCrossInst.userData.noAO = true;
     this.strikeCrossInst.renderOrder = 7;
     this.strikeCrossInst.frustumCulled = false;
     this.group.add(this.strikeFillInst, this.strikeOuterInst, this.strikeCountdownInst, this.strikeCrossInst);
@@ -309,6 +322,7 @@ export class CoverOverlay {
         depthWrite: false,
       })
     );
+    this.beaconRingOuter.userData.noAO = true;
     this.beaconRingOuter.renderOrder = 8;
 
     const innerGeo = new THREE.RingGeometry(0.56, 0.65, 32);
@@ -324,6 +338,7 @@ export class CoverOverlay {
       })
     );
     this.beaconRingInner.position.y = 0.06;
+    this.beaconRingInner.userData.noAO = true;
     this.beaconRingInner.renderOrder = 8;
 
     const beamGeo = new THREE.CylinderGeometry(0.68, 0.86, 16, 28, 1, true);
@@ -340,6 +355,7 @@ export class CoverOverlay {
         depthWrite: false,
       })
     );
+    this.beaconBeam.userData.noAO = true;
     this.beaconBeam.renderOrder = 8;
 
     const chevGeo = new THREE.ConeGeometry(0.85, 1.9, 4);
@@ -354,6 +370,7 @@ export class CoverOverlay {
       })
     );
     this.beaconChevron.position.y = 11.5;
+    this.beaconChevron.userData.noAO = true;
     this.beaconChevron.renderOrder = 9;
 
     this.beaconGroup.add(this.beaconRingOuter, this.beaconRingInner, this.beaconBeam, this.beaconChevron);
@@ -744,6 +761,7 @@ export class CoverOverlay {
         polygonOffsetUnits: -8,
       });
       this.lensMesh = new THREE.Mesh(geo, mat);
+      this.lensMesh.userData.noAO = true;
       this.lensMesh.renderOrder = 3;
       this.lensMesh.frustumCulled = false;
       this.group.add(this.lensMesh);
@@ -754,6 +772,7 @@ export class CoverOverlay {
         borderGeo,
         new THREE.LineBasicMaterial({ color: 0x5ab2ff, transparent: true, opacity: 0.72 })
       );
+      this.lensBorder.userData.noAO = true;
       this.lensBorder.renderOrder = 4;
       this.group.add(this.lensBorder);
     }
@@ -902,6 +921,7 @@ export class CoverOverlay {
       rg.setAttribute('position', new THREE.Float32BufferAttribute(rPos, 3));
       rg.setIndex(rIdx);
       const rm = new THREE.Mesh(rg, this.trenchRibbonMat);
+      rm.userData.noAO = true;
       rm.renderOrder = 5;
       this.trenchPreviewGroup.add(rm);
     }
@@ -909,6 +929,7 @@ export class CoverOverlay {
       const lg = new THREE.BufferGeometry();
       lg.setAttribute('position', new THREE.Float32BufferAttribute(lPos, 3));
       const lm = new THREE.LineSegments(lg, this.trenchLineMat);
+      lm.userData.noAO = true;
       lm.renderOrder = 6;
       this.trenchPreviewGroup.add(lm);
     }
@@ -950,6 +971,7 @@ export class CoverOverlay {
 
       const body = new THREE.Mesh(new THREE.BoxGeometry(boxW, boxH, boxD), this.ghostBodyMat);
       body.position.y = boxH * 0.5 + 0.1;
+      body.userData.noAO = true;
       body.renderOrder = 6;
       this.ghostGroup.add(body);
 
@@ -957,6 +979,7 @@ export class CoverOverlay {
       ringGeo.rotateX(-Math.PI / 2);
       const ring = new THREE.Mesh(ringGeo, this.ghostRingMat);
       ring.position.y = 0.25;
+      ring.userData.noAO = true;
       ring.renderOrder = 6;
       this.ghostGroup.add(ring);
     }

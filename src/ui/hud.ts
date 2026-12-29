@@ -1057,7 +1057,7 @@ export class HudController {
       if (selSquads.length === 1) {
         const pills = primarySquad.soldierIds
           .map((id) => soldierById.get(id))
-          .filter((s): s is SoldierState => s !== undefined && (s.alive || s.downed))
+          .filter((s): s is SoldierState => s !== undefined && s.alive)
           .map((s) => {
             const hpPct = Math.max(0, Math.min(100, (s.hp / Math.max(1, s.maxHp)) * 100));
             const rescueBadge = t.rescueBadges[s.rescueState];

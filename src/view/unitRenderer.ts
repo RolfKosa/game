@@ -1,19 +1,21 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { FPV_LORRY_JAM_RADIUS } from '../sim/constants';
 import type {
   DroneState,
   ExplosionEvent,
   Faction,
   ImpactEvent,
-  InfantryUnitKind,
   RenderSnapshot,
   SmokeCloud,
+  SoldierRole,
   SoldierState,
   SquadState,
   VehicleState,
 } from '../sim/types';
-import { ModelLibrary } from './modelLibrary';
+import type { QualityPreset } from './api';
+import { ModelLibrary, SoldierModelLibrary, type RiggedSoldierAsset } from './modelLibrary';
 import {
   createContactShadowTexture,
   createFireballAtlasTexture,
@@ -333,6 +335,57 @@ function buildSniperGeo(): THREE.BufferGeometry {
   return mergeNormalizedGeos(parts);
 }
 
+function buildEngineerPackGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  // Compact sapper demolition pack
+  const pack = new THREE.BoxGeometry(0.28, 0.34, 0.14);
+  pack.translate(0, 0, 0);
+  parts.push(pack);
+  // Entrenching shovel handle strapped diagonally across pack
+  const handle = new THREE.CylinderGeometry(0.018, 0.018, 0.56, 5);
+  handle.rotateZ(0.32);
+  handle.translate(0.04, 0.08, -0.09);
+  parts.push(handle);
+  // Entrenching spade blade
+  const blade = new THREE.BoxGeometry(0.14, 0.17, 0.024);
+  blade.rotateZ(0.32);
+  blade.translate(-0.04, -0.15, -0.09);
+  parts.push(blade);
+  return mergeNormalizedGeos(parts);
+}
+
+function buildRadioPackGeo(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const box = new THREE.BoxGeometry(0.24, 0.28, 0.13);
+  box.translate(0, -0.04, 0);
+  parts.push(box);
+  const whip = new THREE.CylinderGeometry(0.012, 0.018, 0.92, 4);
+  whip.translate(0.08, 0.50, 0);
+  parts.push(whip);
+  return mergeNormalizedGeos(parts);
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+function findBone(root: THREE.Object3D, pattern: RegExp): THREE.Bone | null {
+  let found: THREE.Bone | null = null;
+  root.traverse((obj) => {
+    if (!found && (obj as THREE.Bone).isBone && pattern.test(obj.name)) {
+      found = obj as THREE.Bone;
+    }
+  });
+  return found;
+}
+
 const MAX_SOLDIERS = 512;
 const MAX_STRETCHERS = 48;
 const MAX_TRACERS = 512;
@@ -345,9 +398,32 @@ const MAX_ROPE_SEGS = 96;
 const MAX_TRAIL_SEGS = 256;
 const MAX_SELECT_RINGS = 128;
 
-const SOLDIER_SCALE = 1.25;
+// Normalized heroic-realistic scale (~1.98m next to houses & Bradleys)
+const SOLDIER_SCALE = 1.1;
+const RIG_TARGET_HEIGHT = 1.98;
 const FOG_COLOR_HEX = 0x869498;
 const FOG_DENSITY = 0.0016;
+
+type SoldierClipName =
+  | 'Idle'
+  | 'Walk'
+  | 'Run'
+  | 'CrouchIdle'
+  | 'CrouchWalk'
+  | 'AimFire'
+  | 'ProneCrawl'
+  | 'Death';
+
+const SOLDIER_CLIP_NAMES: readonly SoldierClipName[] = [
+  'Idle',
+  'Walk',
+  'Run',
+  'CrouchIdle',
+  'CrouchWalk',
+  'AimFire',
+  'ProneCrawl',
+  'Death',
+];
 
 export interface FlashEvent {
   x: number;
@@ -468,7 +544,56 @@ function createBillboardVfxMesh(
   mesh.receiveShadow = false;
   mesh.frustumCulled = false;
   mesh.renderOrder = isAdditive ? 9 : 7;
+  mesh.userData.noAO = true;
   return { mesh, aVfx, vfxAttr };
+}
+
+interface SoldierVisual {
+  id: number;
+  faction: Faction;
+  role: SoldierRole;
+  prevX: number;
+  prevY: number;
+  prevZ: number;
+  prevFacing: number;
+  curX: number;
+  curY: number;
+  curZ: number;
+  curFacing: number;
+  interpX: number;
+  interpY: number;
+  interpZ: number;
+  interpFacing: number;
+  prevSpeed: number;
+  smoothSpeed: number;
+  smoothAccel: number;
+  smoothPitch: number;
+  smoothRoll: number;
+  smoothLean: number;
+  smoothBank: number;
+  prevFireCooldown: number;
+  prevAmmo: number;
+  recentFireTimer: number;
+  recoilKick: number;
+  root: THREE.Group | null;
+  rigInner: THREE.Group | null;
+  mixer: THREE.AnimationMixer | null;
+  actions: Partial<Record<SoldierClipName, THREE.AnimationAction>>;
+  activeClip: SoldierClipName | null;
+  rightHandBone: THREE.Bone | null;
+  leftHandBone: THREE.Bone | null;
+  spineBone: THREE.Bone | null;
+  weaponMount: THREE.Group | null;
+  weaponMesh: THREE.Mesh | null;
+  weaponIsTwoHanded: boolean;
+  muzzleOffsetLocal: THREE.Vector3;
+  muzzleWorldPos: THREE.Vector3;
+  hasMuzzleWorld: boolean;
+  skinnedMeshes: THREE.SkinnedMesh[];
+  clonedFadeMats: THREE.Material[] | null;
+  deathStarted: boolean;
+  lodAccumSec: number;
+  rigScale: number;
 }
 
 interface VehicleVisual {
@@ -493,14 +618,6 @@ interface DroneVisual {
   trail: { x: number; y: number; z: number }[];
 }
 
-interface SquadBadge {
-  sprite: THREE.Sprite;
-  canvas: HTMLCanvasElement;
-  ctx: CanvasRenderingContext2D;
-  tex: THREE.CanvasTexture;
-  sig: string;
-}
-
 interface LocalPuff {
   x: number;
   y: number;
@@ -518,47 +635,15 @@ interface LocalPuff {
   frame: number;
 }
 
-function getSquadSymbol(kind: InfantryUnitKind): string {
-  switch (kind) {
-    case 'RIFLE_SQUAD':
-      return '×';
-    case 'MG_TEAM':
-      return '═';
-    case 'AT_TEAM':
-      return '▲';
-    case 'RECON_TEAM':
-      return '◆';
-    case 'ENGINEER_TEAM':
-      return '⚒';
-    case 'MEDEVAC_TEAM':
-      return '+';
-  }
-}
-
-function getSquadShortLabel(kind: InfantryUnitKind): string {
-  switch (kind) {
-    case 'RIFLE_SQUAD':
-      return 'JÄGER';
-    case 'MG_TEAM':
-      return 'MG';
-    case 'AT_TEAM':
-      return 'PZA';
-    case 'RECON_TEAM':
-      return 'AUFKL';
-    case 'ENGINEER_TEAM':
-      return 'PIO';
-    case 'MEDEVAC_TEAM':
-      return 'SAN';
-  }
-}
-
 export class UnitRenderer {
   public readonly group = new THREE.Group();
 
   private readonly modelLibrary = new ModelLibrary(true);
+  private readonly soldierLibrary = new SoldierModelLibrary();
   private appliedModelVersion = -1;
+  private qualityPreset: QualityPreset = 'AAA';
 
-  // Instanced sculpted soldiers (material.color = 0xffffff when using setColorAt!)
+  // Instanced fallback soldiers (ONLY rendered during the first ~150ms while GLB rigs decode!)
   private readonly torsoInst: THREE.InstancedMesh;
   private readonly armsInst: THREE.InstancedMesh;
   private readonly headInst: THREE.InstancedMesh;
@@ -575,6 +660,21 @@ export class UnitRenderer {
   private readonly antennaInst: THREE.InstancedMesh;
   private readonly contactShadowInst: THREE.InstancedMesh;
   private readonly weaponMat: THREE.MeshStandardMaterial;
+
+  // Shared unscaled weapon & role-gear meshes mounted to skeletal soldier bones
+  private readonly rigRifleGeo: THREE.BufferGeometry;
+  private readonly rigMgGeo: THREE.BufferGeometry;
+  private readonly rigAtGeo: THREE.BufferGeometry;
+  private readonly rigSniperGeo: THREE.BufferGeometry;
+  private readonly rigMedicPackGeo: THREE.BufferGeometry;
+  private readonly rigRadioPackGeo: THREE.BufferGeometry;
+  private readonly rigEngineerPackGeo: THREE.BufferGeometry;
+  private readonly rigIffBandGeo: THREE.BufferGeometry;
+  private readonly rigMedicPackMat: THREE.MeshStandardMaterial;
+  private readonly rigRadioPackMat: THREE.MeshStandardMaterial;
+  private readonly rigEngineerPackMat: THREE.MeshStandardMaterial;
+  private readonly rigWestIffMat: THREE.MeshStandardMaterial;
+  private readonly rigEastIffMat: THREE.MeshStandardMaterial;
 
   // Instanced stretchers (canvas bed + twin poles)
   private readonly stretcherBedInst: THREE.InstancedMesh;
@@ -606,13 +706,14 @@ export class UnitRenderer {
   private readonly trailLines: THREE.LineSegments;
 
   // Keyed groups
+  private readonly soldiersGroup = new THREE.Group();
   private readonly vehiclesGroup = new THREE.Group();
   private readonly dronesGroup = new THREE.Group();
-  private readonly badgesGroup = new THREE.Group();
 
+  private readonly soldierVisuals = new Map<number, SoldierVisual>();
+  private readonly soldierMuzzleById = new Map<number, THREE.Vector3>();
   private readonly vehicleVisuals = new Map<number, VehicleVisual>();
   private readonly droneVisuals = new Map<number, DroneVisual>();
-  private readonly squadBadges = new Map<number, SquadBadge>();
   private readonly localPuffs: LocalPuff[] = [];
   private readonly flashEvents: FlashEvent[] = [];
 
@@ -625,16 +726,33 @@ export class UnitRenderer {
   private readonly tempColor = new THREE.Color();
   private readonly tempVecA = new THREE.Vector3();
   private readonly tempVecB = new THREE.Vector3();
+  private readonly tempVecC = new THREE.Vector3();
+  private readonly tempVecD = new THREE.Vector3();
   private readonly upVec = new THREE.Vector3(0, 1, 0);
   private readonly tempQuat = new THREE.Quaternion();
+  private readonly tempQuatB = new THREE.Quaternion();
+  private readonly tempMat4 = new THREE.Matrix4();
+  private readonly tempSphere = new THREE.Sphere();
+
+  // Captured from the main PerspectiveCamera on render for distance & frustum Animation LOD
+  private readonly lastCamPos = new THREE.Vector3();
+  private readonly lastCamFwd = new THREE.Vector3(0, -0.6, -0.8);
+  private readonly lastFocusPos = new THREE.Vector3(192, 6, 192);
+  private readonly lastProjScreenMatrix = new THREE.Matrix4();
+  private readonly lastFrustum = new THREE.Frustum();
+  private hasCameraFrustum = false;
 
   private animTime = 0;
+  private lastSnapshotTick = -1;
+  private tickAccumSec = 0;
   private shakeStrength = 0;
   private lastExpIds = new Set<number>();
   private lastMuzzleFlashIds = new Set<number>();
 
   constructor(private readonly getHeightAt: (x: number, z: number) => number = () => 0) {
     this.group.name = 'units-root';
+    this.soldiersGroup.name = 'rigged-soldiers-root';
+    void this.soldierLibrary.preloadAll();
 
     const camoTex = createSoldierCamoTexture();
     const headTex = createSoldierHeadTexture();
@@ -650,7 +768,51 @@ export class UnitRenderer {
         metalness: 0.04,
       });
 
-    // Sculpted modern infantry geometries scaled by SOLDIER_SCALE (1.25x heroic RTS readability)
+    // Shared unscaled weapon & role-gear geometries for rigged skeletal soldiers (inherit rigScale ~1.10)
+    this.rigRifleGeo = buildRifleGeo();
+    this.rigMgGeo = buildMgGeo();
+    this.rigAtGeo = buildAtGeo();
+    this.rigSniperGeo = buildSniperGeo();
+    this.rigMedicPackGeo = new THREE.BoxGeometry(0.28, 0.30, 0.14);
+    this.rigRadioPackGeo = buildRadioPackGeo();
+    this.rigEngineerPackGeo = buildEngineerPackGeo();
+    this.rigIffBandGeo = new THREE.CylinderGeometry(0.068, 0.064, 0.065, 8, 1, true);
+
+    this.weaponMat = new THREE.MeshStandardMaterial({
+      color: 0x202428,
+      roughness: 0.42,
+      metalness: 0.58,
+    });
+    this.rigMedicPackMat = new THREE.MeshStandardMaterial({
+      map: crossTex,
+      color: 0xe6dfd0,
+      roughness: 0.86,
+      metalness: 0.04,
+    });
+    this.rigRadioPackMat = new THREE.MeshStandardMaterial({
+      color: 0x3b4032,
+      roughness: 0.72,
+      metalness: 0.25,
+    });
+    this.rigEngineerPackMat = new THREE.MeshStandardMaterial({
+      color: 0x4b4738,
+      roughness: 0.82,
+      metalness: 0.18,
+    });
+    this.rigWestIffMat = new THREE.MeshStandardMaterial({
+      color: 0x3482d4,
+      roughness: 0.58,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+    });
+    this.rigEastIffMat = new THREE.MeshStandardMaterial({
+      color: 0xc23c3c,
+      roughness: 0.58,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+    });
+
+    // Fallback procedural geometries (only visible while rigged soldier GLBs decode)
     const torsoGeo = buildSoldierTorsoGeo();
     torsoGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
 
@@ -658,7 +820,6 @@ export class UnitRenderer {
     armsGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
 
     const headGeo = new THREE.SphereGeometry(0.145 * SOLDIER_SCALE, 10, 8);
-    // Align sphere UV face region toward +Z
     headGeo.rotateY(-Math.PI * 0.5);
 
     const helmetGeo = buildSoldierHelmetGeo();
@@ -676,7 +837,6 @@ export class UnitRenderer {
     const sniperGeo = buildSniperGeo();
     sniperGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
 
-    // Subtle tactical faction IFF tape rings (helmet rim band + left upper-sleeve tape)
     const markerGeo = new THREE.CylinderGeometry(
       0.194 * SOLDIER_SCALE,
       0.204 * SOLDIER_SCALE,
@@ -693,27 +853,9 @@ export class UnitRenderer {
       1,
       true
     );
-
     const medicPackGeo = new THREE.BoxGeometry(0.32 * SOLDIER_SCALE, 0.34 * SOLDIER_SCALE, 0.16 * SOLDIER_SCALE);
-    const antennaGeo = mergeNormalizedGeos([
-      (() => {
-        const box = new THREE.BoxGeometry(0.24, 0.28, 0.13);
-        box.translate(0, -0.34, 0);
-        return box;
-      })(),
-      (() => {
-        const whip = new THREE.CylinderGeometry(0.012, 0.018, 0.92, 4);
-        whip.translate(0.08, 0.20, 0);
-        return whip;
-      })(),
-    ]);
+    const antennaGeo = buildRadioPackGeo();
     antennaGeo.scale(SOLDIER_SCALE, SOLDIER_SCALE, SOLDIER_SCALE);
-
-    this.weaponMat = new THREE.MeshStandardMaterial({
-      color: 0x202428,
-      roughness: 0.44,
-      metalness: 0.56,
-    });
 
     const iffMat = () =>
       new THREE.MeshStandardMaterial({
@@ -723,7 +865,7 @@ export class UnitRenderer {
         side: THREE.DoubleSide,
       });
 
-    // Soldier body parts
+    // Fallback soldier body parts
     this.torsoInst = new THREE.InstancedMesh(torsoGeo, makeCamoStd(), MAX_SOLDIERS);
     this.armsInst = new THREE.InstancedMesh(armsGeo, makeCamoStd(), MAX_SOLDIERS);
     this.headInst = new THREE.InstancedMesh(
@@ -740,17 +882,13 @@ export class UnitRenderer {
     this.atInst = new THREE.InstancedMesh(atGeo, this.weaponMat, MAX_SOLDIERS);
     this.sniperInst = new THREE.InstancedMesh(sniperGeo, this.weaponMat, MAX_SOLDIERS);
 
-    // Authentic subtle faction IFF tape bands
     this.markerInst = new THREE.InstancedMesh(markerGeo, iffMat(), MAX_SOLDIERS);
     this.shoulderInst = new THREE.InstancedMesh(shoulderGeo, iffMat(), MAX_SOLDIERS);
-
-    // Medic trauma backpack with Red Cross panel
     this.medicPackInst = new THREE.InstancedMesh(
       medicPackGeo,
       new THREE.MeshStandardMaterial({ map: crossTex, color: 0xe6dfd0, roughness: 0.85 }),
       MAX_SOLDIERS
     );
-    // FPV operator radio pack + dark whip antenna
     this.antennaInst = new THREE.InstancedMesh(
       antennaGeo,
       new THREE.MeshStandardMaterial({ color: 0x3b4032, roughness: 0.72, metalness: 0.25 }),
@@ -774,25 +912,25 @@ export class UnitRenderer {
       this.antennaInst,
     ]) {
       inst.count = 0;
-      inst.castShadow = inst === this.torsoInst;
+      inst.castShadow = inst === this.torsoInst || inst === this.legLeftInst || inst === this.legRightInst;
       inst.receiveShadow = true;
       inst.frustumCulled = false;
       this.group.add(inst);
     }
 
-    // Soft radial ground contact shadows underneath every soldier
-    const csGeo = new THREE.PlaneGeometry(1.46 * SOLDIER_SCALE, 1.46 * SOLDIER_SCALE);
+    // Soft radial ground contact shadows underneath every soldier (tagged noAO + lifted cleanly above roads)
+    const csGeo = new THREE.PlaneGeometry(1.38 * SOLDIER_SCALE, 1.38 * SOLDIER_SCALE);
     csGeo.rotateX(-Math.PI / 2);
     this.contactShadowInst = new THREE.InstancedMesh(
       csGeo,
       new THREE.MeshBasicMaterial({
         map: this.contactShadowTex,
         transparent: true,
-        opacity: 0.72,
+        opacity: 0.64,
         depthWrite: false,
         polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -2,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4,
       }),
       MAX_SOLDIERS
     );
@@ -800,6 +938,21 @@ export class UnitRenderer {
     this.contactShadowInst.castShadow = false;
     this.contactShadowInst.receiveShadow = false;
     this.contactShadowInst.frustumCulled = false;
+    this.contactShadowInst.renderOrder = 2;
+    this.contactShadowInst.userData.noAO = true;
+    // Capture main PerspectiveCamera position & frustum each frame for zero-overhead Animation LOD
+    this.contactShadowInst.onBeforeRender = (_renderer, _scene, camera) => {
+      if (camera instanceof THREE.PerspectiveCamera) {
+        this.lastCamPos.setFromMatrixPosition(camera.matrixWorld);
+        this.lastCamFwd.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+        const tGround = this.lastCamFwd.y < -0.05 ? (5.0 - this.lastCamPos.y) / this.lastCamFwd.y : 90;
+        const focusDist = clamp(tGround, 12, 260);
+        this.lastFocusPos.copy(this.lastCamPos).addScaledVector(this.lastCamFwd, focusDist);
+        this.lastProjScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        this.lastFrustum.setFromProjectionMatrix(this.lastProjScreenMatrix);
+        this.hasCameraFrustum = true;
+      }
+    };
     this.group.add(this.contactShadowInst);
 
     // 3D Stretchers
@@ -831,28 +984,49 @@ export class UnitRenderer {
     );
     this.ropeLines.frustumCulled = false;
     this.ropeLines.renderOrder = 4;
+    this.ropeLines.userData.noAO = true;
     this.group.add(this.ropeLines);
 
-    // Selection & downed rings
-    const ringGeo = new THREE.RingGeometry(0.55, 0.74, 16);
+    // Selection & downed rings (tagged noAO + polygonOffset so opaque roads never slice them)
+    const ringGeo = new THREE.RingGeometry(0.55, 0.74, 18);
     ringGeo.rotateX(-Math.PI / 2);
     this.selectRingInst = new THREE.InstancedMesh(
       ringGeo,
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.88, depthWrite: false }),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.88,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4,
+      }),
       MAX_SELECT_RINGS
     );
     this.selectRingInst.count = 0;
     this.selectRingInst.frustumCulled = false;
+    this.selectRingInst.renderOrder = 3;
+    this.selectRingInst.userData.noAO = true;
 
-    const downGeo = new THREE.RingGeometry(0.45, 0.86, 14);
+    const downGeo = new THREE.RingGeometry(0.45, 0.86, 16);
     downGeo.rotateX(-Math.PI / 2);
     this.downedRingInst = new THREE.InstancedMesh(
       downGeo,
-      new THREE.MeshBasicMaterial({ color: 0xff4238, transparent: true, opacity: 0.82, depthWrite: false }),
+      new THREE.MeshBasicMaterial({
+        color: 0xff4238,
+        transparent: true,
+        opacity: 0.82,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4,
+      }),
       MAX_SELECT_RINGS
     );
     this.downedRingInst.count = 0;
     this.downedRingInst.frustumCulled = false;
+    this.downedRingInst.renderOrder = 3;
+    this.downedRingInst.userData.noAO = true;
     this.group.add(this.selectRingInst, this.downedRingInst);
 
     // Punchy glowing tracers (unshadowed, additive glow!)
@@ -872,6 +1046,7 @@ export class UnitRenderer {
     this.tracerInst.castShadow = false;
     this.tracerInst.receiveShadow = false;
     this.tracerInst.frustumCulled = false;
+    this.tracerInst.userData.noAO = true;
     this.group.add(this.tracerInst);
 
     // Starburst additive muzzle flashes (2-tri billboard quad)
@@ -897,9 +1072,10 @@ export class UnitRenderer {
     this.impactSparkInst.castShadow = false;
     this.impactSparkInst.receiveShadow = false;
     this.impactSparkInst.frustumCulled = false;
+    this.impactSparkInst.userData.noAO = true;
     this.group.add(this.impactSparkInst);
 
-    // Volumetric-style soft billowing tactical smoke & soot atlas (2 tris/puff, 90x leaner!)
+    // Volumetric-style soft billowing tactical smoke & soot atlas (2 tris/puff)
     this.smokePool = createBillboardVfxMesh(this.smokeAtlasTex, MAX_SMOKES, THREE.NormalBlending, true);
     this.group.add(this.smokePool.mesh);
 
@@ -955,6 +1131,7 @@ export class UnitRenderer {
     this.expRingInst.receiveShadow = false;
     this.expRingInst.frustumCulled = false;
     this.expRingInst.renderOrder = 5;
+    this.expRingInst.userData.noAO = true;
     this.group.add(this.expRingInst);
 
     // FPV Drone trails
@@ -966,24 +1143,54 @@ export class UnitRenderer {
       new THREE.LineBasicMaterial({ color: 0xf4c542, transparent: true, opacity: 0.56 })
     );
     this.trailLines.frustumCulled = false;
+    this.trailLines.userData.noAO = true;
     this.group.add(this.trailLines);
 
-    this.group.add(this.vehiclesGroup, this.dronesGroup, this.badgesGroup);
+    this.group.add(this.soldiersGroup, this.vehiclesGroup, this.dronesGroup);
   }
 
   public getLoadedModelsCount(): number {
-    return this.modelLibrary.getLoadedCount();
+    return this.modelLibrary.getLoadedCount() + this.soldierLibrary.getLoadedCount();
   }
 
   public getTexturedModelsCount(): number {
-    return this.modelLibrary.getTexturedModelsCount();
+    return this.modelLibrary.getTexturedModelsCount() + this.soldierLibrary.getLoadedCount();
+  }
+
+  public getLoadedSoldierModelsCount(): number {
+    return this.soldierLibrary.getLoadedCount();
   }
 
   public setEnvMap(tex: THREE.Texture | null): void {
     this.modelLibrary.setEnvMap(tex);
-    this.weaponMat.envMap = tex;
-    this.weaponMat.envMapIntensity = 0.85;
-    this.weaponMat.needsUpdate = true;
+    this.soldierLibrary.setEnvMap(tex);
+    for (const mat of [this.weaponMat, this.rigRadioPackMat, this.rigEngineerPackMat]) {
+      mat.envMap = tex;
+      mat.envMapIntensity = 0.85;
+      mat.needsUpdate = true;
+    }
+  }
+
+  public setMaxAnisotropy(n: number): void {
+    const clamped = Math.max(1, Math.min(16, Math.floor(n) || 1));
+    this.soldierLibrary.setMaxAnisotropy(clamped);
+    const ml = this.modelLibrary as unknown as { setMaxAnisotropy?: (v: number) => void };
+    if (typeof ml.setMaxAnisotropy === 'function') {
+      ml.setMaxAnisotropy(clamped);
+    }
+  }
+
+  public setQualityPreset(preset: QualityPreset): void {
+    this.qualityPreset = preset;
+    const cast = preset !== 'KOMPAKT';
+    for (const vis of this.soldierVisuals.values()) {
+      for (const sm of vis.skinnedMeshes) {
+        sm.castShadow = cast;
+      }
+      if (vis.weaponMesh) {
+        vis.weaponMesh.castShadow = cast;
+      }
+    }
   }
 
   public consumeFlashEvents(): FlashEvent[] {
@@ -1000,7 +1207,10 @@ export class UnitRenderer {
   }
 
   public update(snapshot: RenderSnapshot, dtSec: number, activeFpvDroneId: number | null): void {
-    this.animTime += dtSec;
+    const paused = snapshot.paused;
+    const speedMult = Math.max(0.25, snapshot.gameSpeed || 1);
+    const simDt = paused ? 0 : Math.min(0.1, dtSec) * speedMult;
+    this.animTime += simDt;
 
     const squadMap = new Map<number, SquadState>();
     for (const sq of snapshot.squads) squadMap.set(sq.id, sq);
@@ -1008,249 +1218,424 @@ export class UnitRenderer {
     const soldierMap = new Map<number, SoldierState>();
     for (const s of snapshot.soldiers) soldierMap.set(s.id, s);
 
-    this.updateSoldiers(snapshot.soldiers, squadMap, soldierMap);
-    this.updateVehicles(snapshot.vehicles, dtSec, activeFpvDroneId !== null);
-    this.updateDrones(snapshot.drones, dtSec, activeFpvDroneId);
-    this.updateBadges(snapshot.squads, activeFpvDroneId !== null);
+    this.updateSoldiers(snapshot, dtSec, simDt, squadMap, soldierMap);
+    this.updateVehicles(snapshot.vehicles, simDt, activeFpvDroneId !== null);
+    this.updateDrones(snapshot.drones, simDt, activeFpvDroneId);
     this.updateProjectiles(snapshot.projectiles);
     this.updateImpacts(snapshot.impacts);
     const fireN = this.updateExplosions(snapshot.explosions);
-    this.updateSmokes(snapshot.smokes, snapshot.wrecks, snapshot.artilleryStrikes, dtSec, fireN);
+    this.updateSmokes(snapshot.smokes, snapshot.wrecks, snapshot.artilleryStrikes, simDt, fireN);
+  }
+
+  private mountSoldierRig(vis: SoldierVisual, asset: RiggedSoldierAsset): void {
+    const root = new THREE.Group();
+    root.rotation.order = 'YXZ';
+
+    const rigInner = SkeletonUtils.clone(asset.scene) as THREE.Group;
+    const rigScale = RIG_TARGET_HEIGHT / Math.max(0.5, asset.heightM);
+    rigInner.scale.setScalar(rigScale);
+    // Calibrate boot soles to exact local y = 0.000m (zero sinking!)
+    rigInner.position.set(0, -asset.bindMinY * rigScale, 0);
+    root.add(rigInner);
+
+    const cast = this.qualityPreset !== 'KOMPAKT';
+    const skinnedMeshes: THREE.SkinnedMesh[] = [];
+    rigInner.traverse((obj) => {
+      if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
+        const sm = obj as THREE.SkinnedMesh;
+        sm.castShadow = cast;
+        sm.receiveShadow = true;
+        sm.frustumCulled = false;
+        skinnedMeshes.push(sm);
+      }
+    });
+
+    const mixer = new THREE.AnimationMixer(rigInner);
+    const actions: Partial<Record<SoldierClipName, THREE.AnimationAction>> = {};
+    for (const name of SOLDIER_CLIP_NAMES) {
+      let clip = asset.clips.get(name);
+      if (!clip) {
+        const lower = name.toLowerCase();
+        for (const [k, c] of asset.clips) {
+          if (k.toLowerCase() === lower) {
+            clip = c;
+            break;
+          }
+        }
+      }
+      if (clip) {
+        actions[name] = mixer.clipAction(clip);
+      }
+    }
+
+    // Locate Mixamo / custom humanoid bones via case-insensitive regex fallback
+    const rightHandBone =
+      findBone(rigInner, /righthand(?!middle|thumb|index|ring|pinky)/i) ??
+      findBone(rigInner, /right.*hand/i);
+    const leftHandBone =
+      findBone(rigInner, /lefthand(?!middle|thumb|index|ring|pinky)/i) ??
+      findBone(rigInner, /left.*hand/i);
+    const spineBone =
+      findBone(rigInner, /spine2|upperchest|chest/i) ??
+      findBone(rigInner, /spine1|spine/i);
+    const leftArmBone = findBone(rigInner, /leftarm(?!fore)/i);
+
+    // Measure bone world scale so cm-scaled custom Mixamo/Higgsfield rigs still size weapons accurately
+    root.updateMatrixWorld(true);
+    const computeAttachScale = (bone: THREE.Bone): number => {
+      bone.matrixWorld.decompose(this.tempVecA, this.tempQuat, this.tempVecB);
+      const avgBoneWorldScale = (this.tempVecB.x + this.tempVecB.y + this.tempVecB.z) / 3;
+      const ratio = avgBoneWorldScale / Math.max(0.01, rigScale);
+      return ratio > 0.002 ? 1.0 / ratio : 1.0;
+    };
+
+    // Subtle authentic tactical faction IFF sleeve band on left upper arm
+    if (leftArmBone) {
+      const iffBand = new THREE.Mesh(
+        this.rigIffBandGeo,
+        vis.faction === 'WEST' ? this.rigWestIffMat : this.rigEastIffMat
+      );
+      const armScale = computeAttachScale(leftArmBone);
+      iffBand.scale.setScalar(armScale);
+      iffBand.position.set(0, 0.11 * armScale, 0);
+      iffBand.castShadow = false;
+      iffBand.receiveShadow = true;
+      leftArmBone.add(iffBand);
+    }
+
+    // Role-specific backpack / gear mounted cleanly on Spine2
+    if (spineBone) {
+      const spScale = computeAttachScale(spineBone);
+      if (vis.role === 'MEDIC' || vis.role === 'STRETCHER') {
+        const pack = new THREE.Mesh(this.rigMedicPackGeo, this.rigMedicPackMat);
+        pack.scale.setScalar(spScale);
+        pack.position.set(0, -0.02 * spScale, -0.21 * spScale);
+        pack.castShadow = cast;
+        pack.receiveShadow = true;
+        spineBone.add(pack);
+      } else if (vis.role === 'FPV_OP') {
+        const radio = new THREE.Mesh(this.rigRadioPackGeo, this.rigRadioPackMat);
+        radio.scale.setScalar(spScale);
+        radio.position.set(0, 0.02 * spScale, -0.20 * spScale);
+        radio.castShadow = cast;
+        radio.receiveShadow = true;
+        spineBone.add(radio);
+      } else if (vis.role === 'ENGINEER') {
+        const engPack = new THREE.Mesh(this.rigEngineerPackGeo, this.rigEngineerPackMat);
+        engPack.scale.setScalar(spScale);
+        engPack.position.set(0, -0.03 * spScale, -0.20 * spScale);
+        engPack.castShadow = cast;
+        engPack.receiveShadow = true;
+        spineBone.add(engPack);
+      }
+    }
+
+    // Role-specific weapon mounted on RightHand (or Spine2 shoulder for AT launcher)
+    let weaponMount: THREE.Group | null = null;
+    let weaponMesh: THREE.Mesh | null = null;
+    let weaponIsTwoHanded = false;
+    const muzzleOffsetLocal = new THREE.Vector3(0, 0.02, 0.58);
+
+    if (vis.role === 'AT' && spineBone) {
+      const spScale = computeAttachScale(spineBone);
+      weaponMount = new THREE.Group();
+      weaponMount.scale.setScalar(spScale);
+      weaponMount.position.set(-0.22 * spScale, 0.17 * spScale, 0.04 * spScale);
+      weaponMesh = new THREE.Mesh(this.rigAtGeo, this.weaponMat);
+      weaponMesh.castShadow = cast;
+      weaponMesh.receiveShadow = true;
+      weaponMount.add(weaponMesh);
+      spineBone.add(weaponMount);
+      muzzleOffsetLocal.set(0, 0, 0.62);
+    } else if (vis.role !== 'MEDIC' && vis.role !== 'STRETCHER' && rightHandBone) {
+      const handScale = computeAttachScale(rightHandBone);
+      weaponMount = new THREE.Group();
+      weaponMount.scale.setScalar(handScale);
+      weaponMount.position.set(0, 0.04 * handScale, 0.02 * handScale);
+      // Default local-hand carry orientation (barrel along bone +Y / forward in AimFire & Walk)
+      weaponMount.rotation.set(-Math.PI * 0.5, 0, Math.PI);
+
+      let geo = this.rigRifleGeo;
+      if (vis.role === 'MG') {
+        geo = this.rigMgGeo;
+        muzzleOffsetLocal.set(0, 0.02, 0.72);
+      } else if (vis.role === 'MARKSMAN') {
+        geo = this.rigSniperGeo;
+        muzzleOffsetLocal.set(0, 0.02, 0.88);
+      } else {
+        muzzleOffsetLocal.set(0, 0.02, 0.58);
+      }
+
+      weaponMesh = new THREE.Mesh(geo, this.weaponMat);
+      weaponMesh.castShadow = cast;
+      weaponMesh.receiveShadow = true;
+      weaponMount.add(weaponMesh);
+      rightHandBone.add(weaponMount);
+      weaponIsTwoHanded = true;
+    }
+
+    vis.root = root;
+    vis.rigInner = rigInner;
+    vis.mixer = mixer;
+    vis.actions = actions;
+    vis.activeClip = null;
+    vis.rightHandBone = rightHandBone;
+    vis.leftHandBone = leftHandBone;
+    vis.spineBone = spineBone;
+    vis.weaponMount = weaponMount;
+    vis.weaponMesh = weaponMesh;
+    vis.weaponIsTwoHanded = weaponIsTwoHanded;
+    vis.muzzleOffsetLocal.copy(muzzleOffsetLocal);
+    vis.skinnedMeshes = skinnedMeshes;
+    vis.rigScale = rigScale;
+
+    this.soldiersGroup.add(root);
+  }
+
+  private alignSoldierWeapon(vis: SoldierVisual, activeClip: SoldierClipName, allowTwoHand: boolean): void {
+    const mount = vis.weaponMount;
+    if (!mount || !vis.root) return;
+
+    if (vis.weaponIsTwoHanded && vis.rightHandBone && vis.leftHandBone) {
+      const useTwoHandAim =
+        allowTwoHand &&
+        (activeClip === 'AimFire' ||
+          activeClip === 'Walk' ||
+          activeClip === 'CrouchIdle' ||
+          activeClip === 'CrouchWalk' ||
+          activeClip === 'ProneCrawl');
+
+      if (useTwoHandAim) {
+        const pRH = vis.rightHandBone.getWorldPosition(this.tempVecA);
+        const pLH = vis.leftHandBone.getWorldPosition(this.tempVecB);
+        const aimDir = this.tempVecC.subVectors(pLH, pRH);
+        const handDist = aimDir.length();
+        const fwd = this.tempVecD.set(Math.sin(vis.interpFacing), 0, Math.cos(vis.interpFacing));
+
+        if (handDist >= 0.16 && handDist <= 1.25 && aimDir.dot(fwd) > 0.08 * handDist) {
+          aimDir.divideScalar(handDist);
+          // For crouch/aim poses gently bias toward exact downrange heading so barrels read crisp
+          if (activeClip === 'CrouchIdle' || activeClip === 'CrouchWalk') {
+            aimDir.lerp(fwd, 0.35).normalize();
+          }
+          // Build world-space look matrix with +Z along aimDir and +Y upright
+          this.tempMat4.lookAt(aimDir, this.tempVecB.set(0, 0, 0), this.upVec);
+          this.tempQuat.setFromRotationMatrix(this.tempMat4);
+          vis.rightHandBone.getWorldQuaternion(this.tempQuatB).invert();
+          mount.quaternion.multiplyQuaternions(this.tempQuatB, this.tempQuat);
+        } else {
+          mount.rotation.set(-Math.PI * 0.5, 0, Math.PI);
+        }
+      } else {
+        // One-handed sprint / idle / death natural hand carry
+        mount.rotation.set(-Math.PI * 0.5, 0, Math.PI);
+      }
+    }
+
+    // Update live world-space muzzle tip for projectile/flash snapping
+    mount.updateMatrixWorld(true);
+    vis.muzzleWorldPos.copy(vis.muzzleOffsetLocal).applyMatrix4(mount.matrixWorld);
+    vis.hasMuzzleWorld = true;
+  }
+
+  private disposeSoldierVisual(vis: SoldierVisual): void {
+    if (vis.mixer && vis.rigInner) {
+      vis.mixer.stopAllAction();
+      vis.mixer.uncacheRoot(vis.rigInner);
+    }
+    if (vis.root) {
+      this.soldiersGroup.remove(vis.root);
+    }
+    // Dispose ONLY lazily-cloned fade materials (never shared base geometries or shared textures!)
+    if (vis.clonedFadeMats) {
+      for (const m of vis.clonedFadeMats) {
+        m.dispose();
+      }
+      vis.clonedFadeMats = null;
+    }
+    vis.root = null;
+    vis.rigInner = null;
+    vis.mixer = null;
+    vis.skinnedMeshes = [];
+    this.soldierMuzzleById.delete(vis.id);
   }
 
   private updateSoldiers(
-    soldiers: SoldierState[],
+    snapshot: RenderSnapshot,
+    dtSec: number,
+    simDt: number,
     squadMap: Map<number, SquadState>,
     soldierMap: Map<number, SoldierState>
   ): void {
-    let n = 0;
+    const soldiers = snapshot.soldiers;
+    const paused = snapshot.paused;
+    const tickAdvanced = snapshot.tick !== this.lastSnapshotTick;
+    if (tickAdvanced) {
+      this.lastSnapshotTick = snapshot.tick;
+      this.tickAccumSec = 0;
+    } else if (!paused) {
+      this.tickAccumSec += simDt;
+    }
+    const interpAlpha = paused ? 1.0 : clamp(this.tickAccumSec / 0.05, 0, 1);
+
+    const westAsset = this.soldierLibrary.getAsset('WEST');
+    const eastAsset = this.soldierLibrary.getAsset('EAST');
+    const seenIds = new Set<number>();
+    this.soldierMuzzleById.clear();
+
+    let fallbackN = 0;
     let rifleN = 0;
     let mgN = 0;
     let atN = 0;
     let sniperN = 0;
     let medicN = 0;
     let antN = 0;
+    let shadowN = 0;
     let stretcherN = 0;
     let ropeN = 0;
     let selN = 0;
     let downN = 0;
     const handledStretchers = new Set<number>();
 
-    for (let i = 0; i < soldiers.length && n < MAX_SOLDIERS; i++) {
+    const safeDt = Math.min(0.05, dtSec);
+    const tiltLerp = paused ? 1.0 : clamp(safeDt * 11, 0, 1);
+
+    for (let i = 0; i < soldiers.length && i < MAX_SOLDIERS; i++) {
       const s = soldiers[i];
-      if (!s.alive && !s.downed) continue;
+      const isCorpse = !s.alive && s.deathTimer > 0;
+      if (!s.alive && !isCorpse) continue;
+      seenIds.add(s.id);
 
-      const isWest = s.faction === 'WEST';
-      const sq = squadMap.get(s.squadId);
-      const selected = !!sq?.selected;
-
-      // Rich European theater MultiCam olive-tan (WEST) vs dark EMR forest green (EAST)
-      const uniformHex = isWest ? 0x9aa072 : 0x4c5d4e;
-      const vestHex = isWest ? 0x7b7152 : 0x3b483d;
-      const pantsHex = isWest ? 0x848660 : 0x425144;
-      const markerHex = isWest ? 0x2e8fe6 : 0xc93a3a;
-      const darkFactor = s.downed ? 0.56 : s.suppression > 55 ? 0.84 : 1.0;
-
-      // Posture & stride animation scaled by SOLDIER_SCALE (1.25x heroic readability)
-      const isMoving = s.targetPos !== null && !s.downed && s.posture !== 'CARRIED' && s.posture !== 'DRAGGED';
-      const phase = this.animTime * 9.8 + s.id * 1.7;
-      const bob = isMoving ? Math.abs(Math.sin(phase)) * 0.055 * SOLDIER_SCALE : 0;
-      const stride = isMoving ? Math.sin(phase) * (s.posture === 'CROUCH' ? 0.24 : 0.44) : 0;
-
-      const baseY = s.y;
-      let torsoY = baseY + 0.83 * SOLDIER_SCALE + bob;
-      let headY = baseY + 1.28 * SOLDIER_SCALE + bob;
-      let hipY = baseY + 0.55 * SOLDIER_SCALE + bob * 0.3;
-      let tiltX = 0;
-      let leftLegRotX = stride;
-      let rightLegRotX = -stride;
-      let leftLegRotZ = 0;
-      let rightLegRotZ = 0;
-      let legScaleY = 1.0;
-      let armPitch = 0;
-      let gunY = baseY + 0.90 * SOLDIER_SCALE + bob;
-      let gunZOff = 0.34 * SOLDIER_SCALE;
-      let shadowScale = 0.98;
-
-      if (s.posture === 'CROUCH') {
-        // Authentic tactical kneeling stance (right knee planted forward, left braced back)
-        torsoY = baseY + 0.61 * SOLDIER_SCALE + bob * 0.45;
-        headY = baseY + 1.03 * SOLDIER_SCALE + bob * 0.45;
-        hipY = baseY + 0.35 * SOLDIER_SCALE;
-        leftLegRotX = 0.56 + stride * 0.5;
-        rightLegRotX = -0.98 - stride * 0.5;
-        legScaleY = 0.78;
-        gunY = baseY + 0.68 * SOLDIER_SCALE;
-        gunZOff = 0.36 * SOLDIER_SCALE;
-        tiltX = 0.20;
-        armPitch = -0.14;
-        shadowScale = 1.06;
-      } else if (s.posture === 'PRONE' || s.posture === 'DOWNED' || s.posture === 'DRAGGED') {
-        tiltX = Math.PI * 0.48;
-        torsoY = baseY + 0.19 * SOLDIER_SCALE;
-        headY = baseY + 0.24 * SOLDIER_SCALE;
-        hipY = baseY + 0.15 * SOLDIER_SCALE;
-        leftLegRotX = tiltX;
-        rightLegRotX = tiltX;
-        leftLegRotZ = -0.14;
-        rightLegRotZ = 0.14;
-        legScaleY = 0.95;
-        gunY = baseY + 0.24 * SOLDIER_SCALE;
-        gunZOff = 0.52 * SOLDIER_SCALE;
-        armPitch = 0.18;
-        shadowScale = 1.48;
-      } else if (s.posture === 'CARRIED') {
-        tiltX = Math.PI * 0.48;
-        torsoY = baseY + 0.72 * SOLDIER_SCALE;
-        headY = baseY + 0.76 * SOLDIER_SCALE;
-        hipY = baseY + 0.68 * SOLDIER_SCALE;
-        leftLegRotX = tiltX;
-        rightLegRotX = tiltX;
-        gunY = baseY + 0.76 * SOLDIER_SCALE;
-        shadowScale = 0.72;
+      let vis = this.soldierVisuals.get(s.id);
+      if (!vis) {
+        vis = {
+          id: s.id,
+          faction: s.faction,
+          role: s.role,
+          prevX: s.x,
+          prevY: s.y,
+          prevZ: s.z,
+          prevFacing: s.facing,
+          curX: s.x,
+          curY: s.y,
+          curZ: s.z,
+          curFacing: s.facing,
+          interpX: s.x,
+          interpY: s.y,
+          interpZ: s.z,
+          interpFacing: s.facing,
+          prevSpeed: s.speed,
+          smoothSpeed: s.speed,
+          smoothAccel: 0,
+          smoothPitch: 0,
+          smoothRoll: 0,
+          smoothLean: 0,
+          smoothBank: 0,
+          prevFireCooldown: s.fireCooldown,
+          prevAmmo: s.ammo,
+          recentFireTimer: 0,
+          recoilKick: 0,
+          root: null,
+          rigInner: null,
+          mixer: null,
+          actions: {},
+          activeClip: null,
+          rightHandBone: null,
+          leftHandBone: null,
+          spineBone: null,
+          weaponMount: null,
+          weaponMesh: null,
+          weaponIsTwoHanded: false,
+          muzzleOffsetLocal: new THREE.Vector3(0, 0.02, 0.58),
+          muzzleWorldPos: new THREE.Vector3(),
+          hasMuzzleWorld: false,
+          skinnedMeshes: [],
+          clonedFadeMats: null,
+          deathStarted: false,
+          lodAccumSec: 0,
+          rigScale: SOLDIER_SCALE,
+        };
+        this.soldierVisuals.set(s.id, vis);
       }
 
-      const sinF = Math.sin(s.facing);
-      const cosF = Math.cos(s.facing);
+      // Advance tick interpolation endpoints & detect weapon firing/recoil
+      if (tickAdvanced) {
+        const jumpDist = Math.hypot(s.x - vis.curX, s.z - vis.curZ);
+        if (jumpDist > 4.0) {
+          vis.prevX = s.x;
+          vis.prevY = s.y;
+          vis.prevZ = s.z;
+          vis.prevFacing = s.facing;
+        } else {
+          vis.prevX = vis.interpX;
+          vis.prevY = vis.interpY;
+          vis.prevZ = vis.interpZ;
+          vis.prevFacing = vis.interpFacing;
+        }
+        vis.curX = s.x;
+        vis.curY = s.y;
+        vis.curZ = s.z;
+        vis.curFacing = s.facing;
+
+        if (s.alive && !s.downed && (s.ammo < vis.prevAmmo || s.fireCooldown > vis.prevFireCooldown + 0.08)) {
+          vis.recentFireTimer = 0.9;
+          vis.recoilKick = 1.0;
+        }
+        vis.prevAmmo = s.ammo;
+        vis.prevFireCooldown = s.fireCooldown;
+
+        const rawAccel = (s.speed - vis.prevSpeed) / 0.05;
+        vis.prevSpeed = s.speed;
+        vis.smoothAccel = vis.smoothAccel * 0.65 + clamp(rawAccel, -16, 16) * 0.35;
+      }
+
+      if (!paused) {
+        vis.recentFireTimer = Math.max(0, vis.recentFireTimer - simDt);
+        vis.recoilKick = Math.max(0, vis.recoilKick - simDt * 12);
+      }
+
+      // 60 FPS smooth position & shortest-angle heading interpolation
+      vis.interpX = vis.prevX + (vis.curX - vis.prevX) * interpAlpha;
+      vis.interpY = vis.prevY + (vis.curY - vis.prevY) * interpAlpha;
+      vis.interpZ = vis.prevZ + (vis.curZ - vis.prevZ) * interpAlpha;
+      vis.interpFacing = lerpAngle(vis.prevFacing, vis.curFacing, interpAlpha);
+      vis.smoothSpeed += (s.speed - vis.smoothSpeed) * tiltLerp;
+
+      // Exact visual ground surface (getVisualSurfaceHeightAt outdoors, exact slot.worldY in buildings!)
+      const surfaceY =
+        s.inBuildingId !== null
+          ? vis.interpY
+          : this.getHeightAt(vis.interpX, vis.interpZ);
+      const baseY = s.posture === 'CARRIED' ? surfaceY + 0.58 : surfaceY;
+
+      const sinF = Math.sin(vis.interpFacing);
+      const cosF = Math.cos(vis.interpFacing);
       const rightX = cosF;
       const rightZ = -sinF;
 
-      // Ground contact shadow disc
-      this.dummy.position.set(s.x, baseY + 0.05, s.z);
-      this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(shadowScale, 1, shadowScale * (tiltX > 0.8 ? 1.45 : 1.0));
-      this.dummy.updateMatrix();
-      this.contactShadowInst.setMatrixAt(n, this.dummy.matrix);
+      const isWest = s.faction === 'WEST';
+      const sq = squadMap.get(s.squadId);
+      const selected = s.alive && !!sq?.selected;
 
-      // Sculpted plate carrier torso + belt + assault pack
-      this.dummy.position.set(s.x, torsoY, s.z);
-      this.dummy.rotation.set(tiltX, s.facing, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      this.torsoInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setHex(uniformHex).multiplyScalar(darkFactor);
-      this.torsoInst.setColorAt(n, this.tempColor);
-
-      // Articulated two-handed aiming arms
-      const armFwd = tiltX > 0.8 ? 0.18 * SOLDIER_SCALE : 0;
-      const armY = tiltX > 0.8 ? torsoY + 0.04 * SOLDIER_SCALE : torsoY + 0.08 * SOLDIER_SCALE;
-      this.dummy.position.set(s.x + sinF * armFwd, armY, s.z + cosF * armFwd);
-      this.dummy.rotation.set(tiltX > 0.8 ? armPitch : tiltX + armPitch, s.facing, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      this.armsInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setHex(uniformHex).multiplyScalar(darkFactor * 0.96);
-      this.armsInst.setColorAt(n, this.tempColor);
-
-      // Textured head with balaclava & ballistic goggles (neutral white tint preserves skin/goggle colors)
-      const headOff = tiltX > 0.8 ? 0.46 * SOLDIER_SCALE : 0;
-      const hx = s.x + sinF * headOff;
-      const hz = s.z + cosF * headOff;
-      this.dummy.position.set(hx, headY, hz);
-      this.dummy.rotation.set(0, s.facing, 0);
-      this.dummy.scale.set(1, 0.98, 1.02);
-      this.dummy.updateMatrix();
-      this.headInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setScalar(darkFactor);
-      this.headInst.setColorAt(n, this.tempColor);
-
-      // Modern FAST high-cut helmet with NVG shroud, rails & comms ear-muffs
-      this.dummy.position.set(hx, headY + 0.045 * SOLDIER_SCALE, hz);
-      this.dummy.rotation.set(tiltX > 0.8 ? 0.12 : 0, s.facing, 0);
-      this.dummy.scale.set(1, 1, 1.04);
-      this.dummy.updateMatrix();
-      this.helmetInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setHex(vestHex).multiplyScalar(darkFactor);
-      this.helmetInst.setColorAt(n, this.tempColor);
-
-      // Distinct left & right legs with knee pads & boots
-      const legOffFwd = tiltX > 0.8 ? -0.26 * SOLDIER_SCALE : 0;
-      const hipSep = 0.115 * SOLDIER_SCALE;
-      this.tempColor.setHex(pantsHex).multiplyScalar(darkFactor);
-
-      this.dummy.position.set(s.x + sinF * legOffFwd - rightX * hipSep, hipY, s.z + cosF * legOffFwd - rightZ * hipSep);
-      this.dummy.rotation.set(leftLegRotX, s.facing, leftLegRotZ);
-      this.dummy.scale.set(1, legScaleY, 1);
-      this.dummy.updateMatrix();
-      this.legLeftInst.setMatrixAt(n, this.dummy.matrix);
-      this.legLeftInst.setColorAt(n, this.tempColor);
-
-      this.dummy.position.set(s.x + sinF * legOffFwd + rightX * hipSep, hipY, s.z + cosF * legOffFwd + rightZ * hipSep);
-      this.dummy.rotation.set(rightLegRotX, s.facing, rightLegRotZ);
-      this.dummy.scale.set(1, legScaleY, 1);
-      this.dummy.updateMatrix();
-      this.legRightInst.setMatrixAt(n, this.dummy.matrix);
-      this.legRightInst.setColorAt(n, this.tempColor);
-
-      // Role-specific sculpted weapons (4 instanced pools)
-      const isAt = s.role === 'AT';
-      const wSide = (isAt ? 0.20 : 0.13) * SOLDIER_SCALE;
-      const wY = isAt ? gunY + 0.13 * SOLDIER_SCALE : gunY;
-      const wZ = isAt ? gunZOff - 0.14 * SOLDIER_SCALE : gunZOff;
-      this.dummy.position.set(s.x + sinF * wZ + rightX * wSide, wY, s.z + cosF * wZ + rightZ * wSide);
-      this.dummy.rotation.set(s.downed ? Math.PI * 0.44 : 0, s.facing, 0);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      if (s.role === 'MG') {
-        this.mgInst.setMatrixAt(mgN++, this.dummy.matrix);
-      } else if (isAt) {
-        this.atInst.setMatrixAt(atN++, this.dummy.matrix);
-      } else if (s.role === 'MARKSMAN') {
-        this.sniperInst.setMatrixAt(sniperN++, this.dummy.matrix);
-      } else {
-        this.rifleInst.setMatrixAt(rifleN++, this.dummy.matrix);
+      // Contact shadow (lifted cleanly above visual road deck, fades with dying corpses)
+      if (shadowN < MAX_SOLDIERS && s.inBuildingId === null) {
+        const corpseFade = isCorpse ? clamp(s.deathTimer / 2.0, 0, 1) : 1.0;
+        if (corpseFade > 0.05) {
+          const isLow = s.posture === 'PRONE' || s.downed || isCorpse;
+          const shScale = (s.posture === 'CARRIED' ? 0.68 : isLow ? 1.32 : 0.96) * corpseFade;
+          this.dummy.position.set(vis.interpX, surfaceY + 0.045, vis.interpZ);
+          this.dummy.rotation.set(0, vis.interpFacing, 0);
+          this.dummy.scale.set(shScale, 1, shScale * (isLow ? 1.35 : 1.0));
+          this.dummy.updateMatrix();
+          this.contactShadowInst.setMatrixAt(shadowN++, this.dummy.matrix);
+        }
       }
 
-      // Subtle tactical helmet rim IFF tape ring
-      this.dummy.position.set(hx, headY + 0.05 * SOLDIER_SCALE, hz);
-      this.dummy.rotation.set(tiltX > 0.8 ? 0.12 : 0, s.facing, 0);
-      this.dummy.scale.set(1, 1, 1.04);
-      this.dummy.updateMatrix();
-      this.markerInst.setMatrixAt(n, this.dummy.matrix);
-      this.tempColor.setHex(s.downed ? 0xd98a22 : markerHex);
-      this.markerInst.setColorAt(n, this.tempColor);
-
-      // Subtle left upper-sleeve IFF tape band
-      const slFwd = (tiltX > 0.8 ? 0.20 : 0.06) * SOLDIER_SCALE;
-      const slY = tiltX > 0.8 ? torsoY + 0.08 * SOLDIER_SCALE : torsoY + 0.18 * SOLDIER_SCALE;
-      this.dummy.position.set(s.x + sinF * slFwd - rightX * 0.24 * SOLDIER_SCALE, slY, s.z + cosF * slFwd - rightZ * 0.24 * SOLDIER_SCALE);
-      this.dummy.rotation.set(tiltX + 0.45, s.facing, 0.3);
-      this.dummy.scale.set(1, 1, 1);
-      this.dummy.updateMatrix();
-      this.shoulderInst.setMatrixAt(n, this.dummy.matrix);
-      this.shoulderInst.setColorAt(n, this.tempColor);
-
-      // Medic trauma pack with Red Cross emblem
-      if ((s.role === 'MEDIC' || s.role === 'STRETCHER') && medicN < MAX_SOLDIERS) {
-        this.dummy.position.set(
-          s.x - sinF * 0.26 * SOLDIER_SCALE,
-          torsoY + 0.04 * SOLDIER_SCALE,
-          s.z - cosF * 0.26 * SOLDIER_SCALE
-        );
-        this.dummy.rotation.set(tiltX, s.facing, 0);
-        this.dummy.scale.set(1, 1, 1);
-        this.dummy.updateMatrix();
-        this.medicPackInst.setMatrixAt(medicN++, this.dummy.matrix);
-      }
-
-      // FPV operator radio pack + whip antenna
-      if (s.role === 'FPV_OP' && antN < MAX_SOLDIERS) {
-        this.dummy.position.set(
-          s.x - sinF * 0.24 * SOLDIER_SCALE,
-          torsoY + 0.38 * SOLDIER_SCALE,
-          s.z - cosF * 0.24 * SOLDIER_SCALE
-        );
-        this.dummy.rotation.set(tiltX * 0.5, s.facing, 0);
-        this.dummy.scale.set(1, 1, 1);
-        this.dummy.updateMatrix();
-        this.antennaInst.setMatrixAt(antN++, this.dummy.matrix);
-      }
-
-      // Selection ground ring
+      // Selection ground ring (living selected squads only, lifted above roads)
       if (selected && selN < MAX_SELECT_RINGS) {
-        this.dummy.position.set(s.x, baseY + 0.09, s.z);
+        this.dummy.position.set(vis.interpX, surfaceY + 0.055, vis.interpZ);
         this.dummy.rotation.set(0, 0, 0);
-        this.dummy.scale.set(1.12, 1, 1.12);
+        this.dummy.scale.set(1.08, 1, 1.08);
         this.dummy.updateMatrix();
         this.selectRingInst.setMatrixAt(selN, this.dummy.matrix);
         this.tempColor.setHex(isWest ? 0x3da5ff : 0xff5a5a);
@@ -1258,26 +1643,30 @@ export class UnitRenderer {
         selN++;
       }
 
-      // Pulsing downed casualty ring
-      if (s.downed && downN < MAX_SELECT_RINGS) {
+      // Pulsing downed casualty ring (living downed casualties only!)
+      if (s.alive && s.downed && downN < MAX_SELECT_RINGS) {
         const pulse = 0.95 + Math.sin(this.animTime * 6.5 + s.id) * 0.24;
-        this.dummy.position.set(s.x, baseY + 0.12, s.z);
+        this.dummy.position.set(vis.interpX, surfaceY + 0.065, vis.interpZ);
         this.dummy.rotation.set(0, 0, 0);
         this.dummy.scale.set(pulse, 1, pulse);
         this.dummy.updateMatrix();
         this.downedRingInst.setMatrixAt(downN++, this.dummy.matrix);
       }
 
-      // Visible 3D Stretcher for STRETCHER_2MAN rescue state!
-      if (s.rescueState === 'STRETCHER_2MAN' && s.rescueTargetId !== null && stretcherN < MAX_STRETCHERS) {
+      // Visible 3D Stretcher for STRETCHER_2MAN rescue state
+      if (s.alive && s.rescueState === 'STRETCHER_2MAN' && s.rescueTargetId !== null && stretcherN < MAX_STRETCHERS) {
         if (!handledStretchers.has(s.rescueTargetId)) {
           handledStretchers.add(s.rescueTargetId);
           const target = soldierMap.get(s.rescueTargetId);
           const partner = s.rescuePartnerId !== null ? soldierMap.get(s.rescuePartnerId) : null;
-          const cx = target ? target.x : partner ? (s.x + partner.x) * 0.5 : s.x;
-          const cz = target ? target.z : partner ? (s.z + partner.z) * 0.5 : s.z;
-          const cy = (target ? target.y : s.y) + 0.62 * SOLDIER_SCALE;
-          const yaw = partner ? Math.atan2(s.x - partner.x, s.z - partner.z) : s.facing;
+          const tVis = target ? this.soldierVisuals.get(target.id) : null;
+          const pVis = partner ? this.soldierVisuals.get(partner.id) : null;
+          const cx = tVis ? tVis.interpX : target ? target.x : pVis ? (vis.interpX + pVis.interpX) * 0.5 : vis.interpX;
+          const cz = tVis ? tVis.interpZ : target ? target.z : pVis ? (vis.interpZ + pVis.interpZ) * 0.5 : vis.interpZ;
+          const cy = this.getHeightAt(cx, cz) + 0.62;
+          const px = pVis ? pVis.interpX : partner?.x;
+          const pz = pVis ? pVis.interpZ : partner?.z;
+          const yaw = px !== undefined && pz !== undefined ? Math.atan2(vis.interpX - px, vis.interpZ - pz) : vis.interpFacing;
 
           this.dummy.position.set(cx, cy, cz);
           this.dummy.rotation.set(0, yaw, 0);
@@ -1299,47 +1688,426 @@ export class UnitRenderer {
         }
       }
 
-      // Visible taut Rescue Rope Line for ROPE_PULL state!
-      if (s.rescueState === 'ROPE_PULL' && ropeN < MAX_ROPE_SEGS) {
-        let tx = s.ropeAnchor?.x ?? s.x;
-        let ty = s.ropeAnchor?.y ?? s.y + 0.35;
-        let tz = s.ropeAnchor?.z ?? s.z;
+      // Visible taut Rescue Rope Line for ROPE_PULL state
+      if (s.alive && s.rescueState === 'ROPE_PULL' && ropeN < MAX_ROPE_SEGS) {
+        let tx = s.ropeAnchor?.x ?? vis.interpX;
+        let ty = s.ropeAnchor?.y ?? surfaceY + 0.35;
+        let tz = s.ropeAnchor?.z ?? vis.interpZ;
         if (s.rescueTargetId !== null) {
           const cas = soldierMap.get(s.rescueTargetId);
           if (cas) {
-            tx = cas.x;
-            ty = cas.y + 0.28;
-            tz = cas.z;
+            const cVis = this.soldierVisuals.get(cas.id);
+            tx = cVis ? cVis.interpX : cas.x;
+            tz = cVis ? cVis.interpZ : cas.z;
+            ty = this.getHeightAt(tx, tz) + 0.28;
           }
         }
         const o = ropeN * 6;
-        this.ropePos[o] = s.x;
-        this.ropePos[o + 1] = s.y + 0.78 * SOLDIER_SCALE;
-        this.ropePos[o + 2] = s.z;
+        this.ropePos[o] = vis.interpX;
+        this.ropePos[o + 1] = surfaceY + 0.78;
+        this.ropePos[o + 2] = vis.interpZ;
         this.ropePos[o + 3] = tx;
         this.ropePos[o + 4] = ty;
         this.ropePos[o + 5] = tz;
         ropeN++;
       }
 
-      n++;
+      // Mount rigged 3D soldier once faction GLB is ready
+      const asset = isWest ? westAsset : eastAsset;
+      if (asset && !vis.root) {
+        this.mountSoldierRig(vis, asset);
+      }
+
+      if (vis.root && vis.mixer) {
+        // Compute terrain slope pitch/roll, acceleration lean, and turn banking
+        let targetPitch = 0;
+        let targetRoll = 0;
+        if (s.inBuildingId === null && s.posture !== 'CARRIED') {
+          const eps = 0.55;
+          const hF = this.getHeightAt(vis.interpX + sinF * eps, vis.interpZ + cosF * eps);
+          const hB = this.getHeightAt(vis.interpX - sinF * eps, vis.interpZ - cosF * eps);
+          const hR = this.getHeightAt(vis.interpX + rightX * eps, vis.interpZ + rightZ * eps);
+          const hL = this.getHeightAt(vis.interpX - rightX * eps, vis.interpZ - rightZ * eps);
+          const rawPitch = clamp(Math.atan2(hB - hF, 2 * eps), -0.28, 0.28);
+          const rawRoll = clamp(Math.atan2(hR - hL, 2 * eps), -0.28, 0.28);
+          const isGroundHugging = s.posture === 'PRONE' || s.downed || isCorpse;
+          const slopeWeight = isGroundHugging ? 0.85 : 0.28;
+          targetPitch = rawPitch * slopeWeight;
+          targetRoll = rawRoll * slopeWeight;
+        }
+
+        const isRunning = s.alive && !s.downed && vis.smoothSpeed > 0.2;
+        const targetLean = isRunning
+          ? clamp(vis.smoothAccel * 0.012 + (vis.smoothSpeed > 2.4 ? 0.075 : 0.025), -0.08, 0.16)
+          : 0;
+        const targetBank = isRunning ? clamp(-s.turnVel * 0.024, -0.14, 0.14) : 0;
+
+        vis.smoothPitch += (targetPitch - vis.smoothPitch) * tiltLerp;
+        vis.smoothRoll += (targetRoll - vis.smoothRoll) * tiltLerp;
+        vis.smoothLean += (targetLean - vis.smoothLean) * tiltLerp;
+        vis.smoothBank += (targetBank - vis.smoothBank) * tiltLerp;
+
+        vis.root.position.set(vis.interpX, baseY, vis.interpZ);
+        vis.root.rotation.set(
+          clamp(vis.smoothPitch + vis.smoothLean, -0.34, 0.34),
+          vis.interpFacing,
+          clamp(vis.smoothRoll + vis.smoothBank, -0.32, 0.32)
+        );
+
+        // Choose clip & speed-matched timeScale
+        let targetClip: SoldierClipName = 'Idle';
+        let timeScale = 1.0;
+
+        if (isCorpse) {
+          targetClip = 'Death';
+          timeScale = 1.0;
+        } else if (s.downed) {
+          targetClip = 'ProneCrawl';
+          timeScale = 0.06;
+        } else if (s.posture === 'PRONE') {
+          targetClip = 'ProneCrawl';
+          timeScale = vis.smoothSpeed > 0.15 ? clamp(vis.smoothSpeed / 1.15, 0.4, 2.0) : 0.08;
+        } else if (s.posture === 'CROUCH') {
+          if (vis.smoothSpeed > 0.25) {
+            targetClip = 'CrouchWalk';
+            timeScale = clamp(vis.smoothSpeed / 2.2, 0.4, 2.0);
+          } else {
+            targetClip = 'CrouchIdle';
+            timeScale = 1.0;
+          }
+        } else {
+          // STAND
+          if (vis.smoothSpeed > 2.4) {
+            targetClip = 'Run';
+            timeScale = clamp(vis.smoothSpeed / 4.1, 0.45, 2.0);
+          } else if (vis.smoothSpeed > 0.2) {
+            targetClip = 'Walk';
+            timeScale = clamp(vis.smoothSpeed / 1.9, 0.4, 2.0);
+          } else if (vis.recentFireTimer > 0) {
+            targetClip = 'AimFire';
+            timeScale = 1.0;
+          } else {
+            targetClip = 'Idle';
+            timeScale = 1.0;
+          }
+        }
+
+        // Crossfade clip transition cleanly
+        let clipSwitched = false;
+        if (targetClip !== vis.activeClip) {
+          const nextAct = vis.actions[targetClip] ?? vis.actions.Idle;
+          if (nextAct) {
+            const prevAct = vis.activeClip ? vis.actions[vis.activeClip] : undefined;
+            if (targetClip === 'Death') {
+              vis.deathStarted = true;
+              nextAct.setLoop(THREE.LoopOnce, 1);
+              nextAct.clampWhenFinished = true;
+              nextAct.reset().setEffectiveTimeScale(1.0).setEffectiveWeight(1).play();
+              if (prevAct && prevAct !== nextAct) {
+                prevAct.crossFadeTo(nextAct, 0.12, false);
+              }
+            } else {
+              nextAct.setLoop(THREE.LoopRepeat, Infinity);
+              nextAct.clampWhenFinished = false;
+              nextAct.reset().setEffectiveTimeScale(timeScale).setEffectiveWeight(1).play();
+              if (prevAct && prevAct !== nextAct) {
+                prevAct.crossFadeTo(nextAct, 0.16, false);
+              } else {
+                // Desynchronize initial phase per soldier so squads never march in lockstep
+                const dur = nextAct.getClip().duration;
+                if (dur > 0.1) nextAct.time = (s.id * 0.43) % dur;
+              }
+            }
+            vis.activeClip = targetClip;
+            clipSwitched = true;
+          }
+        } else if (vis.activeClip) {
+          const curAct = vis.actions[vis.activeClip];
+          if (curAct) curAct.setEffectiveTimeScale(timeScale);
+        }
+
+        // Frustum & distance Animation LOD (60 Hz near, 30 Hz mid, 10 Hz far, 0 Hz off-screen except dying)
+        let inFrustum = true;
+        let distToFocus = 0;
+        if (this.hasCameraFrustum) {
+          this.tempSphere.center.set(vis.interpX, baseY + 1.0, vis.interpZ);
+          this.tempSphere.radius = 4.2;
+          inFrustum = this.lastFrustum.intersectsSphere(this.tempSphere);
+          distToFocus = Math.hypot(
+            vis.interpX - this.lastFocusPos.x,
+            vis.interpZ - this.lastFocusPos.z
+          );
+        }
+
+        const isActiveDeathFall = isCorpse && s.deathTimer > 9.5;
+        let lodInterval = 0;
+        if (!inFrustum && !isActiveDeathFall && !clipSwitched) {
+          lodInterval = Infinity;
+        } else if (this.qualityPreset === 'KOMPAKT') {
+          lodInterval = distToFocus < 65 ? 1 / 30 : distToFocus < 120 ? 1 / 15 : 1 / 8;
+        } else {
+          lodInterval = distToFocus < 65 ? 0 : distToFocus < 120 ? 1 / 30 : 1 / 10;
+        }
+
+        if (paused) {
+          vis.mixer.update(0);
+        } else if (lodInterval === 0 || clipSwitched || isActiveDeathFall) {
+          vis.mixer.update(simDt + vis.lodAccumSec);
+          vis.lodAccumSec = 0;
+        } else if (Number.isFinite(lodInterval)) {
+          vis.lodAccumSec += simDt;
+          if (vis.lodAccumSec >= lodInterval) {
+            vis.mixer.update(vis.lodAccumSec);
+            vis.lodAccumSec = 0;
+          }
+        }
+
+        // Sharp upper-body recoil kick on firing
+        if (vis.spineBone && vis.recoilKick > 0.01 && s.alive) {
+          vis.spineBone.rotation.x -= vis.recoilKick * 0.095;
+        }
+
+        // Align bone-mounted role weapon & record live muzzle tip when visible
+        if (vis.weaponMount) {
+          vis.weaponMount.visible = s.posture !== 'CARRIED' && (!isCorpse || s.deathTimer > 0.45);
+          if (inFrustum && vis.weaponMount.visible && vis.activeClip) {
+            vis.root.updateMatrixWorld(true);
+            this.alignSoldierWeapon(vis, vis.activeClip, s.alive && !s.downed);
+            if (s.alive && !s.downed && vis.hasMuzzleWorld) {
+              this.soldierMuzzleById.set(s.id, vis.muzzleWorldPos);
+            }
+          }
+        }
+
+        // Smooth corpse fadeout during final 2.0s (lazy material clone preserves shared base materials!)
+        if (isCorpse && s.deathTimer < 2.0) {
+          const opacity = clamp(s.deathTimer / 2.0, 0.02, 1.0);
+          if (!vis.clonedFadeMats) {
+            const clones: THREE.Material[] = [];
+            for (const sm of vis.skinnedMeshes) {
+              if (Array.isArray(sm.material)) {
+                const arr = sm.material.map((m) => {
+                  const c = m.clone();
+                  c.transparent = true;
+                  c.depthWrite = false;
+                  c.opacity = opacity;
+                  clones.push(c);
+                  return c;
+                });
+                sm.material = arr;
+              } else {
+                const c = sm.material.clone();
+                c.transparent = true;
+                c.depthWrite = false;
+                c.opacity = opacity;
+                clones.push(c);
+                sm.material = c;
+              }
+              sm.castShadow = false;
+            }
+            vis.clonedFadeMats = clones;
+          } else {
+            for (const m of vis.clonedFadeMats) {
+              m.opacity = opacity;
+            }
+          }
+          if (vis.weaponMount) {
+            vis.weaponMount.visible = s.deathTimer > 0.45;
+          }
+        }
+
+        continue;
+      }
+
+      // === Zero-sinking procedural fallback (ONLY during the first ~150ms while GLB rigs decode) ===
+      if (isCorpse || fallbackN >= MAX_SOLDIERS) continue;
+
+      const uniformHex = isWest ? 0x9aa072 : 0x4c5d4e;
+      const vestHex = isWest ? 0x7b7152 : 0x3b483d;
+      const pantsHex = isWest ? 0x848660 : 0x425144;
+      const markerHex = isWest ? 0x2e8fe6 : 0xc93a3a;
+      const darkFactor = s.downed ? 0.56 : s.suppression > 55 ? 0.84 : 1.0;
+
+      const speedNorm = clamp(vis.smoothSpeed / 4.1, 0, 1.25);
+      const isMoving = speedNorm > 0.06 && !s.downed && s.posture !== 'CARRIED' && s.posture !== 'DRAGGED';
+      const phase = this.animTime * (4.0 + speedNorm * 7.5) + s.id * 1.7;
+      const bob = isMoving ? Math.abs(Math.sin(phase)) * 0.05 * SOLDIER_SCALE : 0;
+      const stride = isMoving ? Math.sin(phase) * (s.posture === 'CROUCH' ? 0.22 : 0.36 * Math.min(1, speedNorm + 0.25)) : 0;
+
+      // Ground-safe offsets: boot soles >= baseY + 0.02m in every posture
+      let torsoY = baseY + 0.88 * SOLDIER_SCALE + bob;
+      let headY = baseY + 1.33 * SOLDIER_SCALE + bob;
+      let hipY = baseY + 0.60 * SOLDIER_SCALE + Math.abs(stride) * 0.07 + bob * 0.3;
+      let tiltX = 0;
+      let leftLegRotX = stride;
+      let rightLegRotX = -stride;
+      let leftLegRotZ = 0;
+      let rightLegRotZ = 0;
+      let legScaleY = 1.0;
+      let armPitch = 0;
+      let gunY = baseY + 0.95 * SOLDIER_SCALE + bob;
+      let gunZOff = 0.34 * SOLDIER_SCALE;
+
+      if (s.posture === 'CROUCH') {
+        torsoY = baseY + 0.72 * SOLDIER_SCALE + bob * 0.4;
+        headY = baseY + 1.14 * SOLDIER_SCALE + bob * 0.4;
+        hipY = baseY + 0.48 * SOLDIER_SCALE;
+        leftLegRotX = 0.46 + stride * 0.45;
+        rightLegRotX = -0.85 - stride * 0.45;
+        legScaleY = 0.72;
+        gunY = baseY + 0.79 * SOLDIER_SCALE;
+        gunZOff = 0.36 * SOLDIER_SCALE;
+        tiltX = 0.18;
+        armPitch = -0.14;
+      } else if (s.posture === 'PRONE' || s.posture === 'DOWNED' || s.posture === 'DRAGGED') {
+        tiltX = Math.PI * 0.48;
+        torsoY = baseY + 0.28 * SOLDIER_SCALE;
+        headY = baseY + 0.32 * SOLDIER_SCALE;
+        hipY = baseY + 0.22 * SOLDIER_SCALE;
+        leftLegRotX = tiltX;
+        rightLegRotX = tiltX;
+        leftLegRotZ = -0.14;
+        rightLegRotZ = 0.14;
+        legScaleY = 0.92;
+        gunY = baseY + 0.31 * SOLDIER_SCALE;
+        gunZOff = 0.52 * SOLDIER_SCALE;
+        armPitch = 0.18;
+      } else if (s.posture === 'CARRIED') {
+        tiltX = Math.PI * 0.48;
+        torsoY = baseY + 0.24 * SOLDIER_SCALE;
+        headY = baseY + 0.28 * SOLDIER_SCALE;
+        hipY = baseY + 0.20 * SOLDIER_SCALE;
+        leftLegRotX = tiltX;
+        rightLegRotX = tiltX;
+        gunY = baseY + 0.28 * SOLDIER_SCALE;
+      }
+
+      const n = fallbackN++;
+      this.dummy.position.set(vis.interpX, torsoY, vis.interpZ);
+      this.dummy.rotation.set(tiltX, vis.interpFacing, 0);
+      this.dummy.scale.set(1, 1, 1);
+      this.dummy.updateMatrix();
+      this.torsoInst.setMatrixAt(n, this.dummy.matrix);
+      this.tempColor.setHex(uniformHex).multiplyScalar(darkFactor);
+      this.torsoInst.setColorAt(n, this.tempColor);
+
+      const armFwd = tiltX > 0.8 ? 0.18 * SOLDIER_SCALE : 0;
+      const armY = tiltX > 0.8 ? torsoY + 0.04 * SOLDIER_SCALE : torsoY + 0.08 * SOLDIER_SCALE;
+      this.dummy.position.set(vis.interpX + sinF * armFwd, armY, vis.interpZ + cosF * armFwd);
+      this.dummy.rotation.set(tiltX > 0.8 ? armPitch : tiltX + armPitch, vis.interpFacing, 0);
+      this.dummy.scale.set(1, 1, 1);
+      this.dummy.updateMatrix();
+      this.armsInst.setMatrixAt(n, this.dummy.matrix);
+      this.tempColor.setHex(uniformHex).multiplyScalar(darkFactor * 0.96);
+      this.armsInst.setColorAt(n, this.tempColor);
+
+      const headOff = tiltX > 0.8 ? 0.46 * SOLDIER_SCALE : 0;
+      const hx = vis.interpX + sinF * headOff;
+      const hz = vis.interpZ + cosF * headOff;
+      this.dummy.position.set(hx, headY, hz);
+      this.dummy.rotation.set(0, vis.interpFacing, 0);
+      this.dummy.scale.set(1, 0.98, 1.02);
+      this.dummy.updateMatrix();
+      this.headInst.setMatrixAt(n, this.dummy.matrix);
+      this.tempColor.setScalar(darkFactor);
+      this.headInst.setColorAt(n, this.tempColor);
+
+      this.dummy.position.set(hx, headY + 0.045 * SOLDIER_SCALE, hz);
+      this.dummy.rotation.set(tiltX > 0.8 ? 0.12 : 0, vis.interpFacing, 0);
+      this.dummy.scale.set(1, 1, 1.04);
+      this.dummy.updateMatrix();
+      this.helmetInst.setMatrixAt(n, this.dummy.matrix);
+      this.tempColor.setHex(vestHex).multiplyScalar(darkFactor);
+      this.helmetInst.setColorAt(n, this.tempColor);
+
+      const legOffFwd = tiltX > 0.8 ? -0.26 * SOLDIER_SCALE : 0;
+      const hipSep = 0.115 * SOLDIER_SCALE;
+      this.tempColor.setHex(pantsHex).multiplyScalar(darkFactor);
+
+      this.dummy.position.set(vis.interpX + sinF * legOffFwd - rightX * hipSep, hipY, vis.interpZ + cosF * legOffFwd - rightZ * hipSep);
+      this.dummy.rotation.set(leftLegRotX, vis.interpFacing, leftLegRotZ);
+      this.dummy.scale.set(1, legScaleY, 1);
+      this.dummy.updateMatrix();
+      this.legLeftInst.setMatrixAt(n, this.dummy.matrix);
+      this.legLeftInst.setColorAt(n, this.tempColor);
+
+      this.dummy.position.set(vis.interpX + sinF * legOffFwd + rightX * hipSep, hipY, vis.interpZ + cosF * legOffFwd + rightZ * hipSep);
+      this.dummy.rotation.set(rightLegRotX, vis.interpFacing, rightLegRotZ);
+      this.dummy.scale.set(1, legScaleY, 1);
+      this.dummy.updateMatrix();
+      this.legRightInst.setMatrixAt(n, this.dummy.matrix);
+      this.legRightInst.setColorAt(n, this.tempColor);
+
+      const isAt = s.role === 'AT';
+      const wSide = (isAt ? 0.2 : 0.13) * SOLDIER_SCALE;
+      const wY = isAt ? gunY + 0.13 * SOLDIER_SCALE : gunY;
+      const wZ = isAt ? gunZOff - 0.14 * SOLDIER_SCALE : gunZOff;
+      this.dummy.position.set(vis.interpX + sinF * wZ + rightX * wSide, wY, vis.interpZ + cosF * wZ + rightZ * wSide);
+      this.dummy.rotation.set(s.downed ? Math.PI * 0.44 : 0, vis.interpFacing, 0);
+      this.dummy.scale.set(1, 1, 1);
+      this.dummy.updateMatrix();
+      if (s.role === 'MG') this.mgInst.setMatrixAt(mgN++, this.dummy.matrix);
+      else if (isAt) this.atInst.setMatrixAt(atN++, this.dummy.matrix);
+      else if (s.role === 'MARKSMAN') this.sniperInst.setMatrixAt(sniperN++, this.dummy.matrix);
+      else this.rifleInst.setMatrixAt(rifleN++, this.dummy.matrix);
+
+      this.dummy.position.set(hx, headY + 0.05 * SOLDIER_SCALE, hz);
+      this.dummy.rotation.set(tiltX > 0.8 ? 0.12 : 0, vis.interpFacing, 0);
+      this.dummy.scale.set(1, 1, 1.04);
+      this.dummy.updateMatrix();
+      this.markerInst.setMatrixAt(n, this.dummy.matrix);
+      this.tempColor.setHex(s.downed ? 0xd98a22 : markerHex);
+      this.markerInst.setColorAt(n, this.tempColor);
+
+      const slFwd = (tiltX > 0.8 ? 0.2 : 0.06) * SOLDIER_SCALE;
+      const slY = tiltX > 0.8 ? torsoY + 0.08 * SOLDIER_SCALE : torsoY + 0.18 * SOLDIER_SCALE;
+      this.dummy.position.set(vis.interpX + sinF * slFwd - rightX * 0.24 * SOLDIER_SCALE, slY, vis.interpZ + cosF * slFwd - rightZ * 0.24 * SOLDIER_SCALE);
+      this.dummy.rotation.set(tiltX + 0.45, vis.interpFacing, 0.3);
+      this.dummy.scale.set(1, 1, 1);
+      this.dummy.updateMatrix();
+      this.shoulderInst.setMatrixAt(n, this.dummy.matrix);
+      this.shoulderInst.setColorAt(n, this.tempColor);
+
+      if ((s.role === 'MEDIC' || s.role === 'STRETCHER') && medicN < MAX_SOLDIERS) {
+        this.dummy.position.set(vis.interpX - sinF * 0.26 * SOLDIER_SCALE, torsoY + 0.04 * SOLDIER_SCALE, vis.interpZ - cosF * 0.26 * SOLDIER_SCALE);
+        this.dummy.rotation.set(tiltX, vis.interpFacing, 0);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.medicPackInst.setMatrixAt(medicN++, this.dummy.matrix);
+      }
+
+      if (s.role === 'FPV_OP' && antN < MAX_SOLDIERS) {
+        this.dummy.position.set(vis.interpX - sinF * 0.24 * SOLDIER_SCALE, torsoY + 0.16 * SOLDIER_SCALE, vis.interpZ - cosF * 0.24 * SOLDIER_SCALE);
+        this.dummy.rotation.set(tiltX * 0.5, vis.interpFacing, 0);
+        this.dummy.scale.set(1, 1, 1);
+        this.dummy.updateMatrix();
+        this.antennaInst.setMatrixAt(antN++, this.dummy.matrix);
+      }
     }
 
-    this.torsoInst.count = n;
-    this.armsInst.count = n;
-    this.headInst.count = n;
-    this.helmetInst.count = n;
-    this.legLeftInst.count = n;
-    this.legRightInst.count = n;
+    // Recycle & dispose soldiers that were purged (after 14s corpse fadeout or match reset)
+    for (const [id, vis] of this.soldierVisuals) {
+      if (!seenIds.has(id)) {
+        this.disposeSoldierVisual(vis);
+        this.soldierVisuals.delete(id);
+      }
+    }
+
+    this.torsoInst.count = fallbackN;
+    this.armsInst.count = fallbackN;
+    this.headInst.count = fallbackN;
+    this.helmetInst.count = fallbackN;
+    this.legLeftInst.count = fallbackN;
+    this.legRightInst.count = fallbackN;
     this.rifleInst.count = rifleN;
     this.mgInst.count = mgN;
     this.atInst.count = atN;
     this.sniperInst.count = sniperN;
-    this.markerInst.count = n;
-    this.shoulderInst.count = n;
-    this.contactShadowInst.count = n;
+    this.markerInst.count = fallbackN;
+    this.shoulderInst.count = fallbackN;
     this.medicPackInst.count = medicN;
     this.antennaInst.count = antN;
+    this.contactShadowInst.count = shadowN;
     this.stretcherBedInst.count = stretcherN;
     this.stretcherPoleInst.count = stretcherN * 2;
     this.selectRingInst.count = selN;
@@ -1365,14 +2133,16 @@ export class UnitRenderer {
     this.selectRingInst.instanceMatrix.needsUpdate = true;
     this.downedRingInst.instanceMatrix.needsUpdate = true;
 
-    if (this.torsoInst.instanceColor) this.torsoInst.instanceColor.needsUpdate = true;
-    if (this.armsInst.instanceColor) this.armsInst.instanceColor.needsUpdate = true;
-    if (this.headInst.instanceColor) this.headInst.instanceColor.needsUpdate = true;
-    if (this.helmetInst.instanceColor) this.helmetInst.instanceColor.needsUpdate = true;
-    if (this.legLeftInst.instanceColor) this.legLeftInst.instanceColor.needsUpdate = true;
-    if (this.legRightInst.instanceColor) this.legRightInst.instanceColor.needsUpdate = true;
-    if (this.markerInst.instanceColor) this.markerInst.instanceColor.needsUpdate = true;
-    if (this.shoulderInst.instanceColor) this.shoulderInst.instanceColor.needsUpdate = true;
+    if (fallbackN > 0) {
+      if (this.torsoInst.instanceColor) this.torsoInst.instanceColor.needsUpdate = true;
+      if (this.armsInst.instanceColor) this.armsInst.instanceColor.needsUpdate = true;
+      if (this.headInst.instanceColor) this.headInst.instanceColor.needsUpdate = true;
+      if (this.helmetInst.instanceColor) this.helmetInst.instanceColor.needsUpdate = true;
+      if (this.legLeftInst.instanceColor) this.legLeftInst.instanceColor.needsUpdate = true;
+      if (this.legRightInst.instanceColor) this.legRightInst.instanceColor.needsUpdate = true;
+      if (this.markerInst.instanceColor) this.markerInst.instanceColor.needsUpdate = true;
+      if (this.shoulderInst.instanceColor) this.shoulderInst.instanceColor.needsUpdate = true;
+    }
     if (this.selectRingInst.instanceColor) this.selectRingInst.instanceColor.needsUpdate = true;
 
     this.ropeGeo.setDrawRange(0, ropeN * 2);
@@ -1626,6 +2396,7 @@ export class UnitRenderer {
       );
       jamRing.position.y = 0.35;
       jamRing.visible = false;
+      jamRing.userData.noAO = true;
       group.add(jamRing);
     }
 
@@ -1642,13 +2413,14 @@ export class UnitRenderer {
         opacity: 0.72,
         depthWrite: false,
         polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -2,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4,
       })
     );
-    vShadow.position.y = 0.06;
+    vShadow.position.y = 0.055;
     vShadow.castShadow = false;
     vShadow.receiveShadow = false;
+    vShadow.userData.noAO = true;
     group.add(vShadow);
 
     // Per-kind roof height so glowing chevron, HP bar & tracked beacon sit cleanly above GLB hulls/turrets
@@ -1665,13 +2437,16 @@ export class UnitRenderer {
 
     // Subtle glowing faction chevron bar above roof so armored units read instantly
     const chevGroup = new THREE.Group();
+    chevGroup.userData.noAO = true;
     const chevMat = new THREE.MeshBasicMaterial({ color: accentCol, transparent: true, opacity: 0.94 });
     const leftWing = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.09, 0.22), chevMat);
     leftWing.position.set(-0.34, 0, -0.05);
     leftWing.rotation.y = 0.55;
+    leftWing.userData.noAO = true;
     const rightWing = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.09, 0.22), chevMat);
     rightWing.position.set(0.34, 0, -0.05);
     rightWing.rotation.y = -0.55;
+    rightWing.userData.noAO = true;
     chevGroup.add(leftWing, rightWing);
     chevGroup.position.set(0, roofY + 0.22, 0);
     group.add(chevGroup);
@@ -1681,10 +2456,19 @@ export class UnitRenderer {
     sRingGeo.rotateX(-Math.PI / 2);
     const selectRing = new THREE.Mesh(
       sRingGeo,
-      new THREE.MeshBasicMaterial({ color: accentCol, transparent: true, opacity: 0.88, depthWrite: false })
+      new THREE.MeshBasicMaterial({
+        color: accentCol,
+        transparent: true,
+        opacity: 0.88,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4,
+      })
     );
-    selectRing.position.y = 0.16;
+    selectRing.position.y = 0.14;
     selectRing.visible = false;
+    selectRing.userData.noAO = true;
     group.add(selectRing);
 
     // Tracked warning beacon
@@ -1694,6 +2478,7 @@ export class UnitRenderer {
     );
     trackWarn.position.set(0, roofY + 1.3, 0);
     trackWarn.visible = false;
+    trackWarn.userData.noAO = true;
     group.add(trackWarn);
 
     // Compact world HP bar
@@ -1703,11 +2488,13 @@ export class UnitRenderer {
     );
     hpBg.position.set(0, roofY + 0.72, 0);
     hpBg.rotation.x = -Math.PI / 4;
+    hpBg.userData.noAO = true;
     const hpFill = new THREE.Mesh(
       new THREE.PlaneGeometry(3.35, 0.26),
       new THREE.MeshBasicMaterial({ color: accentCol, side: THREE.DoubleSide })
     );
     hpFill.position.z = 0.02;
+    hpFill.userData.noAO = true;
     hpBg.add(hpFill);
     group.add(hpBg);
 
@@ -1757,7 +2544,8 @@ export class UnitRenderer {
         }
       }
 
-      vis.group.position.set(v.x, v.y, v.z);
+      const groundY = this.getHeightAt(v.x, v.z);
+      vis.group.position.set(v.x, groundY, v.z);
       vis.group.rotation.y = v.facing;
       if (vis.turret) {
         vis.turret.rotation.y = v.turretFacing - v.facing;
@@ -1915,140 +2703,6 @@ export class UnitRenderer {
     }
   }
 
-  private drawBadge(b: SquadBadge, sq: SquadState): void {
-    const { ctx, canvas } = b;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    const isWest = sq.faction === 'WEST';
-    const accent = isWest ? '#3d9eff' : '#ef4a4a';
-    const x = 6;
-    const y = 8;
-    const w = canvas.width - 12;
-    const h = canvas.height - 16;
-    const r = 12;
-
-    // Rounded dark translucent tactical badge
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
-
-    ctx.fillStyle = sq.selected
-      ? isWest
-        ? 'rgba(18, 66, 128, 0.94)'
-        : 'rgba(130, 28, 28, 0.94)'
-      : 'rgba(12, 16, 18, 0.88)';
-    ctx.fill();
-
-    ctx.save();
-    ctx.clip();
-    ctx.fillStyle = accent;
-    ctx.fillRect(x, y, 10, h);
-
-    // Compact morale / suppression bar along bottom
-    const barY = y + h - 9;
-    const barX = x + 14;
-    const barW = w - 22;
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.68)';
-    ctx.fillRect(barX, barY, barW, 5);
-    const moraleRatio = Math.max(0, Math.min(1, sq.morale / 100));
-    ctx.fillStyle = sq.avgSuppression > 50 ? '#f59e0b' : isWest ? '#5bb6ff' : '#ff6868';
-    ctx.fillRect(barX, barY, barW * moraleRatio, 5);
-    ctx.restore();
-
-    ctx.strokeStyle = sq.selected
-      ? isWest
-        ? '#9bd8ff'
-        : '#ff9c9c'
-      : sq.inContact
-        ? 'rgba(255, 118, 68, 0.85)'
-        : 'rgba(186, 196, 188, 0.42)';
-    ctx.lineWidth = sq.selected ? 3.5 : sq.inContact ? 2.5 : 1.5;
-    ctx.stroke();
-
-    // Live alert glyph on right (downed > suppressed > contact)
-    let alertIcon = '';
-    let alertCol = '#ffd04d';
-    if (sq.downedCount > 0) {
-      alertIcon = '✚';
-      alertCol = '#ff5a4a';
-    } else if (sq.avgSuppression > 50) {
-      alertIcon = '⚠';
-      alertCol = '#f5a623';
-    } else if (sq.inContact) {
-      alertIcon = '⚔';
-      alertCol = '#ff7b47';
-    }
-
-    const text = `${getSquadSymbol(sq.kind)} ${getSquadShortLabel(sq.kind)} ${sq.aliveCount}`;
-    ctx.fillStyle = '#f3f2ea';
-    ctx.font = '800 22px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = alertIcon ? 'left' : 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, alertIcon ? x + 18 : x + 10 + (w - 10) * 0.5, y + h * 0.43);
-
-    if (alertIcon) {
-      ctx.fillStyle = alertCol;
-      ctx.font = 'bold 24px system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'right';
-      ctx.fillText(alertIcon, x + w - 12, y + h * 0.44);
-    }
-
-    b.tex.needsUpdate = true;
-  }
-
-  private updateBadges(squads: SquadState[], hideBadges: boolean): void {
-    // CRITICAL FPV FIX: hide ALL floating 3D badges completely while piloting FPV drone!
-    this.badgesGroup.visible = !hideBadges;
-    if (hideBadges) return;
-
-    const aliveIds = new Set<number>();
-    for (const sq of squads) {
-      if (sq.aliveCount <= 0 && sq.downedCount <= 0) continue;
-      aliveIds.add(sq.id);
-      let badge = this.squadBadges.get(sq.id);
-      if (!badge) {
-        const canvas = document.createElement('canvas');
-        canvas.width = 224;
-        canvas.height = 72;
-        const ctx = canvas.getContext('2d')!;
-        const tex = new THREE.CanvasTexture(canvas);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
-        const sprite = new THREE.Sprite(mat);
-        sprite.scale.set(4.35, 1.4, 1);
-        sprite.renderOrder = 10;
-        badge = { sprite, canvas, ctx, tex, sig: '' };
-        this.squadBadges.set(sq.id, badge);
-        this.badgesGroup.add(sprite);
-      }
-
-      const sig = `${sq.aliveCount}|${sq.downedCount}|${sq.selected ? 1 : 0}|${sq.inContact ? 1 : 0}|${Math.round(sq.morale / 10)}|${Math.round(sq.avgSuppression / 20)}`;
-      if (badge.sig !== sig) {
-        badge.sig = sig;
-        this.drawBadge(badge, sq);
-      }
-      const baseH = this.getHeightAt(sq.center.x, sq.center.z);
-      badge.sprite.position.set(sq.center.x, baseH + 4.1, sq.center.z);
-    }
-
-    for (const [id, badge] of this.squadBadges) {
-      if (!aliveIds.has(id)) {
-        this.badgesGroup.remove(badge.sprite);
-        badge.tex.dispose();
-        (badge.sprite.material as THREE.SpriteMaterial).dispose();
-        this.squadBadges.delete(id);
-      }
-    }
-  }
-
   private writeVfxSlot(
     pool: BillboardPool,
     idx: number,
@@ -2064,6 +2718,23 @@ export class UnitRenderer {
     pool.aVfx[o + 3] = boost;
   }
 
+  private findClosestSoldierMuzzle(x: number, y: number, z: number): THREE.Vector3 | null {
+    let best: THREE.Vector3 | null = null;
+    let bestD2 = 1.65 * 1.65;
+    for (const [id, muzzle] of this.soldierMuzzleById) {
+      const vis = this.soldierVisuals.get(id);
+      if (!vis) continue;
+      const dx = vis.interpX - x;
+      const dz = vis.interpZ - z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2 && Math.abs(muzzle.y - y) < 2.2) {
+        bestD2 = d2;
+        best = muzzle;
+      }
+    }
+    return best;
+  }
+
   private updateProjectiles(projectiles: RenderSnapshot['projectiles']): void {
     let n = 0;
     let mN = 0;
@@ -2072,9 +2743,23 @@ export class UnitRenderer {
 
     for (let i = 0; i < projectiles.length && n < MAX_TRACERS; i++) {
       const p = projectiles[i];
-      const dx = p.x2 - p.x1;
-      const dy = p.y2 - p.y1;
-      const dz = p.z2 - p.z1;
+
+      // Sync infantry tracer & muzzle-flash origin to real bone-mounted weapon barrel tip when visible
+      let ox = p.x1;
+      let oy = p.y1;
+      let oz = p.z1;
+      if (p.kind === 'BULLET' || p.kind === 'MG' || p.kind === 'RPG') {
+        const muzzle = this.findClosestSoldierMuzzle(p.x1, p.y1, p.z1);
+        if (muzzle) {
+          ox = muzzle.x;
+          oy = muzzle.y;
+          oz = muzzle.z;
+        }
+      }
+
+      const dx = p.x2 - ox;
+      const dy = p.y2 - oy;
+      const dz = p.z2 - oz;
       const len = Math.hypot(dx, dy, dz);
       if (len < 0.1) continue;
 
@@ -2097,9 +2782,9 @@ export class UnitRenderer {
       const uy = dy / len;
       const uz = dz / len;
 
-      const px = p.x1 + ux * headDist;
-      const py = p.y1 + uy * headDist;
-      const pz = p.z1 + uz * headDist;
+      const px = ox + ux * headDist;
+      const py = oy + uy * headDist;
+      const pz = oz + uz * headDist;
 
       this.tempVecB.set(ux, uy, uz).normalize();
       zAxis.set(0, 0, 1);
@@ -2164,7 +2849,7 @@ export class UnitRenderer {
               : p.kind === 'AUTOCANNON'
                 ? 2.8 * (0.58 + flashFrac * 0.55)
                 : 1.65 * (0.55 + flashFrac * 0.5);
-        this.dummy.position.set(p.x1 + ux * 0.45, p.y1 + uy * 0.45, p.z1 + uz * 0.45);
+        this.dummy.position.set(ox + ux * 0.28, oy + uy * 0.28, oz + uz * 0.28);
         this.dummy.rotation.set(0, 0, 0);
         this.dummy.scale.set(fScale, fScale, 1);
         this.dummy.updateMatrix();
@@ -2179,9 +2864,9 @@ export class UnitRenderer {
           seenMuzzle.add(p.id);
           if (!this.lastMuzzleFlashIds.has(p.id) && this.flashEvents.length < 6) {
             this.flashEvents.push({
-              x: p.x1 + ux * 0.6,
-              y: p.y1,
-              z: p.z1 + uz * 0.6,
+              x: ox + ux * 0.5,
+              y: oy,
+              z: oz + uz * 0.5,
               color: p.kind === 'SHELL' ? 0xffb347 : 0xff8a2a,
               intensity: p.kind === 'SHELL' ? 18 : p.kind === 'RPG' ? 12 : 7,
               distance: p.kind === 'SHELL' ? 26 : 16,
@@ -2545,6 +3230,12 @@ export class UnitRenderer {
   }
 
   public dispose(): void {
+    for (const vis of this.soldierVisuals.values()) {
+      this.disposeSoldierVisual(vis);
+    }
+    this.soldierVisuals.clear();
+    this.soldierMuzzleById.clear();
+
     const insts = [
       this.torsoInst,
       this.armsInst,
@@ -2578,16 +3269,38 @@ export class UnitRenderer {
       const m = inst.material as THREE.Material;
       if (m !== this.weaponMat) m.dispose();
     }
-    this.weaponMat.dispose();
+
+    for (const geo of [
+      this.rigRifleGeo,
+      this.rigMgGeo,
+      this.rigAtGeo,
+      this.rigSniperGeo,
+      this.rigMedicPackGeo,
+      this.rigRadioPackGeo,
+      this.rigEngineerPackGeo,
+      this.rigIffBandGeo,
+    ]) {
+      geo.dispose();
+    }
+    for (const mat of [
+      this.weaponMat,
+      this.rigMedicPackMat,
+      this.rigRadioPackMat,
+      this.rigEngineerPackMat,
+      this.rigWestIffMat,
+      this.rigEastIffMat,
+    ]) {
+      mat.dispose();
+    }
+
     this.modelLibrary.dispose();
+    const sl = this.soldierLibrary as unknown as { dispose?: () => void };
+    if (typeof sl.dispose === 'function') {
+      sl.dispose();
+    }
     this.ropeGeo.dispose();
     (this.ropeLines.material as THREE.Material).dispose();
     this.trailGeo.dispose();
     (this.trailLines.material as THREE.Material).dispose();
-    for (const b of this.squadBadges.values()) {
-      b.tex.dispose();
-      (b.sprite.material as THREE.SpriteMaterial).dispose();
-    }
-    this.squadBadges.clear();
   }
 }

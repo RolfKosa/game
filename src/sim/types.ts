@@ -119,6 +119,11 @@ export interface SoldierState {
   y: number;
   z: number;
   facing: number; // radians
+  vx: number;
+  vz: number;
+  speed: number;
+  turnVel: number;
+  deathTimer: number;
   hp: number;
   maxHp: number;
   alive: boolean;
@@ -294,6 +299,19 @@ export interface BuildingWindowSlot {
   isRoof: boolean;
 }
 
+export type BuildingRoofType = 'pitched_dormer' | 'flat_parapet';
+export type BuildingLandmarkKind =
+  | 'CHURCH'
+  | 'TOWNHALL'
+  | 'INN'
+  | 'BAKERY'
+  | 'FARMHOUSE'
+  | 'BARN'
+  | 'FORESTER'
+  | 'WATCHTOWER'
+  | 'MILL'
+  | 'GRANARY';
+
 export interface WorldBuildingState {
   id: number;
   name: string;
@@ -304,6 +322,8 @@ export interface WorldBuildingState {
   depth: number;
   floors: number; // 2 or 3 (roof is floor index = floors - 1)
   rotation: number;
+  roofType: BuildingRoofType;
+  landmarkKind: BuildingLandmarkKind;
   hp: number;
   maxHp: number;
   intactFloors: number; // decreases floor-by-floor under blasts

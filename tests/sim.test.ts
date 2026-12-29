@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createSimulation, Simulation } from '../src/sim/simulation';
-import { createWorldEngine } from '../src/sim/world/index';
+import { BUILDING_FLOOR_HEIGHT, createWorldEngine } from '../src/sim/world/index';
+import { ROAD_HALF_WIDTH } from '../src/sim/world/heightmap';
 import {
   ARMOR_MULT,
   ARTILLERY_COOLDOWN_SEC,
@@ -25,6 +26,7 @@ import {
   stepVehicleCombat,
 } from '../src/sim/combat/ballistics';
 import { stepMedicRescue } from '../src/sim/ai/medicRescue';
+import { stepSoldierMovement } from '../src/sim/ai/soldierAI';
 import { launchFpvDrone, stepDrones } from '../src/sim/combat/drones';
 import { refreshResearchAndConnectivity } from '../src/sim/economy/economy';
 import type { MatchConfig, SoldierState } from '../src/sim/types';
@@ -949,5 +951,322 @@ describe('10. v3.0 Artillery Strike, Impacts, Tracers & Radio Feed', () => {
     expect(ctx.impacts.some((imp) => imp.kind === 'SPARK')).toBe(true);
   });
 });
+
+describe('11. AAA Phase 1 Roadbed Grading, Grounding, Kinematics, Buildings & Corpses', () => {
+  it('grades full 3.65m carriageway flat at 1.0 blend, grades Flag B plaza flat, and marks dirty chunks on craters/trenches', () => {
+    const world = createWorldEngine(20261215);
+    expect(ROAD_HALF_WIDTH).toBe(3.65);
+
+    // Check perpendicular cross-section flatness across main E-W road along sloped valley (seg (98,190)->(146,194))
+    const seg1Dx = 146 - 98;
+    const seg1Dz = 194 - 190;
+    const seg1Len = Math.hypot(seg1Dx, seg1Dz);
+    const n1x = -seg1Dz / seg1Len;
+    const n1z = seg1Dx / seg1Len;
+    const cx = 120;
+    const cz = 190 + ((120 - 98) / seg1Dx) * seg1Dz;
+    const hCenter = world.getHeightAt(cx, cz);
+    const hLeft = world.getHeightAt(cx + n1x * 3.0, cz + n1z * 3.0);
+    const hRight = world.getHeightAt(cx - n1x * 3.0, cz - n1z * 3.0);
+    expect(Math.abs(hLeft - hCenter)).toBeLessThan(0.02);
+    expect(Math.abs(hRight - hCenter)).toBeLessThan(0.02);
+
+    // Check perpendicular cross-section flatness along N-S spur road (seg (191,162)->(186,134))
+    const seg2Dx = 186 - 191;
+    const seg2Dz = 134 - 162;
+    const seg2Len = Math.hypot(seg2Dx, seg2Dz);
+    const n2x = -seg2Dz / seg2Len;
+    const n2z = seg2Dx / seg2Len;
+    const sz = 148;
+    const sx = 191 + ((148 - 162) / seg2Dz) * seg2Dx;
+    const shCenter = world.getHeightAt(sx, sz);
+    const shLeft = world.getHeightAt(sx + n2x * 3.0, sz + n2z * 3.0);
+    const shRight = world.getHeightAt(sx - n2x * 3.0, sz - n2z * 3.0);
+    expect(Math.abs(shLeft - shCenter)).toBeLessThan(0.02);
+    expect(Math.abs(shRight - shCenter)).toBeLessThan(0.02);
+
+    // Flag B crossroads center (192, 192) graded as a flat plaza (radius ~10.5m)
+    const plazaCenterY = world.getHeightAt(192, 192);
+    for (let a = 0; a < 12; a++) {
+      const ang = (a / 12) * Math.PI * 2;
+      for (const r of [3.5, 7.0, 9.5]) {
+        const py = world.getHeightAt(192 + Math.cos(ang) * r, 192 + Math.sin(ang) * r);
+        expect(Math.abs(py - plazaCenterY)).toBeLessThan(0.01);
+      }
+    }
+
+    // Dirty chunks flush cleanly and re-flag on craters and trenches
+    world.consumeDirtyChunks();
+    world.addCrater(140, 192, 3.2, 0.7);
+    expect(world.consumeDirtyChunks().length).toBeGreaterThan(0);
+
+    world.planAndCarveTrench('WEST', [{ x: 110, z: 230 }, { x: 122, z: 230 }], 'STRAIGHT', 'FIRE', 0, 1, true);
+    expect(world.consumeDirtyChunks().length).toBeGreaterThan(0);
+  });
+
+  it('refreshes soldier.y after separation, crater deformation under stationary unit, and matches slot.worldY when garrisoned', () => {
+    const sim = createSimulation(baseConfig());
+    const ctx = getCtx(sim);
+    const sq = ctx.squads.find((s) => s.faction === 'WEST' && s.kind === 'RIFLE_SQUAD')!;
+    const sA = ctx.getSoldierById(sq.soldierIds[0])!;
+    const sB = ctx.getSoldierById(sq.soldierIds[1])!;
+
+    // 1. Stationary soldier on sloped ridge: crater beneath -> y updates on next tick even with path.length === 0
+    sA.path = [];
+    sA.targetPos = null;
+    sA.inBuildingId = null;
+    sA.x = 166;
+    sA.z = 240;
+    sA.y = ctx.world.getHeightAt(sA.x, sA.z);
+    const yBeforeCrater = sA.y;
+    ctx.world.addCrater(sA.x, sA.z, 3.5, 1.1);
+    const expectedCraterY = ctx.world.getHeightAt(sA.x, sA.z);
+    expect(expectedCraterY).toBeLessThan(yBeforeCrater - 0.5);
+    stepSoldierMovement(ctx, sA, 0.05);
+    expect(sA.y).toBeCloseTo(expectedCraterY, 5);
+
+    // 2. Overlapping allies on ridge slope: soft separation moves sA/sB AND refreshes y accurately
+    sA.x = 160;
+    sA.z = 165;
+    sB.x = 160.2;
+    sB.z = 165.1;
+    sA.path = [];
+    sB.path = [];
+    sA.vx = 0;
+    sA.vz = 0;
+    sB.vx = 0;
+    sB.vz = 0;
+    for (let i = 0; i < 6; i++) {
+      stepSoldierMovement(ctx, sA, 0.05);
+      stepSoldierMovement(ctx, sB, 0.05);
+    }
+    expect(Math.hypot(sA.x - sB.x, sA.z - sB.z)).toBeGreaterThan(0.25);
+    expect(sA.y).toBeCloseTo(ctx.world.getHeightAt(sA.x, sA.z), 5);
+    expect(sB.y).toBeCloseTo(ctx.world.getHeightAt(sB.x, sB.z), 5);
+
+    // 3. Garrisoned soldier on top floor snaps y to slot.worldY and returns to ground on EXIT_GARRISON
+    // Keep EAST forces away so sA isn't shot down mid-entry during the 6 ticks
+    for (const enemy of ctx.soldiers) {
+      if (enemy.faction === 'EAST') {
+        enemy.x = 340;
+        enemy.z = 340;
+      }
+    }
+    for (const ev of ctx.vehicles) {
+      if (ev.faction === 'EAST') {
+        ev.x = 340;
+        ev.z = 340;
+      }
+    }
+    const rathaus = ctx.world.getBuildingById(2)!; // 3 floors, flat_parapet
+    const topFloor = rathaus.floors - 1;
+    sim.enqueueCommand({ type: 'GARRISON', squadIds: [sq.id], buildingId: rathaus.id, floor: topFloor });
+    sA.x = rathaus.x;
+    sA.z = rathaus.z;
+    sA.inBuildingId = null;
+    sA.vx = 0;
+    sA.vz = 0;
+    sA.speed = 0;
+    for (let i = 0; i < 8; i++) sim.stepFixedTick();
+    expect(sA.inBuildingId).toBe(rathaus.id);
+    const slot = rathaus.windows.find((w) => w.occupantId === sA.id)!;
+    expect(slot).toBeDefined();
+    expect(slot.worldY).toBeCloseTo(rathaus.y + slot.floor * BUILDING_FLOOR_HEIGHT, 5);
+    expect(sA.y).toBeCloseTo(slot.worldY, 5);
+    expect(sA.speed).toBe(0);
+
+    sim.enqueueCommand({ type: 'EXIT_GARRISON', squadIds: [sq.id] });
+    sim.stepFixedTick();
+    expect(sA.inBuildingId).toBeNull();
+    expect(sA.y).toBeCloseTo(ctx.world.getHeightAt(sA.x, sA.z), 4);
+  });
+
+  it('smoothly accelerates/decelerates, turns smoothly, and gives medics speed > 0 during rescue', () => {
+    const sim = createSimulation(baseConfig());
+    const ctx = getCtx(sim);
+    const sq = ctx.squads.find((s) => s.faction === 'WEST' && s.kind === 'RIFLE_SQUAD')!;
+    const s = ctx.getSoldierById(sq.soldierIds[0])!;
+
+    // Isolate soldier in open field, facing West (-PI/2), ordered East (+PI/2)
+    for (const other of ctx.soldiers) {
+      if (other.id !== s.id) {
+        other.x = 20;
+        other.z = 20;
+      }
+    }
+    s.x = 100;
+    s.z = 240;
+    s.y = ctx.world.getHeightAt(s.x, s.z);
+    s.vx = 0;
+    s.vz = 0;
+    s.speed = 0;
+    s.facing = -Math.PI * 0.5;
+    s.posture = 'STAND';
+    s.suppression = 0;
+    s.path = [{ x: 130, z: 240 }];
+    s.targetPos = { x: 130, z: 240 };
+
+    // Tick 1: smooth acceleration (14 m/s^2 * 0.05s = 0.7 m/s < full 4.1 m/s) AND bounded turn (<= 10 rad/s * 0.05 = 0.5 rad)
+    stepSoldierMovement(ctx, s, 0.05);
+    expect(s.speed).toBeGreaterThan(0.5);
+    expect(s.speed).toBeLessThan(UNIT_SPECS.RIFLE_SQUAD.speed * 0.5);
+    const deltaAfterTick1 = Math.abs(Math.atan2(Math.sin(s.facing - (-Math.PI * 0.5)), Math.cos(s.facing - (-Math.PI * 0.5))));
+    expect(deltaAfterTick1).toBeGreaterThan(0.35);
+    expect(deltaAfterTick1).toBeLessThanOrEqual(0.55);
+
+    // After 8 ticks (~0.4s), should reach full cruise speed
+    for (let i = 0; i < 8; i++) stepSoldierMovement(ctx, s, 0.05);
+    expect(s.speed).toBeGreaterThan(UNIT_SPECS.RIFLE_SQUAD.speed * 0.9);
+
+    // Clear path -> smooth deceleration (18 m/s^2 * 0.05s = 0.9 m/s reduction per tick, not instant 0!)
+    const cruiseSpeed = s.speed;
+    s.path = [];
+    s.targetPos = null;
+    stepSoldierMovement(ctx, s, 0.05);
+    expect(s.speed).toBeGreaterThan(0.5);
+    expect(s.speed).toBeLessThan(cruiseSpeed - 0.5);
+    for (let i = 0; i < 8; i++) stepSoldierMovement(ctx, s, 0.05);
+    expect(s.speed).toBe(0);
+
+    // Medic moving to casualty writes speed > 0 & vx/vz smoothly
+    const medSq = ctx.squads.find((q) => q.faction === 'WEST' && q.kind === 'MEDEVAC_TEAM')!;
+    const [medicA, medicB] = medSq.soldierIds.map((id) => ctx.getSoldierById(id)!);
+    const cas = ctx.soldiers.find((sol) => sol.faction === 'WEST' && sol.squadId !== medSq.id && sol.id !== s.id)!;
+    cas.x = 135;
+    cas.z = 215;
+    cas.y = ctx.world.getHeightAt(cas.x, cas.z);
+    cas.inContact = false;
+    cas.suppression = 0;
+    downOrKillSoldier(ctx, cas, 'EAST', null, null, false);
+    medicA.x = 115;
+    medicA.z = 215;
+    medicB.x = 115;
+    medicB.z = 217;
+    medicA.vx = 0;
+    medicA.vz = 0;
+    medicA.speed = 0;
+    medicB.vx = 0;
+    medicB.vz = 0;
+    medicB.speed = 0;
+
+    for (let i = 0; i < 6; i++) stepMedicRescue(ctx, 0.05);
+    expect(medicA.rescueState).toBe('MOVING_TO_CASUALTY');
+    expect(medicA.speed).toBeGreaterThan(1.5);
+    expect(Math.hypot(medicA.vx, medicA.vz)).toBeCloseTo(medicA.speed, 4);
+    expect(medicB.speed).toBeGreaterThan(1.5);
+  });
+
+  it('persists dead corpses for 14s (excluded from combat/counts/healing) and purges them after 14s', () => {
+    const sim = createSimulation(baseConfig());
+    const ctx = getCtx(sim);
+
+    const westSq = ctx.squads.find((q) => q.faction === 'WEST' && q.kind === 'RIFLE_SQUAD')!;
+    const victim = ctx.getSoldierById(westSq.soldierIds[0])!;
+    const aliveBefore = sim.getSnapshot().stats.aliveSoldiers;
+    const sqAliveBefore = westSq.aliveCount;
+
+    // Place victim near Flag B and kill instantly
+    const flagB = ctx.flags.find((f) => f.id === 'B')!;
+    victim.x = flagB.x;
+    victim.z = flagB.z;
+    victim.y = ctx.world.getHeightAt(victim.x, victim.z);
+    downOrKillSoldier(ctx, victim, 'EAST', null, null, true);
+
+    expect(victim.alive).toBe(false);
+    expect(victim.downed).toBe(false);
+    expect(victim.deathTimer).toBe(14.0);
+    expect(victim.vx).toBe(0);
+    expect(victim.vz).toBe(0);
+    expect(victim.speed).toBe(0);
+    expect(westSq.aliveCount).toBe(sqAliveBefore - 1);
+
+    const snapDead = sim.getSnapshot();
+    expect(snapDead.stats.aliveSoldiers).toBe(aliveBefore - 1);
+    // Corpse remains visible in snapshot.soldiers while deathTimer > 0
+    const snapCorpse = snapDead.soldiers.find((sol) => sol.id === victim.id);
+    expect(snapCorpse).toBeDefined();
+    expect(snapCorpse!.alive).toBe(false);
+    expect(snapCorpse!.deathTimer).toBeGreaterThan(13.5);
+
+    // Move all living soldiers away from Flag B & Medic Tent; verify corpse does NOT capture flag or get healed
+    for (const sol of ctx.soldiers) {
+      if (sol.alive) {
+        sol.x = sol.faction === 'WEST' ? 40 : 340;
+        sol.z = 192;
+      }
+    }
+    const tent = ctx.buildings.find((b) => b.faction === 'WEST' && b.kind === 'MEDIC_TENT')!;
+    victim.x = tent.x;
+    victim.z = tent.z;
+    tent.healTimer = 0;
+
+    // Step 10 seconds (200 ticks): corpse still present with ~4s remaining, still dead (not healed)
+    for (let i = 0; i < 200; i++) sim.stepFixedTick();
+    expect(victim.alive).toBe(false);
+    expect(victim.deathTimer).toBeCloseTo(4.0, 1);
+    expect(sim.getSnapshot().soldiers.some((sol) => sol.id === victim.id)).toBe(true);
+
+    // Step another 5 seconds (100 ticks -> 15s total > 14s): corpse purged from sim & snapshot!
+    for (let i = 0; i < 100; i++) sim.stepFixedTick();
+    expect(ctx.soldiers.some((sol) => sol.id === victim.id)).toBe(false);
+    expect(sim.getSnapshot().soldiers.some((sol) => sol.id === victim.id)).toBe(false);
+    expect(westSq.soldierIds.includes(victim.id)).toBe(false);
+  });
+
+  it('enforces BUILDING_FLOOR_HEIGHT === 3.0, landmarkKind, roofType split, slot.worldY, and legacy save backfill', () => {
+    expect(BUILDING_FLOOR_HEIGHT).toBe(3.0);
+
+    const sim = createSimulation(baseConfig());
+    const world = sim.getWorldEngine();
+    const buildings = world.getWorldBuildings();
+    expect(buildings.length).toBe(10);
+
+    const expectedLandmarks: Record<number, { kind: string; roof: 'flat_parapet' | 'pitched_dormer' }> = {
+      1: { kind: 'CHURCH', roof: 'pitched_dormer' },
+      2: { kind: 'TOWNHALL', roof: 'flat_parapet' },
+      3: { kind: 'INN', roof: 'pitched_dormer' },
+      4: { kind: 'BAKERY', roof: 'pitched_dormer' },
+      5: { kind: 'FARMHOUSE', roof: 'pitched_dormer' },
+      6: { kind: 'BARN', roof: 'pitched_dormer' },
+      7: { kind: 'FORESTER', roof: 'pitched_dormer' },
+      8: { kind: 'WATCHTOWER', roof: 'flat_parapet' },
+      9: { kind: 'MILL', roof: 'pitched_dormer' },
+      10: { kind: 'GRANARY', roof: 'flat_parapet' },
+    };
+
+    for (const b of buildings) {
+      const exp = expectedLandmarks[b.id];
+      expect(exp).toBeDefined();
+      expect(b.landmarkKind).toBe(exp.kind);
+      expect(b.roofType).toBe(exp.roof);
+      for (const slot of b.windows) {
+        expect(slot.worldY).toBeCloseTo(b.y + slot.floor * 3.0, 5);
+        expect(slot.isRoof).toBe(slot.floor === b.floors - 1);
+      }
+    }
+
+    // Legacy save backfill check (strip new fields from serialized JSON and verify loadSave backfills cleanly)
+    const save = sim.serializeSave('LEGACY_CHECK');
+    const legacy = JSON.parse(JSON.stringify(save));
+    for (const s of legacy.simState.soldiers) {
+      delete s.vx;
+      delete s.vz;
+      delete s.speed;
+      delete s.turnVel;
+      delete s.deathTimer;
+    }
+    for (const b of legacy.simState.entities.buildings.buildings) {
+      delete b.roofType;
+      delete b.landmarkKind;
+    }
+    const sim2 = createSimulation(baseConfig({ seed: 777 }));
+    sim2.loadSave(legacy);
+    const snap2 = sim2.getSnapshot();
+    expect(snap2.soldiers.every((s) => s.vx === 0 && s.vz === 0 && s.speed === 0 && s.turnVel === 0 && s.deathTimer === 0)).toBe(true);
+    expect(snap2.worldBuildings.find((b) => b.id === 2)?.roofType).toBe('flat_parapet');
+    expect(snap2.worldBuildings.find((b) => b.id === 1)?.landmarkKind).toBe('CHURCH');
+  });
+});
+
 
 

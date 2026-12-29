@@ -299,6 +299,7 @@ export class Simulation implements ISimulation {
           soldier.inBuildingId = null;
           soldier.buildingSlotId = null;
           soldier.floorIndex = 0;
+          soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
         }
       },
       updateRosterEntry: (soldier, status) => {
@@ -383,6 +384,11 @@ export class Simulation implements ISimulation {
       y: this.ctx.world.getHeightAt(p.x, p.z),
       z: p.z,
       facing: squad.faction === 'WEST' ? Math.PI * 0.5 : -Math.PI * 0.5,
+      vx: 0,
+      vz: 0,
+      speed: 0,
+      turnVel: 0,
+      deathTimer: 0,
       hp: spec.hp,
       maxHp: spec.hp,
       alive: true,
@@ -799,6 +805,7 @@ export class Simulation implements ISimulation {
                 s.inBuildingId = null;
                 s.buildingSlotId = null;
                 s.floorIndex = 0;
+                s.y = this.ctx.world.getHeightAt(s.x, s.z);
               }
             }
             sq.garrisonBuildingId = null;
@@ -871,6 +878,7 @@ export class Simulation implements ISimulation {
               s.inBuildingId = null;
               s.buildingSlotId = null;
               s.floorIndex = 0;
+              s.y = this.ctx.world.getHeightAt(s.x, s.z);
             }
           }
           sq.garrisonBuildingId = null;
@@ -1100,6 +1108,7 @@ export class Simulation implements ISimulation {
     stepDrones(this.ctx, TICK_DT);
     stepBallistics(this.ctx, TICK_DT);
     this.stepArtilleryStrikes(TICK_DT);
+    this.stepDeadCorpses(TICK_DT);
     stepEconomy(this.ctx, TICK_DT);
     stepCommanderAI(this.ctx);
 
@@ -1131,6 +1140,29 @@ export class Simulation implements ISimulation {
     this.lastTickMs = Math.max(0, t1 - t0);
     this.avgTickMs = this.avgTickMs === 0 ? this.lastTickMs : this.avgTickMs * 0.9 + this.lastTickMs * 0.1;
     this.raycastsLastTick = this.ctx.world.getRaycastCount();
+  }
+
+  private stepDeadCorpses(dt: number): void {
+    for (let i = this.ctx.soldiers.length - 1; i >= 0; i--) {
+      const s = this.ctx.soldiers[i];
+      if (s.alive) continue;
+      if (s.deathTimer > 0) {
+        s.deathTimer = Math.max(0, s.deathTimer - dt);
+        s.vx = 0;
+        s.vz = 0;
+        s.speed = 0;
+        s.turnVel = 0;
+        s.y = this.ctx.world.getHeightAt(s.x, s.z);
+      }
+      if (s.deathTimer <= 0) {
+        const sq = this.ctx.getSquadById(s.squadId);
+        if (sq) {
+          const idx = sq.soldierIds.indexOf(s.id);
+          if (idx !== -1) sq.soldierIds.splice(idx, 1);
+        }
+        this.ctx.soldiers.splice(i, 1);
+      }
+    }
   }
 
   private stepArtilleryStrikes(dt: number): void {
@@ -1221,7 +1253,7 @@ export class Simulation implements ISimulation {
       },
       flags: this.ctx.flags.map((f) => ({ ...f })),
       squads: this.ctx.squads.map((sq) => ({ ...sq, soldierIds: [...sq.soldierIds], fireTeamA: [...sq.fireTeamA], fireTeamB: [...sq.fireTeamB] })),
-      soldiers: this.ctx.soldiers.filter((s) => s.alive),
+      soldiers: this.ctx.soldiers.filter((s) => s.alive || s.deathTimer > 0),
       vehicles: this.ctx.vehicles.filter((v) => v.alive),
       drones: this.ctx.drones.filter((d) => d.alive),
       buildings: this.ctx.buildings.filter((b) => b.alive),
@@ -1383,7 +1415,14 @@ export class Simulation implements ISimulation {
       activeFpvDroneId: (st.activeFpvDroneId as number | null) ?? null,
       nextIdCounter: Number(st.nextIdCounter) || 1,
       squads: structuredClone(st.squads ?? []) as SquadState[],
-      soldiers: structuredClone(st.soldiers ?? []) as SoldierState[],
+      soldiers: (structuredClone(st.soldiers ?? []) as Partial<SoldierState>[]).map((s) => ({
+        ...s,
+        vx: Number.isFinite(s.vx) ? s.vx! : 0,
+        vz: Number.isFinite(s.vz) ? s.vz! : 0,
+        speed: Number.isFinite(s.speed) ? s.speed! : 0,
+        turnVel: Number.isFinite(s.turnVel) ? s.turnVel! : 0,
+        deathTimer: Number.isFinite(s.deathTimer) ? s.deathTimer! : 0,
+      })) as SoldierState[],
       vehicles: structuredClone(st.vehicles ?? []) as VehicleState[],
       drones: structuredClone(st.drones ?? []) as SimContext['drones'],
       buildings: structuredClone(st.buildings ?? []) as BuildingState[],
@@ -1460,6 +1499,7 @@ export class Simulation implements ISimulation {
           soldier.inBuildingId = null;
           soldier.buildingSlotId = null;
           soldier.floorIndex = 0;
+          soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
         }
       },
       updateRosterEntry: (soldier, status) => {

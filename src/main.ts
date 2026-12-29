@@ -29,7 +29,10 @@ import {
   MenuAndModals,
   type SaveSlotMeta,
 } from './ui/menuAndModals';
+import { TacticalPinsController } from './ui/tacticalPins';
 import { TutorialController } from './ui/tutorial';
+import type { QualityPreset } from './view/api';
+import { parseQualityPreset, QUALITY_STORAGE_KEY } from './view/postProcessing';
 import { createWorldRenderer } from './view/scene';
 
 const SAVE_PREFIX = 'scarpline_slot_';
@@ -140,6 +143,7 @@ function createInitialConfig(
 
 function bootstrap(): void {
   const canvas = getEl<HTMLCanvasElement>('game-canvas');
+  const tacticalPinsLayer = getEl<HTMLDivElement>('tactical-pins-layer');
   const selBoxEl = getEl<HTMLDivElement>('selection-box');
   const hudRoot = getEl<HTMLDivElement>('hud-root');
   const fpvRoot = getEl<HTMLDivElement>('fpv-root');
@@ -178,10 +182,22 @@ function bootstrap(): void {
   let toastText: string | null = null;
   let toastUntilMs = 0;
   let lastAmbienceActive: boolean | null = null;
+  let pointerX = -9999;
+  let pointerY = -9999;
 
   const sim = createSimulation(createInitialConfig(menuMode, menuDifficulty, menuPersonality));
   const renderer = createWorldRenderer(canvas);
+  const tacticalPins = new TacticalPinsController(tacticalPinsLayer);
   const audio = createAudioEngine();
+
+  let qualityPreset: QualityPreset = renderer.getQualityPreset();
+  const setQualityPreset = (next: QualityPreset): void => {
+    const parsed = parseQualityPreset(next);
+    if (!parsed) return;
+    qualityPreset = parsed;
+    renderer.setQualityPreset(parsed);
+    safeStorageSet(QUALITY_STORAGE_KEY, parsed);
+  };
 
   const syncTerrainToRenderer = (): void => {
     const raw = sim.getTerrainArrays();
@@ -563,6 +579,10 @@ function bootstrap(): void {
       if (cfg.mode) menuMode = cfg.mode;
       if (cfg.difficulty) menuDifficulty = cfg.difficulty;
       if (cfg.personality) menuPersonality = cfg.personality;
+      audio.playUiClick();
+    },
+    onChangeQuality: (preset) => {
+      setQualityPreset(preset);
       audio.playUiClick();
     },
     onStartBootcamp: startBootcamp,
@@ -1210,7 +1230,14 @@ function bootstrap(): void {
     canvas.setPointerCapture(e.pointerId);
   });
 
+  canvas.addEventListener('pointerleave', () => {
+    pointerX = -9999;
+    pointerY = -9999;
+  });
+
   canvas.addEventListener('pointermove', (e: PointerEvent) => {
+    pointerX = e.clientX;
+    pointerY = e.clientY;
     if (activeModal !== 'NONE') return;
     const snap = sim.getSnapshot();
 
@@ -1562,6 +1589,18 @@ function bootstrap(): void {
       ? computeOffscreenAlerts(snapshot, camTarget, tutorialActive)
       : [];
 
+    // Update Retina projected DOM tactical pins (flags, context-aware base buildings, living squad pills)
+    tacticalPins.update(snapshot, {
+      visible: hudVisible,
+      lang,
+      cameraZoom: renderer.getCameraZoom(),
+      altHeld: coverLensHeld,
+      pointerX,
+      pointerY,
+      projectWorldToScreen: (x, y, z) => renderer.projectWorldToScreen(x, y, z),
+      getHeightAt: (x, z) => sim.getWorldHeightAt(x, z),
+    });
+
     // Update Tactical HUD
     hud.update(snapshot, {
       visible: hudVisible,
@@ -1598,6 +1637,7 @@ function bootstrap(): void {
       mode: menuMode,
       difficulty: menuDifficulty,
       personality: menuPersonality,
+      qualityPreset,
       playerFaction: snapshot.playerFaction,
       winner: snapshot.winner,
       saveSlots: activeModal === 'SAVE_LOAD' ? readSaveSlots() : [],
@@ -1636,6 +1676,14 @@ function bootstrap(): void {
         sandboxOpen,
       };
     },
+    setQuality: (q: QualityPreset) => {
+      setQualityPreset(q);
+    },
+    getQuality: (): QualityPreset => renderer.getQualityPreset(),
+    getCameraMode: (): 'PERSPECTIVE' => renderer.getCameraMode(),
+    getLoadedBaseModelsCount: (): number => renderer.getLoadedBaseModelsCount(),
+    getLoadedSoldierModelsCount: (): number => renderer.getLoadedSoldierModelsCount(),
+    getTacticalPinCount: (): number => tacticalPins.getVisiblePinCount(),
     getLoadedModelsCount: () => {
       const r = renderer as unknown as { getLoadedModelsCount?: () => number };
       return typeof r.getLoadedModelsCount === 'function' ? r.getLoadedModelsCount() : 0;
@@ -1754,6 +1802,7 @@ function bootstrap(): void {
 
   window.addEventListener('beforeunload', () => {
     cancelAnimationFrame(rafId);
+    tacticalPins.dispose();
     modals.dispose();
     audio.dispose();
     renderer.dispose();

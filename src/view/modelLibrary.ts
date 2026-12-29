@@ -1,10 +1,19 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { loadBinaryAsset, MODEL_ASSETS, PROP_MODEL_ASSETS, type PropModelKind } from '../assets/manifest';
-import type { VehicleUnitKind } from '../sim/types';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import {
+  BASE_BUILDING_MODEL_ASSETS,
+  loadBinaryAsset,
+  MODEL_ASSETS,
+  PROP_MODEL_ASSETS,
+  SOLDIER_MODEL_ASSETS,
+  type PropModelKind,
+} from '../assets/manifest';
+import type { BuildingKind, Faction, VehicleUnitKind } from '../sim/types';
 
 interface ModelSpec {
   url: string;
+  customKey: string;
   lengthM: number;
   /** Y-axis rotation (radians) to align the GLB's front bumper / gun barrel with local +Z. */
   rotY: number;
@@ -19,6 +28,7 @@ interface ModelSpec {
 const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   LEOPARD_2A7V: {
     url: MODEL_ASSETS.LEOPARD_2A7V,
+    customKey: 'leopard',
     lengthM: 7.4,
     rotY: -Math.PI / 2,
     targetP75: 110,
@@ -27,6 +37,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   },
   BRADLEY: {
     url: MODEL_ASSETS.BRADLEY,
+    customKey: 'bradley',
     lengthM: 6.5,
     rotY: 0,
     targetP75: 112,
@@ -35,6 +46,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   },
   T90: {
     url: MODEL_ASSETS.T90,
+    customKey: 't90',
     lengthM: 7.2,
     rotY: Math.PI,
     targetP75: 106,
@@ -43,6 +55,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   },
   BMP3: {
     url: MODEL_ASSETS.BMP3,
+    customKey: 'bmp3',
     lengthM: 6.6,
     rotY: 0,
     targetP75: 106,
@@ -51,6 +64,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   },
   SUPPLY_LORRY: {
     url: MODEL_ASSETS.SUPPLY_LORRY,
+    customKey: 'lorry',
     lengthM: 6.8,
     rotY: 0,
     targetP75: 114,
@@ -59,6 +73,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   },
   AMMO_TRUCK: {
     url: MODEL_ASSETS.AMMO_TRUCK,
+    customKey: 'lorry',
     lengthM: 6.8,
     rotY: 0,
     targetP75: 114,
@@ -67,6 +82,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   },
   DIGGER: {
     url: MODEL_ASSETS.DIGGER,
+    customKey: 'digger',
     lengthM: 5.8,
     rotY: 0,
     targetP75: 122,
@@ -87,19 +103,99 @@ const UNIQUE_KINDS: VehicleUnitKind[] = [
 interface ExtractedGlbImage {
   bytes: Uint8Array;
   mimeType: string;
+  dataUri?: string;
+}
+
+interface MaterialTextureSlots {
+  baseColor?: number;
+  metallicRoughness?: number;
+  normal?: number;
+  normalScale: number;
+  occlusion?: number;
+  occlusionStrength: number;
+  emissive?: number;
+  roughnessFactor?: number;
+  metallicFactor?: number;
 }
 
 interface StrippedGlbResult {
   patchedBuffer: ArrayBuffer;
   images: ExtractedGlbImage[];
-  /** Maps glTF material index -> extracted image index for baseColorTexture. */
-  materialBaseColorImage: Map<number, number>;
+  materialSlots: Map<number, MaterialTextureSlots>;
 }
 
 interface VehiclePbrMaps {
-  map: THREE.CanvasTexture;
-  bumpMap: THREE.CanvasTexture;
-  roughnessMap: THREE.CanvasTexture;
+  map: THREE.Texture;
+  bumpMap?: THREE.Texture;
+  normalMap?: THREE.Texture;
+  normalScale?: number;
+  roughnessMap?: THREE.Texture;
+  metalnessMap?: THREE.Texture;
+  aoMap?: THREE.Texture;
+  aoStrength?: number;
+  emissiveMap?: THREE.Texture;
+  hasNativePbr: boolean;
+}
+
+export interface RiggedSoldierAsset {
+  scene: THREE.Group;
+  clips: Map<string, THREE.AnimationClip>;
+  bindMinY: number;
+  heightM: number;
+}
+
+let customManifestPromise: Promise<Record<string, string>> | null = null;
+
+/**
+ * Fetches `/custom-assets/manifest.json` once per session so user-provided Higgsfield / Mixamo
+ * `.glb` exports can override bundled models cleanly without rebuilding. Silently returns `{}`
+ * on 404, `file://`, or strict CSP iframe environments.
+ */
+export async function loadCustomAssetManifest(): Promise<Record<string, string>> {
+  if (customManifestPromise) return customManifestPromise;
+  customManifestPromise = (async () => {
+    try {
+      if (typeof window === 'undefined' || typeof fetch !== 'function') return {};
+      const proto = window.location?.protocol ?? '';
+      if (proto === 'file:' || proto === 'about:' || proto === 'data:') return {};
+      const res = await fetch('/custom-assets/manifest.json', { cache: 'no-store' });
+      if (!res.ok) return {};
+      const raw = (await res.json()) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      const out: Record<string, string> = {};
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof value !== 'string') continue;
+        const trimmed = value.trim();
+        if (!trimmed) continue;
+        if (
+          trimmed.startsWith('/') ||
+          trimmed.startsWith('http://') ||
+          trimmed.startsWith('https://') ||
+          trimmed.startsWith('data:')
+        ) {
+          out[key] = trimmed;
+        } else {
+          out[key] = `/custom-assets/${trimmed.replace(/^\.?\//, '')}`;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  })();
+  return customManifestPromise;
+}
+
+function createConfiguredGltfLoader(): GLTFLoader {
+  const loader = new GLTFLoader();
+  try {
+    if (MeshoptDecoder) {
+      loader.setMeshoptDecoder(MeshoptDecoder);
+    }
+  } catch {
+    // Non-fatal: models without EXT_meshopt_compression still parse normally
+  }
+  return loader;
 }
 
 function clampByte(v: number): number {
@@ -121,12 +217,16 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function decodeImageFromBytes(bytes: Uint8Array, mimeType: string): Promise<HTMLImageElement> {
+function decodeExtractedImage(im: ExtractedGlbImage): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`Failed to decode embedded GLB image (${mimeType})`));
-    img.src = `data:${mimeType};base64,${uint8ToBase64(bytes)}`;
+    img.onerror = () => reject(new Error(`Failed to decode embedded GLB image (${im.mimeType})`));
+    if (im.dataUri) {
+      img.src = im.dataUri;
+    } else {
+      img.src = `data:${im.mimeType};base64,${uint8ToBase64(im.bytes)}`;
+    }
   });
 }
 
@@ -139,14 +239,24 @@ function align4Bytes(src: Uint8Array, padByte: number): Uint8Array {
   return out;
 }
 
+function resolveTextureSource(
+  texDef: { source?: number; extensions?: { EXT_texture_webp?: { source?: number } } } | undefined
+): number | undefined {
+  if (!texDef) return undefined;
+  if (typeof texDef.source === 'number') return texDef.source;
+  const webpSource = texDef.extensions?.EXT_texture_webp?.source;
+  return typeof webpSource === 'number' ? webpSource : undefined;
+}
+
 /**
- * Parses a glTF 2.0 GLB buffer, extracts embedded bufferView image bytes, and returns a
- * patched GLB buffer with `images`/`textures`/`baseColorTexture` removed while keeping the
- * original BIN chunk untouched.
+ * Parses a glTF 2.0 GLB buffer, extracts ALL embedded bufferView/data-URI images AND maps every
+ * PBR material slot (`baseColor`, `metallicRoughness`, `normal`, `occlusion`, `emissive`) per
+ * material index, then strips image/texture references while preserving `skins`, `nodes`,
+ * `animations`, `meshes`, `accessors`, and `bufferViews` intact.
  *
- * This completely bypasses GLTFLoader's `URL.createObjectURL(blob)` + `fetch(blob:...)`
- * path so embedded vehicle textures never break into solid white inside strict CSP iframes
- * (e.g., Google Drive HTML preview) or Safari `file://` builds.
+ * Completely bypasses GLTFLoader's `URL.createObjectURL(blob)` + `fetch(blob:...)` path so
+ * embedded textures never break into solid white inside strict CSP iframes (Google Drive preview)
+ * or Safari `file://` builds.
  */
 function extractAndStripGlbImages(arrayBuffer: ArrayBuffer): StrippedGlbResult | null {
   if (arrayBuffer.byteLength < 20) return null;
@@ -176,17 +286,21 @@ function extractAndStripGlbImages(arrayBuffer: ArrayBuffer): StrippedGlbResult |
 
   const decoder = new TextDecoder();
   const gltfJson = JSON.parse(decoder.decode(jsonChunkBytes)) as {
-    images?: Array<{ bufferView?: number; mimeType?: string }>;
-    textures?: Array<{ source?: number }>;
+    images?: Array<{ bufferView?: number; mimeType?: string; uri?: string }>;
+    textures?: Array<{ source?: number; extensions?: { EXT_texture_webp?: { source?: number } } }>;
     bufferViews?: Array<{ byteOffset?: number; byteLength?: number }>;
     materials?: Array<{
       pbrMetallicRoughness?: {
         baseColorTexture?: { index?: number };
+        metallicRoughnessTexture?: { index?: number };
+        roughnessFactor?: number;
+        metallicFactor?: number;
         [k: string]: unknown;
       };
-      normalTexture?: unknown;
-      emissiveTexture?: unknown;
-      occlusionTexture?: unknown;
+      normalTexture?: { index?: number; scale?: number };
+      emissiveTexture?: { index?: number };
+      occlusionTexture?: { index?: number; strength?: number };
+      extras?: Record<string, unknown>;
       [k: string]: unknown;
     }>;
   };
@@ -195,10 +309,18 @@ function extractAndStripGlbImages(arrayBuffer: ArrayBuffer): StrippedGlbResult |
   const rawImages = gltfJson.images ?? [];
   const bufferViews = gltfJson.bufferViews ?? [];
   const rawTextures = gltfJson.textures ?? [];
-  const materialBaseColorImage = new Map<number, number>();
+  const materialSlots = new Map<number, MaterialTextureSlots>();
 
   for (let i = 0; i < rawImages.length; i++) {
     const im = rawImages[i];
+    if (typeof im.uri === 'string' && im.uri.startsWith('data:')) {
+      images.push({
+        bytes: new Uint8Array(0),
+        mimeType: im.mimeType || 'image/jpeg',
+        dataUri: im.uri,
+      });
+      continue;
+    }
     if (im.bufferView === undefined) {
       images.push({ bytes: new Uint8Array(0), mimeType: im.mimeType || 'image/jpeg' });
       continue;
@@ -217,16 +339,33 @@ function extractAndStripGlbImages(arrayBuffer: ArrayBuffer): StrippedGlbResult |
   const rawMaterials = gltfJson.materials ?? [];
   for (let mIdx = 0; mIdx < rawMaterials.length; mIdx++) {
     const mat = rawMaterials[mIdx];
-    const texIdx = mat.pbrMetallicRoughness?.baseColorTexture?.index;
-    if (texIdx !== undefined && rawTextures[texIdx]?.source !== undefined) {
-      materialBaseColorImage.set(mIdx, rawTextures[texIdx].source as number);
-    }
-    if (mat.pbrMetallicRoughness && 'baseColorTexture' in mat.pbrMetallicRoughness) {
-      delete mat.pbrMetallicRoughness.baseColorTexture;
-    }
-    if (mat.pbrMetallicRoughness && 'metallicRoughnessTexture' in mat.pbrMetallicRoughness) {
-      delete mat.pbrMetallicRoughness.metallicRoughnessTexture;
-    }
+    const pbr = mat.pbrMetallicRoughness;
+    const baseTexIdx = pbr?.baseColorTexture?.index;
+    const mrTexIdx = pbr?.metallicRoughnessTexture?.index;
+    const normTexIdx = mat.normalTexture?.index;
+    const occTexIdx = mat.occlusionTexture?.index;
+    const emisTexIdx = mat.emissiveTexture?.index;
+
+    materialSlots.set(mIdx, {
+      baseColor: baseTexIdx !== undefined ? resolveTextureSource(rawTextures[baseTexIdx]) : undefined,
+      metallicRoughness: mrTexIdx !== undefined ? resolveTextureSource(rawTextures[mrTexIdx]) : undefined,
+      normal: normTexIdx !== undefined ? resolveTextureSource(rawTextures[normTexIdx]) : undefined,
+      normalScale: typeof mat.normalTexture?.scale === 'number' ? mat.normalTexture.scale : 1.0,
+      occlusion: occTexIdx !== undefined ? resolveTextureSource(rawTextures[occTexIdx]) : undefined,
+      occlusionStrength: typeof mat.occlusionTexture?.strength === 'number' ? mat.occlusionTexture.strength : 1.0,
+      emissive: emisTexIdx !== undefined ? resolveTextureSource(rawTextures[emisTexIdx]) : undefined,
+      roughnessFactor: typeof pbr?.roughnessFactor === 'number' ? pbr.roughnessFactor : undefined,
+      metallicFactor: typeof pbr?.metallicFactor === 'number' ? pbr.metallicFactor : undefined,
+    });
+
+    // Stamp material index onto extras so GLTFLoader copies it directly into threeMat.userData
+    mat.extras = {
+      ...(mat.extras && typeof mat.extras === 'object' ? mat.extras : {}),
+      __scarplineMatIdx: mIdx,
+    };
+
+    if (pbr && 'baseColorTexture' in pbr) delete pbr.baseColorTexture;
+    if (pbr && 'metallicRoughnessTexture' in pbr) delete pbr.metallicRoughnessTexture;
     if ('normalTexture' in mat) delete mat.normalTexture;
     if ('emissiveTexture' in mat) delete mat.emissiveTexture;
     if ('occlusionTexture' in mat) delete mat.occlusionTexture;
@@ -254,10 +393,40 @@ function extractAndStripGlbImages(arrayBuffer: ArrayBuffer): StrippedGlbResult |
   outView.setUint32(binHeaderOff + 4, 0x004e4942, true); // 'BIN\0'
   outBytes.set(newBinBytes, binHeaderOff + 8);
 
-  return { patchedBuffer: patched, images, materialBaseColorImage };
+  return { patchedBuffer: patched, images, materialSlots };
 }
 
-function createFallbackArmorMaps(spec: ModelSpec): VehiclePbrMaps {
+async function decodeAllExtractedImages(
+  stripped: StrippedGlbResult | null,
+  label: string
+): Promise<Map<number, HTMLImageElement>> {
+  const decoded = new Map<number, HTMLImageElement>();
+  if (!stripped) return decoded;
+  for (let i = 0; i < stripped.images.length; i++) {
+    const im = stripped.images[i];
+    if (!im.dataUri && im.bytes.length < 16) continue;
+    try {
+      const htmlImg = await decodeExtractedImage(im);
+      decoded.set(i, htmlImg);
+    } catch (err) {
+      console.warn(`[ModelLibrary] Embedded texture decode failed for ${label} image[${i}]:`, err);
+    }
+  }
+  return decoded;
+}
+
+function makeGltfTexture(img: HTMLImageElement, isSRGB: boolean, anisotropy: number): THREE.Texture {
+  const tex = new THREE.Texture(img);
+  tex.flipY = false;
+  tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = Math.max(1, anisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createFallbackArmorMaps(spec: ModelSpec, anisotropy: number): VehiclePbrMaps {
   const size = 256;
   const cCanvas = document.createElement('canvas');
   cCanvas.width = size;
@@ -271,7 +440,6 @@ function createFallbackArmorMaps(spec: ModelSpec): VehiclePbrMaps {
   cCtx.fillStyle = `rgb(${br},${bg},${bb})`;
   cCtx.fillRect(0, 0, size, size);
 
-  // Subtle European NATO camouflage patches & panel seams
   cCtx.fillStyle = `rgba(${clampByte(br * 0.62)},${clampByte(bg * 0.64)},${clampByte(bb * 0.56)},0.65)`;
   for (let i = 0; i < 14; i++) {
     const x = ((i * 73) % size) - 20;
@@ -312,7 +480,7 @@ function createFallbackArmorMaps(spec: ModelSpec): VehiclePbrMaps {
   const map = new THREE.CanvasTexture(cCanvas);
   map.colorSpace = THREE.SRGBColorSpace;
   map.flipY = false;
-  map.anisotropy = 4;
+  map.anisotropy = Math.max(1, anisotropy);
   map.needsUpdate = true;
 
   const bumpMap = new THREE.CanvasTexture(bCanvas);
@@ -323,16 +491,17 @@ function createFallbackArmorMaps(spec: ModelSpec): VehiclePbrMaps {
   roughnessMap.flipY = false;
   roughnessMap.needsUpdate = true;
 
-  return { map, bumpMap, roughnessMap };
+  return { map, bumpMap, roughnessMap, hasNativePbr: false };
 }
 
 /**
- * Calibrates vehicle hull albedo using the 75th percentile luminance (ignoring black UV padding
- * and dark undercarriage/tracks), applies theater camo color grading only on mid/bright hull
- * panels so rubber tracks & vents stay charcoal, and derives paired Sobel bump + roughness maps.
+ * Calibrates vehicle/prop hull albedo using the 75th percentile luminance (ignoring black UV padding
+ * and dark undercarriage/tracks) and applies European theater camo grading. Used for legacy
+ * baseColor-only Trellis vehicle GLBs, or optionally to color-grade baseColor while keeping real
+ * baked `normalTexture` / `metallicRoughnessTexture` from Tripo P2 / Meshy v6 / Higgsfield GLBs.
  */
-function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbrMaps {
-  const size = 512;
+function buildGradedAlbedoCanvas(img: HTMLImageElement, spec: ModelSpec): { canvas: HTMLCanvasElement; rawLum: Float32Array } {
+  const size = Math.min(1024, Math.max(512, img.naturalWidth || img.width || 512));
   const cCanvas = document.createElement('canvas');
   cCanvas.width = size;
   cCanvas.height = size;
@@ -342,7 +511,6 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
   const imgData = cCtx.getImageData(0, 0, size, size);
   const data = imgData.data;
 
-  // Build luminance histogram over hull-body pixels (exclude UV black padding & dark tracks)
   const hist = new Uint32Array(256);
   let totalHullSamples = 0;
   for (let i = 0; i < data.length; i += 4) {
@@ -351,7 +519,7 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
     const b = data[i + 2];
     if (r + g + b <= 24) continue;
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if (lum < 34) continue; // ignore dark tracks, gun barrels, vents
+    if (lum < 34) continue;
     hist[clampByte(lum)]++;
     totalHullSamples++;
   }
@@ -369,23 +537,21 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
     }
   }
 
-  // Gentle exposure curve anchored on hull p75 so armor reads crisply without washing out white
   const gamma = Math.max(0.58, Math.min(1.18, Math.log(spec.targetP75 / 255) / Math.log(p75 / 255)));
   const lut = new Uint8ClampedArray(256);
   for (let v = 0; v < 256; v++) {
-    // Keep very dark shadows/tracks anchored near black while lifting mid-body panels smoothly
-    const norm = v / 255;
-    const curved = Math.pow(norm, gamma);
-    lut[v] = clampByte(curved * 255);
+    lut[v] = clampByte(Math.pow(v / 255, gamma) * 255);
   }
 
-  // Keep original luminance snapshot for Sobel relief before grading
-  const rawLum = new Float32Array(256 * 256);
-  for (let y = 0; y < 256; y++) {
-    const sy = y * 2;
-    for (let x = 0; x < 256; x++) {
-      const o = (sy * size + x * 2) * 4;
-      rawLum[y * 256 + x] = 0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2];
+  const pSize = 256;
+  const rawLum = new Float32Array(pSize * pSize);
+  const stride = Math.max(1, Math.floor(size / pSize));
+  for (let y = 0; y < pSize; y++) {
+    const sy = Math.min(size - 1, y * stride);
+    for (let x = 0; x < pSize; x++) {
+      const sx = Math.min(size - 1, x * stride);
+      const o = (sy * size + sx) * 4;
+      rawLum[y * pSize + x] = 0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2];
     }
   }
 
@@ -400,13 +566,11 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
     let g = lut[g0];
     let b = lut[b0];
 
-    // Apply theater camo tint weighted smoothly so dark tracks/crevices stay neutral dark charcoal
     const tintW = smoothstep(34, 82, origLum);
     r = clampByte(r * (1 - tintW + tintW * tr));
     g = clampByte(g * (1 - tintW + tintW * tg));
     b = clampByte(b * (1 - tintW + tintW * tb));
 
-    // Gentle highlight shoulder clamp so no armor face ever blows out to pure white under sun
     const gradedLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     if (gradedLum > 168) {
       const compress = (168 + (gradedLum - 168) * 0.42) / gradedLum;
@@ -420,8 +584,13 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
     data[i + 2] = b;
   }
   cCtx.putImageData(imgData, 0, 0);
+  return { canvas: cCanvas, rawLum };
+}
 
-  // Paired 256x256 Sobel bumpMap & physically-motivated roughnessMap
+function buildSyntheticReliefMaps(rawLum: Float32Array, anisotropy: number): {
+  bumpMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
   const pSize = 256;
   const bCanvas = document.createElement('canvas');
   bCanvas.width = pSize;
@@ -466,7 +635,6 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
       bd[o + 2] = bv;
       bd[o + 3] = 255;
 
-      // Crevices/tracks ~0.92 (235), matte painted armor ~0.68 (173), metallic edge highlights ~0.46 (118)
       const rv = c < 42 ? 235 : clampByte(184 - smoothstep(45, 160, c) * 20 - edge * 48);
       rd[o] = rv;
       rd[o + 1] = rv;
@@ -477,54 +645,302 @@ function buildVehiclePbrMaps(img: HTMLImageElement, spec: ModelSpec): VehiclePbr
   bCtx.putImageData(bOut, 0, 0);
   rCtx.putImageData(rOut, 0, 0);
 
-  const map = new THREE.CanvasTexture(cCanvas);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.flipY = false;
-  map.anisotropy = 4;
-  map.needsUpdate = true;
-
   const bumpMap = new THREE.CanvasTexture(bCanvas);
   bumpMap.flipY = false;
-  bumpMap.anisotropy = 2;
+  bumpMap.anisotropy = Math.min(4, Math.max(1, anisotropy));
   bumpMap.needsUpdate = true;
 
   const roughnessMap = new THREE.CanvasTexture(rCanvas);
   roughnessMap.flipY = false;
-  roughnessMap.anisotropy = 2;
+  roughnessMap.anisotropy = Math.min(4, Math.max(1, anisotropy));
   roughnessMap.needsUpdate = true;
 
-  return { map, bumpMap, roughnessMap };
+  return { bumpMap, roughnessMap };
+}
+
+function buildMaterialPbrMaps(
+  slots: MaterialTextureSlots | undefined,
+  decodedImages: Map<number, HTMLImageElement>,
+  anisotropy: number,
+  ownedTextures: THREE.Texture[],
+  gradeSpec?: ModelSpec
+): VehiclePbrMaps | null {
+  const baseIdx = slots?.baseColor;
+  const baseImg =
+    baseIdx !== undefined
+      ? decodedImages.get(baseIdx) ?? null
+      : decodedImages.size === 1
+        ? decodedImages.values().next().value ?? null
+        : null;
+
+  const normImg = slots?.normal !== undefined ? decodedImages.get(slots.normal) ?? null : null;
+  const mrImg = slots?.metallicRoughness !== undefined ? decodedImages.get(slots.metallicRoughness) ?? null : null;
+  const occImg = slots?.occlusion !== undefined ? decodedImages.get(slots.occlusion) ?? null : null;
+  const emisImg = slots?.emissive !== undefined ? decodedImages.get(slots.emissive) ?? null : null;
+
+  if (!baseImg && !normImg && !mrImg) return null;
+
+  const hasNativePbr = Boolean(normImg || mrImg);
+  let map: THREE.Texture;
+  let bumpMap: THREE.Texture | undefined;
+  let roughnessMap: THREE.Texture | undefined;
+  let metalnessMap: THREE.Texture | undefined;
+  let normalMap: THREE.Texture | undefined;
+  let aoMap: THREE.Texture | undefined;
+  let emissiveMap: THREE.Texture | undefined;
+
+  if (baseImg && gradeSpec && !hasNativePbr) {
+    // Legacy single-albedo Trellis GLB: apply theater armor grading + synthetic Sobel bump/roughness
+    const { canvas, rawLum } = buildGradedAlbedoCanvas(baseImg, gradeSpec);
+    map = new THREE.CanvasTexture(canvas);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.flipY = false;
+    map.anisotropy = Math.max(1, anisotropy);
+    map.needsUpdate = true;
+    const synth = buildSyntheticReliefMaps(rawLum, anisotropy);
+    bumpMap = synth.bumpMap;
+    roughnessMap = synth.roughnessMap;
+    ownedTextures.push(map, bumpMap, roughnessMap);
+  } else {
+    if (baseImg && gradeSpec) {
+      const { canvas } = buildGradedAlbedoCanvas(baseImg, gradeSpec);
+      map = new THREE.CanvasTexture(canvas);
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.flipY = false;
+      map.anisotropy = Math.max(1, anisotropy);
+      map.needsUpdate = true;
+      ownedTextures.push(map);
+    } else if (baseImg) {
+      map = makeGltfTexture(baseImg, true, anisotropy);
+      ownedTextures.push(map);
+    } else {
+      const fallback = new THREE.DataTexture(new Uint8Array([200, 200, 200, 255]), 1, 1);
+      fallback.colorSpace = THREE.SRGBColorSpace;
+      fallback.needsUpdate = true;
+      map = fallback;
+      ownedTextures.push(map);
+    }
+
+    if (normImg) {
+      normalMap = makeGltfTexture(normImg, false, anisotropy);
+      ownedTextures.push(normalMap);
+    }
+    if (mrImg) {
+      const mrTex = makeGltfTexture(mrImg, false, anisotropy);
+      roughnessMap = mrTex;
+      metalnessMap = mrTex;
+      ownedTextures.push(mrTex);
+    }
+    if (occImg) {
+      aoMap = makeGltfTexture(occImg, false, anisotropy);
+      ownedTextures.push(aoMap);
+    }
+    if (emisImg) {
+      emissiveMap = makeGltfTexture(emisImg, true, anisotropy);
+      ownedTextures.push(emissiveMap);
+    }
+  }
+
+  return {
+    map,
+    bumpMap,
+    normalMap,
+    normalScale: slots?.normalScale ?? 1.0,
+    roughnessMap,
+    metalnessMap,
+    aoMap,
+    aoStrength: slots?.occlusionStrength ?? 1.0,
+    emissiveMap,
+    hasNativePbr,
+  };
+}
+
+function bindDecodedPbrToScene(
+  rawScene: THREE.Group,
+  stripped: StrippedGlbResult | null,
+  decodedImages: Map<number, HTMLImageElement>,
+  anisotropy: number,
+  envMap: THREE.Texture | null,
+  envMapIntensity: number,
+  ownedGeometries: THREE.BufferGeometry[],
+  ownedMaterials: THREE.Material[],
+  ownedTextures: THREE.Texture[],
+  opts: {
+    gradeSpec?: ModelSpec;
+    fallbackSpec?: ModelSpec;
+    defaultRoughness?: number;
+    defaultMetalness?: number;
+    disableFrustumCulled?: boolean;
+  } = {}
+): void {
+  const seenGeo = new Set<THREE.BufferGeometry>();
+  const seenMat = new Set<THREE.Material>();
+  const builtPerMatIdx = new Map<number, VehiclePbrMaps | null>();
+  let fallbackMatIdx = 0;
+
+  rawScene.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    obj.castShadow = true;
+    obj.receiveShadow = true;
+    if (opts.disableFrustumCulled) {
+      obj.frustumCulled = false;
+    }
+
+    if (obj.geometry && !seenGeo.has(obj.geometry)) {
+      seenGeo.add(obj.geometry);
+      if (!obj.geometry.attributes.normal) {
+        obj.geometry.computeVertexNormals();
+      }
+      ownedGeometries.push(obj.geometry);
+    }
+
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of mats) {
+      if (!m || seenMat.has(m)) continue;
+      seenMat.add(m);
+      ownedMaterials.push(m);
+
+      if (!(m instanceof THREE.MeshStandardMaterial)) continue;
+
+      const taggedIdx = typeof m.userData?.__scarplineMatIdx === 'number' ? m.userData.__scarplineMatIdx : fallbackMatIdx++;
+      let pbr = builtPerMatIdx.get(taggedIdx);
+      if (pbr === undefined) {
+        const slots = stripped?.materialSlots.get(taggedIdx) ?? stripped?.materialSlots.get(0);
+        pbr = buildMaterialPbrMaps(slots, decodedImages, anisotropy, ownedTextures, opts.gradeSpec);
+        if (!pbr && opts.fallbackSpec) {
+          pbr = createFallbackArmorMaps(opts.fallbackSpec, anisotropy);
+          ownedTextures.push(pbr.map);
+          if (pbr.bumpMap) ownedTextures.push(pbr.bumpMap);
+          if (pbr.roughnessMap) ownedTextures.push(pbr.roughnessMap);
+        }
+        builtPerMatIdx.set(taggedIdx, pbr);
+      }
+
+      const slots = stripped?.materialSlots.get(taggedIdx) ?? stripped?.materialSlots.get(0);
+      m.flatShading = false;
+      m.envMap = envMap;
+      m.envMapIntensity = envMapIntensity;
+
+      if (pbr) {
+        m.color.setHex(0xffffff);
+        m.map = pbr.map;
+        if (pbr.normalMap) {
+          m.normalMap = pbr.normalMap;
+          const ns = pbr.normalScale ?? 1.0;
+          m.normalScale.set(ns, ns);
+          m.bumpMap = null;
+        } else if (pbr.bumpMap) {
+          m.bumpMap = pbr.bumpMap;
+          m.bumpScale = 0.045;
+        }
+        if (pbr.roughnessMap) {
+          m.roughnessMap = pbr.roughnessMap;
+          m.roughness = pbr.hasNativePbr ? (slots?.roughnessFactor ?? 1.0) : (opts.defaultRoughness ?? 0.86);
+        } else {
+          m.roughness = slots?.roughnessFactor ?? opts.defaultRoughness ?? 0.84;
+        }
+        if (pbr.metalnessMap) {
+          m.metalnessMap = pbr.metalnessMap;
+          m.metalness = slots?.metallicFactor ?? 1.0;
+        } else {
+          m.metalness = slots?.metallicFactor ?? opts.defaultMetalness ?? 0.22;
+        }
+        if (pbr.aoMap) {
+          m.aoMap = pbr.aoMap;
+          m.aoMapIntensity = pbr.aoStrength ?? 1.0;
+        }
+        if (pbr.emissiveMap) {
+          m.emissiveMap = pbr.emissiveMap;
+          if (m.emissive.getHex() === 0) m.emissive.setHex(0xffffff);
+        }
+      }
+      m.needsUpdate = true;
+    }
+  });
+}
+
+function updateTexturesAnisotropy(textures: THREE.Texture[], anisotropy: number): void {
+  const clamped = Math.max(1, Math.floor(anisotropy));
+  for (const t of textures) {
+    if (t.anisotropy !== clamped) {
+      t.anisotropy = clamped;
+      t.needsUpdate = true;
+    }
+  }
+}
+
+interface SharedVehicleCache {
+  loader: GLTFLoader;
+  templatesByKey: Map<string, THREE.Group>;
+  inFlightByKey: Map<string, Promise<void>>;
+  ownedTextures: THREE.Texture[];
+  ownedGeometries: THREE.BufferGeometry[];
+  ownedMaterials: THREE.Material[];
+  envMap: THREE.Texture | null;
+  maxAnisotropy: number;
+  loadedCount: number;
+  texturedCount: number;
+  loadedVersion: number;
+  refCount: number;
+}
+
+let sharedVehicleCache: SharedVehicleCache | null = null;
+
+function acquireSharedVehicleCache(): SharedVehicleCache {
+  if (!sharedVehicleCache) {
+    sharedVehicleCache = {
+      loader: createConfiguredGltfLoader(),
+      templatesByKey: new Map<string, THREE.Group>(),
+      inFlightByKey: new Map<string, Promise<void>>(),
+      ownedTextures: [],
+      ownedGeometries: [],
+      ownedMaterials: [],
+      envMap: null,
+      maxAnisotropy: 4,
+      loadedCount: 0,
+      texturedCount: 0,
+      loadedVersion: 0,
+      refCount: 0,
+    };
+  }
+  sharedVehicleCache.refCount++;
+  return sharedVehicleCache;
+}
+
+function releaseSharedVehicleCache(cache: SharedVehicleCache): void {
+  cache.refCount = Math.max(0, cache.refCount - 1);
+  if (cache.refCount === 0 && sharedVehicleCache === cache) {
+    for (const g of cache.ownedGeometries) g.dispose();
+    for (const m of cache.ownedMaterials) m.dispose();
+    for (const t of cache.ownedTextures) t.dispose();
+    cache.ownedGeometries.length = 0;
+    cache.ownedMaterials.length = 0;
+    cache.ownedTextures.length = 0;
+    cache.templatesByKey.clear();
+    cache.inFlightByKey.clear();
+    sharedVehicleCache = null;
+  }
 }
 
 /**
- * Loads, normalizes, and caches textured 3D GLB vehicle models using
- * `loadBinaryAsset(url)` + zero-`blob:` image extraction + `GLTFLoader.parse()`
- * so HTTP, Safari `file://`, and strict CSP iframes (Google Drive preview) all render
- * full PBR-graded vehicle textures with zero white fallback models.
+ * Loads, normalizes, and caches textured 3D GLB vehicle models using a ref-counted
+ * shared module cache so multiple consumers (`UnitRenderer`, `TerrainMeshManager`)
+ * fetch, parse, and grade each of the 6 vehicle GLBs exactly once.
  */
 export class ModelLibrary {
-  private readonly loader = new GLTFLoader();
-  private readonly templatesByUrl = new Map<string, THREE.Group>();
-  private readonly loadingUrls = new Set<string>();
-  private readonly ownedTextures: THREE.Texture[] = [];
-  private readonly ownedGeometries: THREE.BufferGeometry[] = [];
-  private readonly ownedMaterials: THREE.Material[] = [];
-  private envMap: THREE.Texture | null = null;
-
-  private loadedCount = 0;
-  private texturedCount = 0;
-  private loadedVersion = 0;
+  private readonly cache: SharedVehicleCache;
   private disposed = false;
 
   constructor(autoStart = true) {
+    this.cache = acquireSharedVehicleCache();
     if (autoStart) {
-      this.preloadAll();
+      void this.preloadAll();
     }
   }
 
   public setEnvMap(tex: THREE.Texture | null): void {
-    this.envMap = tex;
-    for (const m of this.ownedMaterials) {
+    this.cache.envMap = tex;
+    for (const m of this.cache.ownedMaterials) {
       if (m instanceof THREE.MeshStandardMaterial) {
         m.envMap = tex;
         m.envMapIntensity = 1.05;
@@ -533,73 +949,75 @@ export class ModelLibrary {
     }
   }
 
-  public preloadAll(): void {
-    for (const kind of UNIQUE_KINDS) {
-      this.ensureLoaded(kind);
-    }
+  public setMaxAnisotropy(n: number): void {
+    this.cache.maxAnisotropy = Math.max(1, Math.floor(n));
+    updateTexturesAnisotropy(this.cache.ownedTextures, this.cache.maxAnisotropy);
+  }
+
+  public async preloadAll(): Promise<void> {
+    await Promise.all(UNIQUE_KINDS.map((kind) => this.loadKind(kind)));
   }
 
   public ensureLoaded(kind: VehicleUnitKind): void {
-    const spec = MODEL_SPECS[kind];
-    if (!spec || this.disposed) return;
-    if (this.templatesByUrl.has(spec.url) || this.loadingUrls.has(spec.url)) return;
-
-    this.loadingUrls.add(spec.url);
-    void this.loadOne(kind, spec);
+    void this.loadKind(kind);
   }
 
-  private async loadOne(kind: VehicleUnitKind, spec: ModelSpec): Promise<void> {
-    try {
-      const arrayBuffer = await loadBinaryAsset(spec.url);
-      if (this.disposed) return;
+  private async loadKind(kind: VehicleUnitKind): Promise<void> {
+    const spec = MODEL_SPECS[kind];
+    if (!spec || this.disposed) return;
+    const cacheKey = spec.customKey;
+    if (this.cache.templatesByKey.has(cacheKey)) return;
 
-      const stripped = extractAndStripGlbImages(arrayBuffer);
-      const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
+    const existingPromise = this.cache.inFlightByKey.get(cacheKey);
+    if (existingPromise) {
+      await existingPromise;
+      return;
+    }
 
-      // Decode embedded images purely via data: URI + new Image() (never blob:/fetch!)
-      const decodedImages = new Map<number, HTMLImageElement>();
-      if (stripped) {
-        for (let i = 0; i < stripped.images.length; i++) {
-          const im = stripped.images[i];
-          if (im.bytes.length < 16) continue;
-          try {
-            const htmlImg = await decodeImageFromBytes(im.bytes, im.mimeType);
-            if (this.disposed) return;
-            decodedImages.set(i, htmlImg);
-          } catch (imgErr) {
-            console.warn(`[ModelLibrary] Embedded texture decode failed for ${kind} image[${i}]:`, imgErr);
+    const job = (async () => {
+      try {
+        const customMap = await loadCustomAssetManifest();
+        const customUrl = customMap[spec.customKey];
+        const urlToLoad = customUrl || spec.url;
+
+        let arrayBuffer: ArrayBuffer;
+        try {
+          arrayBuffer = await loadBinaryAsset(urlToLoad);
+        } catch {
+          if (customUrl) {
+            arrayBuffer = await loadBinaryAsset(spec.url);
+          } else {
+            throw new Error(`Failed to fetch ${spec.url}`);
           }
         }
+        if (this.cache.refCount <= 0) return;
+
+        const stripped = extractAndStripGlbImages(arrayBuffer);
+        const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
+        const decodedImages = await decodeAllExtractedImages(stripped, kind);
+        if (this.cache.refCount <= 0) return;
+
+        const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+          this.cache.loader.parse(parseBuf, '', (res) => resolve(res), (err) => reject(err));
+        });
+        if (this.cache.refCount <= 0) return;
+
+        const normalized = this.normalizeScene(gltf.scene, spec, stripped, decodedImages);
+        this.cache.templatesByKey.set(cacheKey, normalized);
+        this.cache.loadedCount++;
+        if (this.isTemplateTextured(normalized)) {
+          this.cache.texturedCount++;
+        }
+        this.cache.loadedVersion++;
+      } catch (err) {
+        console.warn(`[ModelLibrary] Failed to load GLB for ${kind}, keeping procedural fallback:`, err);
+      } finally {
+        this.cache.inFlightByKey.delete(cacheKey);
       }
+    })();
 
-      const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-        this.loader.parse(
-          parseBuf,
-          '',
-          (res) => resolve(res),
-          (err) => reject(err)
-        );
-      });
-      if (this.disposed) return;
-
-      const primaryImgIdx = stripped?.materialBaseColorImage.get(0) ?? 0;
-      const primaryImg = decodedImages.get(primaryImgIdx) ?? decodedImages.values().next().value ?? null;
-      const pbrMaps = primaryImg ? buildVehiclePbrMaps(primaryImg, spec) : createFallbackArmorMaps(spec);
-
-      this.ownedTextures.push(pbrMaps.map, pbrMaps.bumpMap, pbrMaps.roughnessMap);
-
-      const normalized = this.normalizeScene(gltf.scene, spec, pbrMaps);
-      this.templatesByUrl.set(spec.url, normalized);
-      this.loadedCount++;
-      if (this.isTemplateTextured(normalized)) {
-        this.texturedCount++;
-      }
-      this.loadedVersion++;
-    } catch (err) {
-      console.warn(`[ModelLibrary] Failed to load GLB for ${kind}, keeping procedural fallback:`, err);
-    } finally {
-      this.loadingUrls.delete(spec.url);
-    }
+    this.cache.inFlightByKey.set(cacheKey, job);
+    await job;
   }
 
   private isTemplateTextured(tpl: THREE.Group): boolean {
@@ -619,7 +1037,12 @@ export class ModelLibrary {
     return meshCount > 0 && texturedMeshes === meshCount;
   }
 
-  private normalizeScene(rawScene: THREE.Group, spec: ModelSpec, pbrMaps: VehiclePbrMaps): THREE.Group {
+  private normalizeScene(
+    rawScene: THREE.Group,
+    spec: ModelSpec,
+    stripped: StrippedGlbResult | null,
+    decodedImages: Map<number, HTMLImageElement>
+  ): THREE.Group {
     const pivot = new THREE.Group();
     const inner = new THREE.Group();
     rawScene.rotation.y = spec.rotY;
@@ -636,43 +1059,23 @@ export class ModelLibrary {
     inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
     pivot.add(inner);
 
-    const seenGeo = new Set<THREE.BufferGeometry>();
-    const seenMat = new Set<THREE.Material>();
-
-    rawScene.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh)) return;
-      obj.castShadow = true;
-      obj.receiveShadow = true;
-
-      if (obj.geometry && !seenGeo.has(obj.geometry)) {
-        seenGeo.add(obj.geometry);
-        if (!obj.geometry.attributes.normal) {
-          obj.geometry.computeVertexNormals();
-        }
-        this.ownedGeometries.push(obj.geometry);
+    bindDecodedPbrToScene(
+      rawScene,
+      stripped,
+      decodedImages,
+      this.cache.maxAnisotropy,
+      this.cache.envMap,
+      1.05,
+      this.cache.ownedGeometries,
+      this.cache.ownedMaterials,
+      this.cache.ownedTextures,
+      {
+        gradeSpec: spec,
+        fallbackSpec: spec,
+        defaultRoughness: 0.86,
+        defaultMetalness: 0.24,
       }
-
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of mats) {
-        if (!m || seenMat.has(m)) continue;
-        seenMat.add(m);
-        this.ownedMaterials.push(m);
-
-        if (m instanceof THREE.MeshStandardMaterial) {
-          m.flatShading = false;
-          m.color.setHex(0xffffff);
-          m.map = pbrMaps.map;
-          m.bumpMap = pbrMaps.bumpMap;
-          m.bumpScale = 0.045;
-          m.roughnessMap = pbrMaps.roughnessMap;
-          m.roughness = 0.86;
-          m.metalness = 0.24;
-          m.envMap = this.envMap;
-          m.envMapIntensity = 1.05;
-          m.needsUpdate = true;
-        }
-      }
-    });
+    );
 
     pivot.updateMatrixWorld(true);
     return pivot;
@@ -682,7 +1085,7 @@ export class ModelLibrary {
   public getModel(kind: VehicleUnitKind): THREE.Group | null {
     const spec = MODEL_SPECS[kind];
     if (!spec) return null;
-    const tpl = this.templatesByUrl.get(spec.url);
+    const tpl = this.cache.templatesByKey.get(spec.customKey);
     if (!tpl) {
       this.ensureLoaded(kind);
       return null;
@@ -691,15 +1094,15 @@ export class ModelLibrary {
   }
 
   public getLoadedCount(): number {
-    return this.loadedCount;
+    return this.cache.loadedCount;
   }
 
   public getTexturedModelsCount(): number {
-    return this.texturedCount;
+    return this.cache.texturedCount;
   }
 
   public getLoadedVersion(): number {
-    return this.loadedVersion;
+    return this.cache.loadedVersion;
   }
 
   public getTotalCount(): number {
@@ -707,28 +1110,25 @@ export class ModelLibrary {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    for (const g of this.ownedGeometries) g.dispose();
-    for (const m of this.ownedMaterials) m.dispose();
-    for (const t of this.ownedTextures) t.dispose();
-    this.ownedGeometries.length = 0;
-    this.ownedMaterials.length = 0;
-    this.ownedTextures.length = 0;
-    this.templatesByUrl.clear();
+    releaseSharedVehicleCache(this.cache);
   }
 }
 
 const PROP_SPECS: Record<PropModelKind, ModelSpec> = {
   WRECKED_CAR: {
     url: PROP_MODEL_ASSETS.WRECKED_CAR,
+    customKey: 'wrecked_car',
     lengthM: 4.35,
     rotY: 0,
     targetP75: 88,
-    tintRgb: [0.84, 0.76, 0.70],
+    tintRgb: [0.84, 0.76, 0.7],
     fallbackHex: 0x5d6e75,
   },
   FIELD_GENERATOR: {
     url: PROP_MODEL_ASSETS.FIELD_GENERATOR,
+    customKey: 'field_generator',
     lengthM: 2.55,
     rotY: 0,
     targetP75: 84,
@@ -737,6 +1137,7 @@ const PROP_SPECS: Record<PropModelKind, ModelSpec> = {
   },
   FARM_TRACTOR: {
     url: PROP_MODEL_ASSETS.FARM_TRACTOR,
+    customKey: 'farm_tractor',
     lengthM: 4.1,
     rotY: 0,
     targetP75: 90,
@@ -748,17 +1149,18 @@ const PROP_SPECS: Record<PropModelKind, ModelSpec> = {
 const PROP_KINDS: PropModelKind[] = ['WRECKED_CAR', 'FIELD_GENERATOR', 'FARM_TRACTOR'];
 
 /**
- * Zero-`blob:` loader for low-poly battlefield prop GLBs (wrecked car, field generator, farm tractor).
- * Keeps vehicle ModelLibrary counts unchanged (6/6) while exposing independent prop counts.
+ * Zero-`blob:` full-PBR loader for battlefield prop GLBs (wrecked car, field generator, farm tractor),
+ * preserving native Tripo P2 baked `normalMap` and `metallicRoughnessMap` channels.
  */
 export class PropModelLibrary {
-  private readonly loader = new GLTFLoader();
+  private readonly loader = createConfiguredGltfLoader();
   private readonly templatesByKind = new Map<PropModelKind, THREE.Group>();
   private readonly loadingKinds = new Set<PropModelKind>();
   private readonly ownedTextures: THREE.Texture[] = [];
   private readonly ownedGeometries: THREE.BufferGeometry[] = [];
   private readonly ownedMaterials: THREE.Material[] = [];
   private envMap: THREE.Texture | null = null;
+  private maxAnisotropy = 4;
 
   private loadedCount = 0;
   private texturedCount = 0;
@@ -778,10 +1180,15 @@ export class PropModelLibrary {
     for (const m of this.ownedMaterials) {
       if (m instanceof THREE.MeshStandardMaterial) {
         m.envMap = tex;
-        m.envMapIntensity = 0.85;
+        m.envMapIntensity = 0.9;
         m.needsUpdate = true;
       }
     }
+  }
+
+  public setMaxAnisotropy(n: number): void {
+    this.maxAnisotropy = Math.max(1, Math.floor(n));
+    updateTexturesAnisotropy(this.ownedTextures, this.maxAnisotropy);
   }
 
   public ensureLoaded(kind: PropModelKind): void {
@@ -794,41 +1201,36 @@ export class PropModelLibrary {
 
   private async loadOne(kind: PropModelKind, spec: ModelSpec): Promise<void> {
     try {
-      const arrayBuffer = await loadBinaryAsset(spec.url);
+      const customMap = await loadCustomAssetManifest();
+      const customUrl = customMap[spec.customKey];
+      const urlToLoad = customUrl || spec.url;
+
+      let arrayBuffer: ArrayBuffer;
+      try {
+        arrayBuffer = await loadBinaryAsset(urlToLoad);
+      } catch {
+        if (customUrl) {
+          arrayBuffer = await loadBinaryAsset(spec.url);
+        } else {
+          throw new Error(`Failed to fetch ${spec.url}`);
+        }
+      }
       if (this.disposed) return;
 
       const stripped = extractAndStripGlbImages(arrayBuffer);
       const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
-
-      const decodedImages = new Map<number, HTMLImageElement>();
-      if (stripped) {
-        const wanted = stripped.materialBaseColorImage.get(0) ?? 0;
-        const im = stripped.images[wanted];
-        if (im && im.bytes.length >= 16) {
-          try {
-            const htmlImg = await decodeImageFromBytes(im.bytes, im.mimeType);
-            if (this.disposed) return;
-            decodedImages.set(wanted, htmlImg);
-          } catch (imgErr) {
-            console.warn(`[PropModelLibrary] Embedded texture decode failed for ${kind}:`, imgErr);
-          }
-        }
-      }
+      const decodedImages = await decodeAllExtractedImages(stripped, kind);
+      if (this.disposed) return;
 
       const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
         this.loader.parse(parseBuf, '', (res) => resolve(res), (err) => reject(err));
       });
       if (this.disposed) return;
 
-      const primaryImgIdx = stripped?.materialBaseColorImage.get(0) ?? 0;
-      const primaryImg = decodedImages.get(primaryImgIdx) ?? null;
-      const pbrMaps = primaryImg ? buildVehiclePbrMaps(primaryImg, spec) : createFallbackArmorMaps(spec);
-      this.ownedTextures.push(pbrMaps.map, pbrMaps.bumpMap, pbrMaps.roughnessMap);
-
-      const pivot = this.normalizeScene(gltf.scene, spec, pbrMaps);
+      const pivot = this.normalizeScene(gltf.scene, spec, stripped, decodedImages);
       this.templatesByKind.set(kind, pivot);
       this.loadedCount++;
-      if (primaryImg !== null) {
+      if (decodedImages.size > 0) {
         this.texturedCount++;
       }
       this.loadedVersion++;
@@ -839,7 +1241,12 @@ export class PropModelLibrary {
     }
   }
 
-  private normalizeScene(rawScene: THREE.Group, spec: ModelSpec, pbrMaps: VehiclePbrMaps): THREE.Group {
+  private normalizeScene(
+    rawScene: THREE.Group,
+    spec: ModelSpec,
+    stripped: StrippedGlbResult | null,
+    decodedImages: Map<number, HTMLImageElement>
+  ): THREE.Group {
     const pivot = new THREE.Group();
     const inner = new THREE.Group();
     rawScene.rotation.y = spec.rotY;
@@ -856,42 +1263,23 @@ export class PropModelLibrary {
     inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
     pivot.add(inner);
 
-    const seenGeo = new Set<THREE.BufferGeometry>();
-    const seenMat = new Set<THREE.Material>();
-
-    rawScene.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh)) return;
-      obj.castShadow = true;
-      obj.receiveShadow = true;
-
-      if (obj.geometry && !seenGeo.has(obj.geometry)) {
-        seenGeo.add(obj.geometry);
-        if (!obj.geometry.attributes.normal) {
-          obj.geometry.computeVertexNormals();
-        }
-        this.ownedGeometries.push(obj.geometry);
+    bindDecodedPbrToScene(
+      rawScene,
+      stripped,
+      decodedImages,
+      this.maxAnisotropy,
+      this.envMap,
+      0.9,
+      this.ownedGeometries,
+      this.ownedMaterials,
+      this.ownedTextures,
+      {
+        gradeSpec: spec,
+        fallbackSpec: spec,
+        defaultRoughness: 0.88,
+        defaultMetalness: 0.22,
       }
-
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of mats) {
-        if (!m || seenMat.has(m)) continue;
-        seenMat.add(m);
-        this.ownedMaterials.push(m);
-        if (m instanceof THREE.MeshStandardMaterial) {
-          m.flatShading = false;
-          m.color.setHex(0xffffff);
-          m.map = pbrMaps.map;
-          m.bumpMap = pbrMaps.bumpMap;
-          m.bumpScale = 0.04;
-          m.roughnessMap = pbrMaps.roughnessMap;
-          m.roughness = 0.88;
-          m.metalness = 0.22;
-          m.envMap = this.envMap;
-          m.envMapIntensity = 0.85;
-          m.needsUpdate = true;
-        }
-      }
-    });
+    );
 
     pivot.updateMatrixWorld(true);
     return pivot;
@@ -934,3 +1322,386 @@ export class PropModelLibrary {
   }
 }
 
+interface BaseBuildingSpec {
+  url: string;
+  customKey: string;
+  /** Target horizontal XZ footprint (meters) — normalizes by max(size.x, size.z) so tall roof masts don't shrink the base! */
+  footprintM: number;
+  rotY: number;
+}
+
+const BASE_BUILDING_SPECS: Record<BuildingKind, BaseBuildingSpec> = {
+  HQ: {
+    url: BASE_BUILDING_MODEL_ASSETS.HQ,
+    customKey: 'hq',
+    footprintM: 12.2,
+    rotY: Math.PI * 0.25,
+  },
+  FACTORY: {
+    url: BASE_BUILDING_MODEL_ASSETS.FACTORY,
+    customKey: 'factory',
+    footprintM: 11.4,
+    rotY: 0,
+  },
+  BARRACKS: {
+    url: BASE_BUILDING_MODEL_ASSETS.BARRACKS,
+    customKey: 'barracks',
+    footprintM: 9.2,
+    rotY: 0,
+  },
+  RESEARCH: {
+    url: BASE_BUILDING_MODEL_ASSETS.RESEARCH,
+    customKey: 'research',
+    footprintM: 7.4,
+    rotY: Math.PI * 0.25,
+  },
+  MEDIC_TENT: {
+    url: BASE_BUILDING_MODEL_ASSETS.MEDIC_TENT,
+    customKey: 'medic_tent',
+    footprintM: 8.2,
+    rotY: -Math.PI * 0.3,
+  },
+  FOB: {
+    url: BASE_BUILDING_MODEL_ASSETS.FOB,
+    customKey: 'fob',
+    footprintM: 10.6,
+    rotY: 0,
+  },
+};
+
+const BASE_BUILDING_KINDS: BuildingKind[] = ['HQ', 'FACTORY', 'BARRACKS', 'RESEARCH', 'MEDIC_TENT', 'FOB'];
+
+/**
+ * Loads, normalizes (by XZ footprint, grounded at minY = 0), and caches the 6 hero base-building
+ * PBR `.glb` models (`HQ`, `FACTORY`, `BARRACKS`, `RESEARCH`, `MEDIC_TENT`, `FOB`) with full
+ * multi-slot PBR maps and `/custom-assets/manifest.json` drop-in override support.
+ */
+export class BaseBuildingModelLibrary {
+  private readonly loader = createConfiguredGltfLoader();
+  private readonly templates = new Map<BuildingKind, THREE.Group>();
+  private readonly loadingKinds = new Set<BuildingKind>();
+  private readonly ownedTextures: THREE.Texture[] = [];
+  private readonly ownedGeometries: THREE.BufferGeometry[] = [];
+  private readonly ownedMaterials: THREE.Material[] = [];
+  private envMap: THREE.Texture | null = null;
+  private maxAnisotropy = 4;
+
+  private loadedCount = 0;
+  private loadedVersion = 0;
+  private disposed = false;
+
+  constructor(autoStart = true) {
+    if (autoStart) {
+      void this.preloadAll();
+    }
+  }
+
+  public setEnvMap(tex: THREE.Texture | null): void {
+    this.envMap = tex;
+    for (const m of this.ownedMaterials) {
+      if (m instanceof THREE.MeshStandardMaterial) {
+        m.envMap = tex;
+        m.envMapIntensity = 0.85;
+        m.needsUpdate = true;
+      }
+    }
+  }
+
+  public setMaxAnisotropy(n: number): void {
+    this.maxAnisotropy = Math.max(1, Math.floor(n));
+    updateTexturesAnisotropy(this.ownedTextures, this.maxAnisotropy);
+  }
+
+  public async preloadAll(): Promise<void> {
+    await Promise.all(BASE_BUILDING_KINDS.map((kind) => this.loadOne(kind)));
+  }
+
+  private async loadOne(kind: BuildingKind): Promise<void> {
+    if (this.disposed || this.templates.has(kind) || this.loadingKinds.has(kind)) return;
+    const spec = BASE_BUILDING_SPECS[kind];
+    if (!spec) return;
+    this.loadingKinds.add(kind);
+    try {
+      const customMap = await loadCustomAssetManifest();
+      const customUrl = customMap[spec.customKey];
+      const urlToLoad = customUrl || spec.url;
+
+      let arrayBuffer: ArrayBuffer;
+      try {
+        arrayBuffer = await loadBinaryAsset(urlToLoad);
+      } catch {
+        if (customUrl) {
+          arrayBuffer = await loadBinaryAsset(spec.url);
+        } else {
+          throw new Error(`Failed to fetch ${spec.url}`);
+        }
+      }
+      if (this.disposed) return;
+
+      const stripped = extractAndStripGlbImages(arrayBuffer);
+      const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
+      const decodedImages = await decodeAllExtractedImages(stripped, `base:${kind}`);
+      if (this.disposed) return;
+
+      const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+        this.loader.parse(parseBuf, '', (res) => resolve(res), (err) => reject(err));
+      });
+      if (this.disposed) return;
+
+      const pivot = new THREE.Group();
+      const inner = new THREE.Group();
+      gltf.scene.rotation.y = spec.rotY;
+      inner.add(gltf.scene);
+      inner.updateMatrixWorld(true);
+
+      // Normalize strictly by XZ footprint so tall mast/radar structures (e.g. research.glb) stay full-sized
+      const box = new THREE.Box3().setFromObject(inner);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const xzSpan = Math.max(size.x, size.z, 0.001);
+      const scale = spec.footprintM / xzSpan;
+
+      inner.scale.setScalar(scale);
+      inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+      pivot.add(inner);
+
+      bindDecodedPbrToScene(
+        gltf.scene,
+        stripped,
+        decodedImages,
+        this.maxAnisotropy,
+        this.envMap,
+        0.85,
+        this.ownedGeometries,
+        this.ownedMaterials,
+        this.ownedTextures,
+        {
+          defaultRoughness: 0.85,
+          defaultMetalness: 0.18,
+        }
+      );
+
+      pivot.updateMatrixWorld(true);
+      pivot.userData.normalizedSize = new THREE.Vector3(size.x * scale, size.y * scale, size.z * scale);
+      this.templates.set(kind, pivot);
+      this.loadedCount++;
+      this.loadedVersion++;
+    } catch (err) {
+      console.warn(`[BaseBuildingModelLibrary] Failed to load base GLB for ${kind}:`, err);
+    } finally {
+      this.loadingKinds.delete(kind);
+    }
+  }
+
+  public cloneBuilding(kind: BuildingKind): THREE.Group | null {
+    const tpl = this.templates.get(kind);
+    if (!tpl) {
+      void this.loadOne(kind);
+      return null;
+    }
+    const clone = tpl.clone(true);
+    if (tpl.userData.normalizedSize instanceof THREE.Vector3) {
+      clone.userData.normalizedSize = tpl.userData.normalizedSize.clone();
+    }
+    return clone;
+  }
+
+  public getLoadedCount(): number {
+    return this.loadedCount;
+  }
+
+  public getLoadedVersion(): number {
+    return this.loadedVersion;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    for (const g of this.ownedGeometries) g.dispose();
+    for (const m of this.ownedMaterials) m.dispose();
+    for (const t of this.ownedTextures) t.dispose();
+    this.ownedGeometries.length = 0;
+    this.ownedMaterials.length = 0;
+    this.ownedTextures.length = 0;
+    this.templates.clear();
+  }
+}
+
+const SOLDIER_CUSTOM_KEYS: Record<Faction, string> = {
+  WEST: 'soldier_west',
+  EAST: 'soldier_east',
+};
+
+const SOLDIER_FACTIONS: Faction[] = ['WEST', 'EAST'];
+
+/**
+ * Loads and caches rigged skeletal humanoid faction soldiers (`soldier_west.glb`, `soldier_east.glb`)
+ * preserving `SkinnedMesh`, `Skeleton`, Mixamo bones, all 8 named `AnimationClip`s, and full native
+ * PBR textures (`baseColor`, `normal`, `metallicRoughness`), with zero-`blob:` CSP compatibility
+ * and `/custom-assets/manifest.json` drop-in override support.
+ */
+export class SoldierModelLibrary {
+  private readonly loader = createConfiguredGltfLoader();
+  private readonly assets = new Map<Faction, RiggedSoldierAsset>();
+  private readonly loadingFactions = new Set<Faction>();
+  private readonly ownedTextures: THREE.Texture[] = [];
+  private readonly ownedGeometries: THREE.BufferGeometry[] = [];
+  private readonly ownedMaterials: THREE.Material[] = [];
+  private envMap: THREE.Texture | null = null;
+  private maxAnisotropy = 4;
+
+  private loadedCount = 0;
+  private loadedVersion = 0;
+  private disposed = false;
+
+  constructor(autoStart = true) {
+    if (autoStart) {
+      void this.preloadAll();
+    }
+  }
+
+  public setEnvMap(tex: THREE.Texture | null): void {
+    this.envMap = tex;
+    for (const m of this.ownedMaterials) {
+      if (m instanceof THREE.MeshStandardMaterial) {
+        m.envMap = tex;
+        m.envMapIntensity = 0.9;
+        m.needsUpdate = true;
+      }
+    }
+  }
+
+  public setMaxAnisotropy(n: number): void {
+    this.maxAnisotropy = Math.max(1, Math.floor(n));
+    updateTexturesAnisotropy(this.ownedTextures, this.maxAnisotropy);
+  }
+
+  public async preloadAll(): Promise<void> {
+    await Promise.all(SOLDIER_FACTIONS.map((faction) => this.loadOne(faction)));
+  }
+
+  private computeBindBounds(root: THREE.Group): { bindMinY: number; heightM: number } {
+    root.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    const meshBox = new THREE.Box3();
+
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+      obj.geometry.computeBoundingBox();
+      if (!obj.geometry.boundingBox) return;
+      meshBox.copy(obj.geometry.boundingBox);
+      meshBox.applyMatrix4(obj.matrixWorld);
+      if (Number.isFinite(meshBox.min.y) && Number.isFinite(meshBox.max.y)) {
+        box.union(meshBox);
+      }
+    });
+
+    if (box.isEmpty() || !Number.isFinite(box.min.y) || !Number.isFinite(box.max.y)) {
+      return { bindMinY: 0, heightM: 1.8 };
+    }
+    const heightM = Math.max(0.1, box.max.y - box.min.y);
+    return { bindMinY: box.min.y, heightM };
+  }
+
+  private async loadOne(faction: Faction): Promise<void> {
+    if (this.disposed || this.assets.has(faction) || this.loadingFactions.has(faction)) return;
+    this.loadingFactions.add(faction);
+    const defaultUrl = SOLDIER_MODEL_ASSETS[faction];
+    const customKey = SOLDIER_CUSTOM_KEYS[faction];
+
+    try {
+      const customMap = await loadCustomAssetManifest();
+      const customUrl = customMap[customKey];
+      const urlToLoad = customUrl || defaultUrl;
+
+      let arrayBuffer: ArrayBuffer;
+      try {
+        arrayBuffer = await loadBinaryAsset(urlToLoad);
+      } catch {
+        if (customUrl) {
+          arrayBuffer = await loadBinaryAsset(defaultUrl);
+        } else {
+          throw new Error(`Failed to fetch ${defaultUrl}`);
+        }
+      }
+      if (this.disposed) return;
+
+      const stripped = extractAndStripGlbImages(arrayBuffer);
+      const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
+      const decodedImages = await decodeAllExtractedImages(stripped, `soldier:${faction}`);
+      if (this.disposed) return;
+
+      const gltf = await new Promise<{ scene: THREE.Group; animations?: THREE.AnimationClip[] }>(
+        (resolve, reject) => {
+          this.loader.parse(parseBuf, '', (res) => resolve(res), (err) => reject(err));
+        }
+      );
+      if (this.disposed) return;
+
+      bindDecodedPbrToScene(
+        gltf.scene,
+        stripped,
+        decodedImages,
+        this.maxAnisotropy,
+        this.envMap,
+        0.9,
+        this.ownedGeometries,
+        this.ownedMaterials,
+        this.ownedTextures,
+        {
+          defaultRoughness: 0.82,
+          defaultMetalness: 0.12,
+          disableFrustumCulled: true,
+        }
+      );
+
+      const { bindMinY, heightM } = this.computeBindBounds(gltf.scene);
+      const clips = new Map<string, THREE.AnimationClip>();
+      for (const clip of gltf.animations ?? []) {
+        if (clip.name) {
+          clips.set(clip.name, clip);
+        }
+      }
+
+      this.assets.set(faction, {
+        scene: gltf.scene,
+        clips,
+        bindMinY,
+        heightM,
+      });
+      this.loadedCount++;
+      this.loadedVersion++;
+    } catch (err) {
+      console.warn(`[SoldierModelLibrary] Failed to load rigged soldier GLB for ${faction}:`, err);
+    } finally {
+      this.loadingFactions.delete(faction);
+    }
+  }
+
+  public getAsset(faction: 'WEST' | 'EAST'): RiggedSoldierAsset | null {
+    const asset = this.assets.get(faction);
+    if (!asset) {
+      void this.loadOne(faction);
+      return null;
+    }
+    return asset;
+  }
+
+  public getLoadedCount(): number {
+    return this.loadedCount;
+  }
+
+  public getLoadedVersion(): number {
+    return this.loadedVersion;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    for (const g of this.ownedGeometries) g.dispose();
+    for (const m of this.ownedMaterials) m.dispose();
+    for (const t of this.ownedTextures) t.dispose();
+    this.ownedGeometries.length = 0;
+    this.ownedMaterials.length = 0;
+    this.ownedTextures.length = 0;
+    this.assets.clear();
+  }
+}

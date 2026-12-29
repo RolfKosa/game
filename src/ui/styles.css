@@ -72,6 +72,296 @@ body {
   outline: none;
 }
 
+.tactical-pins-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  overflow: hidden;
+  contain: layout style;
+}
+
+.tpin {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  will-change: transform;
+  transform-origin: center center;
+}
+
+/* Compact CoH3-style 28px Flag Diamond + Circular SVG Capture Ring */
+.tpin-flag {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-left: -17px;
+  margin-top: -17px;
+  z-index: 4;
+}
+
+.tpin-flag-core {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tpin-flag-ring {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.72));
+}
+
+.tpin-ring-bg {
+  fill: rgba(12, 16, 15, 0.56);
+  stroke: rgba(255, 255, 255, 0.22);
+  stroke-width: 2.5;
+}
+
+.tpin-ring-fill {
+  fill: none;
+  stroke-width: 2.8;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 140ms linear;
+}
+
+.tpin-flag-diamond {
+  width: 19px;
+  height: 19px;
+  transform: rotate(45deg);
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid #e8c547;
+  background: rgba(18, 22, 20, 0.92);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+}
+
+.tpin-flag.west .tpin-flag-diamond {
+  border-color: #6ab0ff;
+  background: rgba(21, 52, 92, 0.94);
+}
+
+.tpin-flag.east .tpin-flag-diamond {
+  border-color: #ff7a6e;
+  background: rgba(94, 24, 22, 0.94);
+}
+
+.tpin-flag.contested .tpin-flag-diamond {
+  box-shadow: 0 0 10px rgba(245, 200, 66, 0.68), 0 2px 6px rgba(0, 0, 0, 0.7);
+}
+
+.tpin-flag-diamond span {
+  transform: rotate(-45deg);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 800;
+  color: #f6f4eb;
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+.tpin-flag-sub {
+  margin-top: 2px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(12, 16, 15, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  color: #edf1e6;
+  white-space: nowrap;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+
+/* Sleek Context-Aware Base Building Tag (hidden in normal close-up view) */
+.tpin-bld {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px 0 0;
+  border-radius: 3px;
+  background: rgba(13, 21, 32, 0.84);
+  border: 1px solid rgba(79, 148, 234, 0.55);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.52);
+  margin-left: -34px;
+  margin-top: -10px;
+  white-space: nowrap;
+  z-index: 2;
+}
+
+.tpin-bld.east {
+  background: rgba(38, 15, 15, 0.84);
+  border-color: rgba(223, 91, 78, 0.55);
+}
+
+.tpin-bld.building {
+  border-color: rgba(242, 201, 76, 0.78);
+}
+
+.tpin-bld.cutoff {
+  border-color: rgba(255, 155, 40, 0.85);
+}
+
+.tpin-bld-bar {
+  width: 3px;
+  height: 100%;
+  border-radius: 2px 0 0 2px;
+  background: var(--accent-west);
+}
+
+.tpin-bld.east .tpin-bld-bar {
+  background: var(--accent-east);
+}
+
+.tpin-bld.building .tpin-bld-bar {
+  background: #f2c94c;
+}
+
+.tpin-bld.cutoff .tpin-bld-bar {
+  background: #ff9b28;
+}
+
+.tpin-bld-name {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #f0f2ea;
+}
+
+.tpin-bld-meta {
+  font-size: 9px;
+  font-weight: 700;
+  color: #f5ce58;
+}
+
+.tpin-bld-prod {
+  font-size: 8.5px;
+  font-weight: 700;
+  color: #7ee29a;
+}
+
+.tpin-bld-warn {
+  font-size: 10px;
+  color: #ff9b28;
+}
+
+/* Compact 20px-Tall Squad Tactical Pill with Micro HP + Suppression Bar */
+.tpin-squad {
+  display: flex;
+  flex-direction: column;
+  height: 20px;
+  min-width: 58px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: rgba(14, 21, 30, 0.84);
+  border: 1px solid rgba(79, 148, 234, 0.52);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.52);
+  margin-left: -32px;
+  margin-top: -10px;
+  z-index: 2;
+}
+
+.tpin-squad.east {
+  background: rgba(34, 15, 15, 0.84);
+  border-color: rgba(223, 91, 78, 0.52);
+}
+
+.tpin-squad.selected {
+  border-color: #d6ea96;
+  box-shadow: 0 0 0 1px rgba(180, 209, 126, 0.45), 0 2px 10px rgba(0, 0, 0, 0.65);
+  z-index: 5;
+}
+
+.tpin-sq-row {
+  display: flex;
+  align-items: center;
+  gap: 3.5px;
+  height: 16px;
+  padding-right: 5px;
+  white-space: nowrap;
+}
+
+.tpin-sq-bar {
+  width: 3px;
+  height: 100%;
+  background: var(--accent-west);
+  flex-shrink: 0;
+}
+
+.tpin-squad.east .tpin-sq-bar {
+  background: var(--accent-east);
+}
+
+.tpin-sq-glyph {
+  font-size: 9px;
+  line-height: 1;
+  color: #cfe0f5;
+  margin-left: 1px;
+}
+
+.tpin-squad.east .tpin-sq-glyph {
+  color: #f7c7c2;
+}
+
+.tpin-sq-name {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #f2f4ec;
+}
+
+.tpin-sq-cnt {
+  font-size: 9px;
+  font-weight: 700;
+  color: #b7c4b0;
+}
+
+.tpin-sq-alert {
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.tpin-sq-alert.downed {
+  color: #ff5a4a;
+}
+
+.tpin-sq-alert.supp {
+  color: #f5a623;
+}
+
+.tpin-sq-alert.contact {
+  color: #ff8a4c;
+}
+
+.tpin-sq-meters {
+  position: relative;
+  height: 3px;
+  width: 100%;
+  background: rgba(0, 0, 0, 0.68);
+  display: flex;
+  flex-direction: column;
+}
+
+.tpin-sq-hp {
+  display: block;
+  height: 2px;
+}
+
+.tpin-sq-supp {
+  display: block;
+  height: 1px;
+  background: #f2a93b;
+}
+
 #selection-box {
   position: fixed;
   z-index: 15;
@@ -1434,11 +1724,11 @@ button.primary:hover:not(:disabled) {
 
 .soldier-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
-  gap: 3px;
+  grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+  gap: 2.5px;
   flex: 1 1 auto;
   min-height: 0;
-  max-height: 76px;
+  max-height: 98px;
   overflow-y: auto;
   padding-right: 2px;
   align-content: start;
@@ -1448,12 +1738,12 @@ button.primary:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 2.5px 5px;
+  padding: 2px 4px;
   border-radius: 4px;
   background: rgba(14, 17, 15, 0.72);
   border: 1px solid rgba(196, 206, 178, 0.14);
   font-size: 9.5px;
-  line-height: 1.2;
+  line-height: 1.18;
 }
 
 .soldier-pill.downed {
@@ -1837,11 +2127,13 @@ button.primary:hover:not(:disabled) {
 .menu-card {
   width: 486px;
   max-width: 100%;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   border-radius: var(--radius-lg);
-  padding: 16px 20px;
+  padding: 14px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   background: rgba(18, 22, 19, 0.88);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
@@ -1911,6 +2203,11 @@ button.primary:hover:not(:disabled) {
 .menu-options {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.menu-options.three {
+  grid-template-columns: repeat(3, 1fr);
   gap: 5px;
 }
 

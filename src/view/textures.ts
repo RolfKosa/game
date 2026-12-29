@@ -1,5 +1,23 @@
 import * as THREE from 'three';
-import { TEXTURE_ASSETS } from '../assets/manifest';
+import { FOLIAGE_ASSETS, TEXTURE_ASSETS } from '../assets/manifest';
+
+let currentMaxAnisotropy = 4;
+const registeredAnisoTextures = new Set<THREE.Texture>();
+
+/**
+ * Updates anisotropy dynamically across all cached terrain, road, architecture, and foliage
+ * textures (e.g. `16` on Apple Silicon AAA, `8` Standard, `2` Kompakt).
+ */
+export function setTextureMaxAnisotropy(n: number): void {
+  const clamped = Math.max(1, Math.min(16, Math.floor(n)));
+  currentMaxAnisotropy = clamped;
+  for (const tex of registeredAnisoTextures) {
+    if (tex.anisotropy !== clamped) {
+      tex.anisotropy = clamped;
+      tex.needsUpdate = true;
+    }
+  }
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -54,9 +72,7 @@ function periodicFbm(u: number, v: number, basePeriod: number, octaves: number, 
 
 function configureTexture(canvas: HTMLCanvasElement, isColor: boolean, repeat = true): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
-  if (isColor) {
-    tex.colorSpace = THREE.SRGBColorSpace;
-  }
+  tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   if (repeat) {
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
@@ -64,8 +80,11 @@ function configureTexture(canvas: HTMLCanvasElement, isColor: boolean, repeat = 
     tex.wrapS = THREE.ClampToEdgeWrapping;
     tex.wrapT = THREE.ClampToEdgeWrapping;
   }
-  tex.anisotropy = 4;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = currentMaxAnisotropy;
   tex.needsUpdate = true;
+  registeredAnisoTextures.add(tex);
   return tex;
 }
 
@@ -82,8 +101,12 @@ interface PhotoUpgradeOpts {
   bumpStrength?: number;
   /** Sobel tangent-space normal map strength multiplier. */
   normalStrength?: number;
-  /** Optional post-draw hook for painting road lane markings, etc. */
+  /** Roughness range [minRoughness, maxRoughness] in 0..1 derived from luminance + micro-edge variation. */
+  roughnessRange?: [number, number];
+  /** Optional post-draw hook for painting road lane markings, grime, etc. */
   postDraw?: (ctx: CanvasRenderingContext2D, size: number) => void;
+  /** Optional post-draw hook on roughness canvas (e.g. damp road wheel ruts / puddles). */
+  postRoughnessDraw?: (ctx: CanvasRenderingContext2D, size: number) => void;
 }
 
 /**
@@ -115,7 +138,7 @@ function writeSobelNormalMap(
     return lum[wy * size + wx];
   };
 
-  const s = strength * 1.6;
+  const s = strength * 1.65;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const tl = idxOf(x - 1, y - 1);
@@ -145,8 +168,7 @@ function writeSobelNormalMap(
 }
 
 /**
- * Generates a tile-seamless Sobel luminance bump map from an ImageData buffer
- * directly into `bumpCanvas` so materials gain crisp real-photo relief.
+ * Generates a tile-seamless Sobel luminance bump map from an ImageData buffer.
  */
 function writeSobelBumpMap(src: Uint8ClampedArray, size: number, bumpCanvas: HTMLCanvasElement, strength: number): void {
   const bCtx = bumpCanvas.getContext('2d');
@@ -183,7 +205,6 @@ function writeSobelBumpMap(src: Uint8ClampedArray, size: number, bumpCanvas: HTM
       const gx = -tl - 2 * l - bl + tr + 2 * r + br;
       const gy = -tl - 2 * t - tr + bl + 2 * b + br;
       const edge = Math.hypot(gx, gy) * strength * 0.14;
-      // Blend base height luminance with Sobel gradient magnitude for crisp PBR-like bump relief
       const bv = clampByte(116 + (c - 128) * 0.52 + (edge - 24) * 0.9);
 
       const o = (y * size + x) * 4;
@@ -197,9 +218,50 @@ function writeSobelBumpMap(src: Uint8ClampedArray, size: number, bumpCanvas: HTM
 }
 
 /**
+ * Generates a physically-motivated roughness map from photo luminance (crevices/pores rougher,
+ * worn stone/tile ridges slightly smoother for realistic HDR IBL micro-glints).
+ */
+function writeDerivedRoughnessMap(
+  src: Uint8ClampedArray,
+  size: number,
+  roughCanvas: HTMLCanvasElement,
+  range: [number, number]
+): void {
+  const rCtx = roughCanvas.getContext('2d');
+  if (!rCtx) return;
+
+  const [rMin, rMax] = range;
+  const out = rCtx.createImageData(size, size);
+  const dst = out.data;
+
+  // Estimate mean luminance for contrast-centered roughness mapping
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < src.length; i += 64) {
+    sum += 0.2126 * src[i] + 0.7152 * src[i + 1] + 0.0722 * src[i + 2];
+    count++;
+  }
+  const mean = Math.max(16, sum / Math.max(1, count));
+
+  for (let i = 0; i < size * size; i++) {
+    const o = i * 4;
+    const lum = 0.2126 * src[o] + 0.7152 * src[o + 1] + 0.0722 * src[o + 2];
+    // Darker recessed pores/mortar -> higher roughness; brighter worn high-spots -> slightly lower roughness
+    const norm = Math.max(0, Math.min(1, 0.5 - ((lum - mean) / Math.max(40, mean * 1.15)) * 0.55));
+    const rv = clampByte((rMin + norm * (rMax - rMin)) * 255);
+    dst[o] = rv;
+    dst[o + 1] = rv;
+    dst[o + 2] = rv;
+    dst[o + 3] = 255;
+  }
+  rCtx.putImageData(out, 0, 0);
+}
+
+/**
  * Loads a photoreal JPG texture via `new Image()` (works identically on `data:`
  * singlefile URIs and HTTP URLs) and upgrades the cached CanvasTexture + paired
- * Sobel bump & normal maps live with zero material recreation.
+ * Sobel normal, bump & roughness maps live at native resolution (up to 1024px)
+ * with zero material recreation.
  */
 function upgradeTextureFromPhoto(
   url: string,
@@ -209,7 +271,9 @@ function upgradeTextureFromPhoto(
   bumpTex: THREE.CanvasTexture | null,
   opts: PhotoUpgradeOpts = {},
   normalCanvas?: HTMLCanvasElement | null,
-  normalTex?: THREE.CanvasTexture | null
+  normalTex?: THREE.CanvasTexture | null,
+  roughCanvas?: HTMLCanvasElement | null,
+  roughTex?: THREE.CanvasTexture | null
 ): void {
   const img = new Image();
   img.onload = () => {
@@ -222,14 +286,21 @@ function upgradeTextureFromPhoto(
       const imgData = cCtx.getImageData(0, 0, size, size);
       const data = imgData.data;
 
-      // Build Sobel luminance bump & normal maps from the raw photoreal image BEFORE lifting albedo
       if (bumpCanvas && bumpTex) {
         writeSobelBumpMap(data, size, bumpCanvas, opts.bumpStrength ?? 1.0);
+        bumpTex.anisotropy = currentMaxAnisotropy;
         bumpTex.needsUpdate = true;
       }
       if (normalCanvas && normalTex) {
-        writeSobelNormalMap(data, size, normalCanvas, opts.normalStrength ?? 1.3);
+        writeSobelNormalMap(data, size, normalCanvas, opts.normalStrength ?? 1.4);
+        normalTex.anisotropy = currentMaxAnisotropy;
         normalTex.needsUpdate = true;
+      }
+      if (roughCanvas && roughTex) {
+        writeDerivedRoughnessMap(data, size, roughCanvas, opts.roughnessRange ?? [0.72, 0.96]);
+        opts.postRoughnessDraw?.(roughCanvas.getContext('2d')!, size);
+        roughTex.anisotropy = currentMaxAnisotropy;
+        roughTex.needsUpdate = true;
       }
 
       if (opts.targetMeanLum !== undefined || (opts.desaturate ?? 0) > 0) {
@@ -244,7 +315,7 @@ function upgradeTextureFromPhoto(
         const target = opts.targetMeanLum ?? meanLum;
         const gamma =
           opts.targetMeanLum !== undefined
-            ? Math.max(0.36, Math.min(1.15, Math.log(target / 255) / Math.log(meanLum / 255)))
+            ? Math.max(0.36, Math.min(1.18, Math.log(target / 255) / Math.log(meanLum / 255)))
             : 1.0;
         const gain =
           opts.targetMeanLum !== undefined
@@ -275,7 +346,7 @@ function upgradeTextureFromPhoto(
 
       opts.postDraw?.(cCtx, size);
       colorTex.colorSpace = THREE.SRGBColorSpace;
-      colorTex.anisotropy = 4;
+      colorTex.anisotropy = currentMaxAnisotropy;
       colorTex.needsUpdate = true;
     } catch {
       // Keep procedural canvas fallback if image manipulation fails
@@ -288,16 +359,27 @@ export interface GroundTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
   normalMap?: THREE.CanvasTexture;
+  roughnessMap?: THREE.CanvasTexture;
 }
 
 export interface RoadTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
 }
 
 export interface BuildingWallTextureSet {
   plasterMap: THREE.CanvasTexture;
+  plasterNormalMap: THREE.CanvasTexture;
+  plasterRoughnessMap: THREE.CanvasTexture;
   brickMap: THREE.CanvasTexture;
+  brickNormalMap: THREE.CanvasTexture;
+  brickRoughnessMap: THREE.CanvasTexture;
+  timberMap: THREE.CanvasTexture;
+  timberNormalMap: THREE.CanvasTexture;
+  timberRoughnessMap: THREE.CanvasTexture;
+  /** Legacy alias pointing to plaster bump/normal maps (never shared with brick!) */
   bumpMap: THREE.CanvasTexture;
   normalMap: THREE.CanvasTexture;
 }
@@ -305,6 +387,8 @@ export interface BuildingWallTextureSet {
 export interface RoofTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
 }
 
 export interface WoodSandbagTextureSet {
@@ -312,8 +396,25 @@ export interface WoodSandbagTextureSet {
   sandbagMap: THREE.CanvasTexture;
 }
 
+export interface WindowAtlasTextureSet {
+  map: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+  emissiveMap: THREE.CanvasTexture;
+}
+
+export interface BotanicalFoliageTextureSet {
+  oak: THREE.Texture;
+  birch: THREE.Texture;
+  spruce: THREE.Texture;
+  grass: THREE.Texture;
+}
+
 let cachedGround: GroundTextureSet | null = null;
 let cachedField: GroundTextureSet | null = null;
+let cachedForest: GroundTextureSet | null = null;
+let cachedGravel: GroundTextureSet | null = null;
+let cachedCobblestone: GroundTextureSet | null = null;
+let cachedConcretePad: GroundTextureSet | null = null;
 let cachedRoad: RoadTextureSet | null = null;
 let cachedWall: BuildingWallTextureSet | null = null;
 let cachedRoof: RoofTextureSet | null = null;
@@ -329,142 +430,20 @@ let cachedShockwave: THREE.CanvasTexture | null = null;
 let cachedCrater: THREE.CanvasTexture | null = null;
 let cachedContactShadow: THREE.CanvasTexture | null = null;
 let cachedWindow: THREE.CanvasTexture | null = null;
+let cachedWindowAtlas: WindowAtlasTextureSet | null = null;
+let cachedBotanicalFoliage: BotanicalFoliageTextureSet | null = null;
 
-/**
- * 512x512 seamless muddy autumn grass / soil / pebble grain.
- * Starts with procedural canvas on frame 0 and upgrades live to fal.ai photoreal ground_grass_mud + Sobel bump.
- */
-export function createGroundTextures(): GroundTextureSet {
-  if (cachedGround) return cachedGround;
-
-  const size = 512;
+function createPhotoBackedPbrSet(
+  url: string,
+  fallbackHex: string,
+  opts: PhotoUpgradeOpts,
+  size = 1024
+): GroundTextureSet {
   const colorCanvas = document.createElement('canvas');
   colorCanvas.width = size;
   colorCanvas.height = size;
   const cCtx = colorCanvas.getContext('2d')!;
-
-  const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = size;
-  bumpCanvas.height = size;
-  const bCtx = bumpCanvas.getContext('2d')!;
-
-  const cImg = cCtx.createImageData(size, size);
-  const bImg = bCtx.createImageData(size, size);
-  const cd = cImg.data;
-  const bd = bImg.data;
-
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const macro = periodicFbm(u, v, 4, 4, 101);
-      const mid = periodicFbm(u, v, 14, 3, 211);
-      const fine = periodicNoise(u, v, 64, 307);
-      const micro = periodicNoise(u, v, 128, 409);
-
-      // Subtle earth/dry-grass clump modulation centered high (~205) for vertexColors multiplication
-      const clump = (macro - 0.5) * 46 + (mid - 0.5) * 34 + (fine - 0.5) * 24 + (micro - 0.5) * 14;
-      const warmth = (mid - 0.5) * 16;
-
-      const idx = (y * size + x) * 4;
-      cd[idx] = clampByte(206 + clump + warmth * 0.7);
-      cd[idx + 1] = clampByte(204 + clump + warmth * 0.15);
-      cd[idx + 2] = clampByte(192 + clump - warmth * 0.55);
-      cd[idx + 3] = 255;
-
-      const bv = clampByte(128 + (mid - 0.5) * 90 + (fine - 0.5) * 85 + (micro - 0.5) * 45);
-      bd[idx] = bv;
-      bd[idx + 1] = bv;
-      bd[idx + 2] = bv;
-      bd[idx + 3] = 255;
-    }
-  }
-  cCtx.putImageData(cImg, 0, 0);
-  bCtx.putImageData(bImg, 0, 0);
-
-  // Subtle organic grass/straw blades & pebble flecks wrapping across tile edges
-  const rng = mulberry32(9001);
-  for (let i = 0; i < 4200; i++) {
-    const px = rng() * size;
-    const py = rng() * size;
-    const len = 3 + rng() * 8;
-    const ang = -0.35 + (rng() - 0.5) * 1.4;
-    const light = rng() > 0.45;
-    cCtx.strokeStyle = light ? 'rgba(232, 224, 196, 0.22)' : 'rgba(110, 102, 82, 0.22)';
-    cCtx.lineWidth = 0.8 + rng() * 0.8;
-    bCtx.strokeStyle = light ? 'rgba(195, 195, 195, 0.30)' : 'rgba(65, 65, 65, 0.30)';
-    bCtx.lineWidth = cCtx.lineWidth;
-
-    const ex = Math.cos(ang) * len;
-    const ey = Math.sin(ang) * len;
-    for (const ox of [-size, 0, size]) {
-      if (px + ox < -12 || px + ox > size + 12) continue;
-      for (const oy of [-size, 0, size]) {
-        if (py + oy < -12 || py + oy > size + 12) continue;
-        cCtx.beginPath();
-        cCtx.moveTo(px + ox, py + oy);
-        cCtx.lineTo(px + ox + ex, py + oy + ey);
-        cCtx.stroke();
-        bCtx.beginPath();
-        bCtx.moveTo(px + ox, py + oy);
-        bCtx.lineTo(px + ox + ex, py + oy + ey);
-        bCtx.stroke();
-      }
-    }
-  }
-
-  for (let i = 0; i < 1400; i++) {
-    const px = rng() * size;
-    const py = rng() * size;
-    const r = 0.7 + rng() * 1.8;
-    const dark = rng() > 0.35;
-    cCtx.fillStyle = dark ? 'rgba(92, 82, 66, 0.24)' : 'rgba(225, 218, 200, 0.22)';
-    cCtx.beginPath();
-    cCtx.arc(px, py, r, 0, Math.PI * 2);
-    cCtx.fill();
-
-    bCtx.fillStyle = dark ? 'rgba(60, 60, 60, 0.35)' : 'rgba(210, 210, 210, 0.32)';
-    bCtx.beginPath();
-    bCtx.arc(px, py, r, 0, Math.PI * 2);
-    bCtx.fill();
-  }
-
-  const normalCanvas = document.createElement('canvas');
-  normalCanvas.width = size;
-  normalCanvas.height = size;
-  writeSobelNormalMap(cCtx.getImageData(0, 0, size, size).data, size, normalCanvas, 1.35);
-
-  cachedGround = {
-    map: configureTexture(colorCanvas, true, true),
-    bumpMap: configureTexture(bumpCanvas, false, true),
-    normalMap: configureTexture(normalCanvas, false, true),
-  };
-  upgradeTextureFromPhoto(
-    TEXTURE_ASSETS.ground_grass_mud,
-    colorCanvas,
-    cachedGround.map,
-    bumpCanvas,
-    cachedGround.bumpMap,
-    { targetMeanLum: 196, desaturate: 0.14, bumpStrength: 1.15, normalStrength: 1.45 },
-    normalCanvas,
-    cachedGround.normalMap
-  );
-  return cachedGround;
-}
-
-/**
- * 512x512 seamless plowed agricultural field texture backed by fal.ai `ground_field`.
- * Falls back smoothly to procedural earth on frame 0.
- */
-export function createFieldTextures(): GroundTextureSet {
-  if (cachedField) return cachedField;
-
-  const size = 512;
-  const colorCanvas = document.createElement('canvas');
-  colorCanvas.width = size;
-  colorCanvas.height = size;
-  const cCtx = colorCanvas.getContext('2d')!;
-  cCtx.fillStyle = '#5a4d3a';
+  cCtx.fillStyle = fallbackHex;
   cCtx.fillRect(0, 0, size, size);
 
   const bumpCanvas = document.createElement('canvas');
@@ -481,413 +460,182 @@ export function createFieldTextures(): GroundTextureSet {
   nCtx.fillStyle = '#8080ff';
   nCtx.fillRect(0, 0, size, size);
 
-  cachedField = {
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = size;
+  roughCanvas.height = size;
+  const rCtx = roughCanvas.getContext('2d')!;
+  rCtx.fillStyle = '#d8d8d8';
+  rCtx.fillRect(0, 0, size, size);
+
+  const set: GroundTextureSet = {
     map: configureTexture(colorCanvas, true, true),
     bumpMap: configureTexture(bumpCanvas, false, true),
     normalMap: configureTexture(normalCanvas, false, true),
+    roughnessMap: configureTexture(roughCanvas, false, true),
   };
+
   upgradeTextureFromPhoto(
-    TEXTURE_ASSETS.ground_field,
+    url,
     colorCanvas,
-    cachedField.map,
+    set.map,
     bumpCanvas,
-    cachedField.bumpMap,
-    { targetMeanLum: 174, desaturate: 0.1, bumpStrength: 1.2, normalStrength: 1.5 },
+    set.bumpMap,
+    opts,
     normalCanvas,
-    cachedField.normalMap
+    set.normalMap,
+    roughCanvas,
+    set.roughnessMap
   );
-  return cachedField;
+  return set;
 }
 
 /**
- * 512x512 cracked weathered dark asphalt (U=width 0..1, V=length).
- * Includes muddy worn shoulder edges, dual tire tracks, tar cracks, and faded dashes.
+ * 1024x1024 seamless autumn meadow grass / damp soil / pebble grain backed by `ground_grass_mud.jpg`.
  */
-export function createRoadTextures(): RoadTextureSet {
-  if (cachedRoad) return cachedRoad;
+export function createGroundTextures(): GroundTextureSet {
+  if (cachedGround) return cachedGround;
 
-  const size = 512;
+  const size = 1024;
   const colorCanvas = document.createElement('canvas');
   colorCanvas.width = size;
   colorCanvas.height = size;
   const cCtx = colorCanvas.getContext('2d')!;
+  cCtx.fillStyle = '#9aa084';
+  cCtx.fillRect(0, 0, size, size);
 
   const bumpCanvas = document.createElement('canvas');
   bumpCanvas.width = size;
   bumpCanvas.height = size;
   const bCtx = bumpCanvas.getContext('2d')!;
-
-  const cImg = cCtx.createImageData(size, size);
-  const bImg = bCtx.createImageData(size, size);
-  const cd = cImg.data;
-  const bd = bImg.data;
-
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const grit = periodicFbm(u, v, 24, 3, 521);
-      const patch = periodicFbm(u, v, 6, 3, 631);
-      const micro = periodicNoise(u, v, 128, 709);
-      const edgeNoise = (periodicFbm(0.1, v, 8, 3, 811) - 0.5) * 0.08;
-
-      const edgeDist = Math.min(u, 1 - u) + edgeNoise * (u < 0.5 ? 1 : -1);
-      // 0 = pure asphalt, 1 = muddy worn shoulder
-      const shoulder = edgeDist < 0.13 ? Math.min(1, (0.13 - edgeDist) / 0.10) : 0;
-
-      // Dual worn wheel ruts along ~0.31 and ~0.69 (softened for authentic worn tarmac)
-      const rutL = Math.exp(-Math.pow((u - 0.31) / 0.135, 2));
-      const rutR = Math.exp(-Math.pow((u - 0.69) / 0.135, 2));
-      const rut = Math.max(rutL, rutR);
-
-      const baseA = 68 + (grit - 0.5) * 28 + (patch - 0.5) * 22 + (micro - 0.5) * 18;
-      let r = baseA - rut * 7;
-      let g = baseA + 1 - rut * 7;
-      let b = baseA + 3 - rut * 6;
-
-      // Slight dusty oil/mud tint along center & worn shoulders
-      const mudR = 76 + (grit - 0.5) * 26 + (patch - 0.5) * 18;
-      const mudG = 66 + (grit - 0.5) * 22 + (patch - 0.5) * 16;
-      const mudB = 47 + (grit - 0.5) * 18 + (patch - 0.5) * 12;
-
-      r = r * (1 - shoulder) + mudR * shoulder;
-      g = g * (1 - shoulder) + mudG * shoulder;
-      b = b * (1 - shoulder) + mudB * shoulder;
-
-      const idx = (y * size + x) * 4;
-      const fadeT = Math.min(1, Math.max(0, edgeDist / 0.092));
-      const roadAlpha = fadeT * fadeT * (3 - 2 * fadeT);
-      cd[idx] = clampByte(r);
-      cd[idx + 1] = clampByte(g);
-      cd[idx + 2] = clampByte(b);
-      cd[idx + 3] = clampByte(roadAlpha * 255);
-
-      const bv = clampByte(
-        132 + (grit - 0.5) * 85 + (micro - 0.5) * 65 - rut * 22 + shoulder * (patch - 0.5) * 60
-      );
-      bd[idx] = bv;
-      bd[idx + 1] = bv;
-      bd[idx + 2] = bv;
-      bd[idx + 3] = 255;
-    }
-  }
-  cCtx.putImageData(cImg, 0, 0);
-  bCtx.putImageData(bImg, 0, 0);
-
-  // Subtle faded broken centerline marking (weathered & worn away in places)
-  const rng = mulberry32(4242);
-  for (let i = 0; i < 4; i++) {
-    const yStart = i * 128 + 14;
-    const h = 62;
-    cCtx.fillStyle = `rgba(176, 168, 138, ${0.26 + rng() * 0.16})`;
-    cCtx.fillRect(size * 0.5 - 5, yStart, 10, h);
-    // Wear specks cutting through paint
-    for (let s = 0; s < 22; s++) {
-      cCtx.fillStyle = 'rgba(62, 62, 64, 0.55)';
-      cCtx.fillRect(size * 0.5 - 5 + rng() * 10, yStart + rng() * h, 1.5 + rng() * 2.5, 2 + rng() * 4);
-    }
-  }
-
-  // Asphalt cracks
-  for (let c = 0; c < 18; c++) {
-    let cx = 64 + rng() * (size - 128);
-    let cy = rng() * size;
-    cCtx.strokeStyle = 'rgba(28, 28, 30, 0.62)';
-    cCtx.lineWidth = 1.0 + rng() * 1.1;
-    bCtx.strokeStyle = 'rgba(30, 30, 30, 0.78)';
-    bCtx.lineWidth = 1.4 + rng() * 1.2;
-
-    cCtx.beginPath();
-    bCtx.beginPath();
-    cCtx.moveTo(cx, cy);
-    bCtx.moveTo(cx, cy);
-    const segs = 5 + Math.floor(rng() * 8);
-    for (let s = 0; s < segs; s++) {
-      cx += (rng() - 0.5) * 28;
-      cy += (rng() - 0.5) * 26;
-      cCtx.lineTo(cx, cy);
-      bCtx.lineTo(cx, cy);
-    }
-    cCtx.stroke();
-    bCtx.stroke();
-  }
-
-  // Subtle loose gravel speckles on road shoulders
-  for (let i = 0; i < 650; i++) {
-    const left = rng() < 0.5;
-    const gx = left ? rng() * size * 0.17 : size * 0.83 + rng() * size * 0.17;
-    const gy = rng() * size;
-    const gr = 0.8 + rng() * 2.1;
-    cCtx.fillStyle = rng() > 0.45 ? 'rgba(98, 92, 74, 0.42)' : 'rgba(54, 48, 36, 0.42)';
-    cCtx.beginPath();
-    cCtx.arc(gx, gy, gr, 0, Math.PI * 2);
-    cCtx.fill();
-  }
-
-  cachedRoad = {
-    map: configureTexture(colorCanvas, true, true),
-    bumpMap: configureTexture(bumpCanvas, false, true),
-  };
-  upgradeTextureFromPhoto(
-    TEXTURE_ASSETS.road_asphalt,
-    colorCanvas,
-    cachedRoad.map,
-    bumpCanvas,
-    cachedRoad.bumpMap,
-    {
-      targetMeanLum: 96,
-      desaturate: 0.42,
-      bumpStrength: 1.25,
-      postDraw: (ctx, sz) => {
-        // Apply muddy/gravel worn shoulders, subtle dual wheel ruts, and noise-feathered RGBA outer verges
-        const img = ctx.getImageData(0, 0, sz, sz);
-        const d = img.data;
-        for (let y = 0; y < sz; y++) {
-          const v = y / sz;
-          const edgeJitL = (periodicFbm(0.15, v, 8, 3, 811) - 0.5) * 0.055;
-          const edgeJitR = (periodicFbm(0.75, v, 8, 3, 829) - 0.5) * 0.055;
-          for (let x = 0; x < sz; x++) {
-            const u = x / sz;
-            const o = (y * sz + x) * 4;
-
-            // Subtle dual worn wheel ruts along ~0.32 and ~0.68
-            const rutL = Math.exp(-Math.pow((u - 0.32) / 0.135, 2));
-            const rutR = Math.exp(-Math.pow((u - 0.68) / 0.135, 2));
-            const rut = Math.max(rutL, rutR);
-            const rDark = 1.0 - rut * 0.11;
-
-            let r = d[o] * rDark;
-            let g = d[o + 1] * rDark;
-            let b = d[o + 2] * rDark;
-
-            // Gravel/muddy shoulder blend along outer 0..16% and 84..100%
-            const edgeDist = u < 0.5 ? u + edgeJitL : 1 - u + edgeJitR;
-            const shT = edgeDist < 0.16 ? Math.min(1, Math.max(0, (0.16 - edgeDist) / 0.1)) : 0;
-            if (shT > 0) {
-              const grit = periodicNoise(u, v, 64, 919);
-              const mudR = 82 + (grit - 0.5) * 24;
-              const mudG = 70 + (grit - 0.5) * 20;
-              const mudB = 52 + (grit - 0.5) * 16;
-              r = r * (1 - shT) + mudR * shT;
-              g = g * (1 - shT) + mudG * shT;
-              b = b * (1 - shT) + mudB * shT;
-            }
-
-            // Organic RGBA alpha feather on outermost 0..9% verges so roads melt into terrain
-            const fadeT = Math.min(1, Math.max(0, edgeDist / 0.092));
-            const alpha = fadeT * fadeT * (3 - 2 * fadeT);
-
-            d[o] = clampByte(r);
-            d[o + 1] = clampByte(g);
-            d[o + 2] = clampByte(b);
-            d[o + 3] = clampByte(alpha * 255);
-          }
-        }
-        ctx.putImageData(img, 0, 0);
-
-        // Weathered faded broken centerline dashes with tire wear specks
-        const rLocal = mulberry32(4242);
-        for (let i = 0; i < 4; i++) {
-          const yStart = i * 128 + 14;
-          const h = 58;
-          ctx.fillStyle = `rgba(182, 174, 146, ${0.28 + rLocal() * 0.12})`;
-          ctx.fillRect(sz * 0.5 - 4, yStart, 8, h);
-          for (let s = 0; s < 24; s++) {
-            ctx.fillStyle = 'rgba(58, 58, 60, 0.55)';
-            ctx.fillRect(sz * 0.5 - 4 + rLocal() * 8, yStart + rLocal() * h, 1.5 + rLocal() * 2, 2 + rLocal() * 4);
-          }
-        }
-      },
-    }
-  );
-  return cachedRoad;
-}
-
-/**
- * 512x512 Eastern European weathered stucco/plaster, muted brick, and shared bump map.
- * Includes rainwater drip grime near top and damp earth splash near bottom.
- */
-export function createBuildingWallTextures(): BuildingWallTextureSet {
-  if (cachedWall) return cachedWall;
-
-  const size = 512;
-  const pCanvas = document.createElement('canvas');
-  pCanvas.width = size;
-  pCanvas.height = size;
-  const pCtx = pCanvas.getContext('2d')!;
-
-  const brCanvas = document.createElement('canvas');
-  brCanvas.width = size;
-  brCanvas.height = size;
-  const brCtx = brCanvas.getContext('2d')!;
-
-  const bmpCanvas = document.createElement('canvas');
-  bmpCanvas.width = size;
-  bmpCanvas.height = size;
-  const bmpCtx = bmpCanvas.getContext('2d')!;
-
-  // --- Stucco / concrete plaster ---
-  const pImg = pCtx.createImageData(size, size);
-  const pd = pImg.data;
-  const bmpImg = bmpCtx.createImageData(size, size);
-  const bd = bmpImg.data;
-
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    const topDrip = Math.max(0, 1 - v / 0.22);
-    const botDamp = Math.max(0, (v - 0.72) / 0.28);
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const macro = periodicFbm(u, v, 4, 4, 1101);
-      const rough = periodicFbm(u, v, 16, 3, 1201);
-      const micro = periodicNoise(u, v, 64, 1301);
-      const streak = periodicNoise(u, 0.1, 24, 1409);
-
-      const grime = topDrip * topDrip * (26 + streak * 32) + botDamp * botDamp * (42 + macro * 26);
-      const tone = 216 + (macro - 0.5) * 30 + (rough - 0.5) * 20 + (micro - 0.5) * 14 - grime;
-
-      const idx = (y * size + x) * 4;
-      pd[idx] = clampByte(tone + 3 - botDamp * 8);
-      pd[idx + 1] = clampByte(tone + 1 - botDamp * 4);
-      pd[idx + 2] = clampByte(tone - 6 - botDamp * 14);
-      pd[idx + 3] = 255;
-
-      const bv = clampByte(132 + (rough - 0.5) * 76 + (micro - 0.5) * 68);
-      bd[idx] = bv;
-      bd[idx + 1] = bv;
-      bd[idx + 2] = bv;
-      bd[idx + 3] = 255;
-    }
-  }
-  pCtx.putImageData(pImg, 0, 0);
-  bmpCtx.putImageData(bmpImg, 0, 0);
-
-  // Subtle peeled plaster patches & hairline cracks
-  const rng = mulberry32(7331);
-  for (let i = 0; i < 8; i++) {
-    const px = rng() * size;
-    const py = 70 + rng() * (size - 130);
-    const rx = 10 + rng() * 24;
-    const ry = 8 + rng() * 18;
-    pCtx.fillStyle = `rgba(148, 138, 122, ${0.24 + rng() * 0.18})`;
-    pCtx.beginPath();
-    pCtx.ellipse(px, py, rx, ry, rng() * Math.PI, 0, Math.PI * 2);
-    pCtx.fill();
-  }
-  for (let i = 0; i < 10; i++) {
-    let cx = rng() * size;
-    let cy = rng() * size;
-    pCtx.strokeStyle = 'rgba(105, 98, 88, 0.34)';
-    pCtx.lineWidth = 1;
-    pCtx.beginPath();
-    pCtx.moveTo(cx, cy);
-    for (let s = 0; s < 5; s++) {
-      cx += (rng() - 0.5) * 26;
-      cy += (rng() - 0.25) * 32;
-      pCtx.lineTo(cx, cy);
-    }
-    pCtx.stroke();
-  }
-
-  // --- Weathered muted brick ---
-  brCtx.fillStyle = '#9c9689'; // dusty recessed mortar
-  brCtx.fillRect(0, 0, size, size);
-
-  const rows = 16;
-  const cols = 8;
-  const rowH = size / rows;
-  const colW = size / cols;
-  const mortar = 3;
-
-  for (let r = 0; r < rows; r++) {
-    const offset = (r % 2) * (colW * 0.5);
-    const vNorm = r / rows;
-    const botDamp = Math.max(0, (vNorm - 0.72) / 0.28);
-    const topGrime = Math.max(0, 1 - vNorm / 0.2);
-
-    for (let c = -1; c <= cols; c++) {
-      const bx = c * colW + offset;
-      const by = r * rowH;
-      const tint = rng();
-      const baseR = 148 + tint * 34 - botDamp * 28 - topGrime * 20;
-      const baseG = 98 + tint * 26 - botDamp * 20 - topGrime * 18;
-      const baseB = 82 + tint * 22 - botDamp * 18 - topGrime * 14;
-      brCtx.fillStyle = `rgb(${clampByte(baseR)},${clampByte(baseG)},${clampByte(baseB)})`;
-      brCtx.fillRect(bx + mortar * 0.5, by + mortar * 0.5, colW - mortar, rowH - mortar);
-
-      // Subtle darker face variation
-      if (rng() > 0.55) {
-        brCtx.fillStyle = `rgba(48, 36, 30, ${0.08 + rng() * 0.14})`;
-        brCtx.fillRect(bx + mortar * 0.5, by + mortar * 0.5, colW - mortar, (rowH - mortar) * (0.4 + rng() * 0.5));
-      }
-
-      // Add sharper brick relief to shared bump map (mild enough for stucco too)
-      bmpCtx.strokeStyle = 'rgba(54, 54, 54, 0.44)';
-      bmpCtx.lineWidth = mortar;
-      bmpCtx.strokeRect(bx, by, colW, rowH);
-    }
-  }
-
-  // Subtle vertical rainwater grime streaks across brick
-  for (let i = 0; i < 42; i++) {
-    const sx = rng() * size;
-    const sw = 6 + rng() * 22;
-    const grad = brCtx.createLinearGradient(0, 0, 0, size * (0.28 + rng() * 0.38));
-    grad.addColorStop(0, 'rgba(34, 32, 26, 0.34)');
-    grad.addColorStop(1, 'rgba(34, 32, 26, 0)');
-    brCtx.fillStyle = grad;
-    brCtx.fillRect(sx, 0, sw, size * 0.68);
-  }
-
-  // Subtle horizontal eave drip staining on plaster & brick
-  const eaveGrad = brCtx.createLinearGradient(0, 0, 0, size * 0.14);
-  eaveGrad.addColorStop(0, 'rgba(28, 26, 22, 0.38)');
-  eaveGrad.addColorStop(1, 'rgba(28, 26, 22, 0)');
-  brCtx.fillStyle = eaveGrad;
-  brCtx.fillRect(0, 0, size, size * 0.14);
-  pCtx.fillStyle = eaveGrad;
-  pCtx.fillRect(0, 0, size, size * 0.16);
-
-  // Damp moss base wash on brick & plaster
-  const dampGrad = brCtx.createLinearGradient(0, size * 0.70, 0, size);
-  dampGrad.addColorStop(0, 'rgba(34, 42, 26, 0)');
-  dampGrad.addColorStop(0.65, 'rgba(32, 38, 24, 0.24)');
-  dampGrad.addColorStop(1, 'rgba(26, 30, 20, 0.48)');
-  brCtx.fillStyle = dampGrad;
-  brCtx.fillRect(0, size * 0.70, size, size * 0.30);
-  pCtx.fillStyle = dampGrad;
-  pCtx.fillRect(0, size * 0.72, size, size * 0.28);
+  bCtx.fillStyle = '#808080';
+  bCtx.fillRect(0, 0, size, size);
 
   const normalCanvas = document.createElement('canvas');
   normalCanvas.width = size;
   normalCanvas.height = size;
-  writeSobelNormalMap(bmpCtx.getImageData(0, 0, size, size).data, size, normalCanvas, 1.45);
+  const nCtx = normalCanvas.getContext('2d')!;
+  nCtx.fillStyle = '#8080ff';
+  nCtx.fillRect(0, 0, size, size);
 
-  cachedWall = {
-    plasterMap: configureTexture(pCanvas, true, true),
-    brickMap: configureTexture(brCanvas, true, true),
-    bumpMap: configureTexture(bmpCanvas, false, true),
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = size;
+  roughCanvas.height = size;
+  const rCtx = roughCanvas.getContext('2d')!;
+  rCtx.fillStyle = '#e0e0e0';
+  rCtx.fillRect(0, 0, size, size);
+
+  cachedGround = {
+    map: configureTexture(colorCanvas, true, true),
+    bumpMap: configureTexture(bumpCanvas, false, true),
     normalMap: configureTexture(normalCanvas, false, true),
+    roughnessMap: configureTexture(roughCanvas, false, true),
   };
   upgradeTextureFromPhoto(
-    TEXTURE_ASSETS.wall_eastern,
-    pCanvas,
-    cachedWall.plasterMap,
-    bmpCanvas,
-    cachedWall.bumpMap,
-    { bumpStrength: 1.35, normalStrength: 1.55 },
+    TEXTURE_ASSETS.ground_grass_mud,
+    colorCanvas,
+    cachedGround.map,
+    bumpCanvas,
+    cachedGround.bumpMap,
+    {
+      targetMeanLum: 186,
+      desaturate: 0.08,
+      bumpStrength: 1.25,
+      normalStrength: 1.65,
+      roughnessRange: [0.78, 0.96],
+    },
     normalCanvas,
-    cachedWall.normalMap
+    cachedGround.normalMap,
+    roughCanvas,
+    cachedGround.roughnessMap
   );
-  return cachedWall;
+  return cachedGround;
 }
 
 /**
- * 512x512 weathered terracotta / slate roof tile courses & seam lines.
- * Neutral bright-ish luminance so material.color tints cleanly per building.
+ * 1024x1024 seamless plowed agricultural field soil backed by `ground_field.jpg`.
  */
-export function createRoofTexture(): RoofTextureSet {
-  if (cachedRoof) return cachedRoof;
+export function createFieldTextures(): GroundTextureSet {
+  if (cachedField) return cachedField;
+  cachedField = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.ground_field,
+    '#5e4f3b',
+    {
+      targetMeanLum: 148,
+      desaturate: 0.06,
+      bumpStrength: 1.3,
+      normalStrength: 1.75,
+      roughnessRange: [0.68, 0.95],
+    },
+    1024
+  );
+  return cachedField;
+}
+
+/**
+ * 1024x1024 seamless European forest floor / pine needles / autumn leaf litter backed by `ground_forest.jpg`.
+ */
+export function createForestTextures(): GroundTextureSet {
+  if (cachedForest) return cachedForest;
+  cachedForest = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.ground_forest,
+    '#4f553b',
+    {
+      targetMeanLum: 152,
+      desaturate: 0.05,
+      bumpStrength: 1.3,
+      normalStrength: 1.7,
+      roughnessRange: [0.74, 0.96],
+    },
+    1024
+  );
+  return cachedForest;
+}
+
+/**
+ * 1024x1024 seamless crushed gravel / shale rock backed by `ground_gravel.jpg`.
+ */
+export function createGravelTextures(): GroundTextureSet {
+  if (cachedGravel) return cachedGravel;
+  cachedGravel = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.ground_gravel,
+    '#7b766c',
+    {
+      targetMeanLum: 162,
+      desaturate: 0.14,
+      bumpStrength: 1.4,
+      normalStrength: 1.95,
+      roughnessRange: [0.76, 0.96],
+    },
+    1024
+  );
+  return cachedGravel;
+}
+
+/**
+ * 1024x1024 seamless weathered European granite cobblestone backed by `cobblestone.jpg`.
+ */
+export function createCobblestoneTextures(): GroundTextureSet {
+  if (cachedCobblestone) return cachedCobblestone;
+  cachedCobblestone = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.cobblestone,
+    '#757168',
+    {
+      targetMeanLum: 146,
+      desaturate: 0.08,
+      bumpStrength: 1.5,
+      normalStrength: 2.1,
+      roughnessRange: [0.58, 0.94],
+    },
+    1024
+  );
+  return cachedCobblestone;
+}
+
+/**
+ * 512x512 weathered concrete military compound slab apron with expansion joints, tire tracks, and oil stains.
+ */
+export function createConcretePadTextures(): GroundTextureSet {
+  if (cachedConcretePad) return cachedConcretePad;
 
   const size = 512;
   const cCanvas = document.createElement('canvas');
@@ -900,73 +648,362 @@ export function createRoofTexture(): RoofTextureSet {
   bCanvas.height = size;
   const bCtx = bCanvas.getContext('2d')!;
 
-  cCtx.fillStyle = '#c8c4bc';
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = size;
+  rCanvas.height = size;
+  const rCtx = rCanvas.getContext('2d')!;
+
+  const cImg = cCtx.createImageData(size, size);
+  const bImg = bCtx.createImageData(size, size);
+  const rImg = rCtx.createImageData(size, size);
+  const cd = cImg.data;
+  const bd = bImg.data;
+  const rd = rImg.data;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const seamY = y % 128 < 3 || y % 128 > 126;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const seamX = x % 128 < 3 || x % 128 > 126;
+      const slabSeed = Math.floor(x / 128) * 7 + Math.floor(y / 128) * 19;
+      const slabTone = ((hashPeriodic(slabSeed, slabSeed + 3, 64, 91) - 0.5) * 18);
+      const macro = periodicFbm(u, v, 5, 4, 3001);
+      const grit = periodicNoise(u, v, 96, 3109);
+      const oil = Math.max(0, (periodicFbm(u, v, 3, 3, 3221) - 0.67) * 3.2);
+      const seam = seamX || seamY ? 1 : 0;
+
+      const base = 136 + slabTone + (macro - 0.5) * 26 + (grit - 0.5) * 18 - oil * 34 - seam * 54;
+      const o = (y * size + x) * 4;
+      cd[o] = clampByte(base + 3);
+      cd[o + 1] = clampByte(base + 1);
+      cd[o + 2] = clampByte(base - 4);
+      cd[o + 3] = 255;
+
+      const bv = clampByte(132 + (grit - 0.5) * 58 + (macro - 0.5) * 28 - seam * 96);
+      bd[o] = bv;
+      bd[o + 1] = bv;
+      bd[o + 2] = bv;
+      bd[o + 3] = 255;
+
+      const rv = clampByte((0.88 - oil * 0.44 + seam * 0.08 + (grit - 0.5) * 0.08) * 255);
+      rd[o] = rv;
+      rd[o + 1] = rv;
+      rd[o + 2] = rv;
+      rd[o + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size;
+  nCanvas.height = size;
+  writeSobelNormalMap(bImg.data, size, nCanvas, 1.5);
+
+  cachedConcretePad = {
+    map: configureTexture(cCanvas, true, true),
+    bumpMap: configureTexture(bCanvas, false, true),
+    normalMap: configureTexture(nCanvas, false, true),
+    roughnessMap: configureTexture(rCanvas, false, true),
+  };
+  return cachedConcretePad;
+}
+
+/**
+ * 1024x1024 OPAQUE weathered dark European tarmac road PBR set (U=width 0..1, V=length).
+ * Includes muddy gravel shoulders, polished worn wheel tracks, damp rain puddle sheen in
+ * roughnessMap, tar cracks, and weathered broken lane markings.
+ */
+export function createRoadTextures(): RoadTextureSet {
+  if (cachedRoad) return cachedRoad;
+
+  const size = 1024;
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = size;
+  colorCanvas.height = size;
+  const cCtx = colorCanvas.getContext('2d')!;
+  cCtx.fillStyle = '#404244';
   cCtx.fillRect(0, 0, size, size);
+
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
+  const bCtx = bumpCanvas.getContext('2d')!;
   bCtx.fillStyle = '#808080';
   bCtx.fillRect(0, 0, size, size);
 
-  const rng = mulberry32(5151);
-  const rows = 14;
-  const cols = 16;
-  const rh = size / rows;
-  const cw = size / cols;
+  const normalCanvas = document.createElement('canvas');
+  normalCanvas.width = size;
+  normalCanvas.height = size;
+  const nCtx = normalCanvas.getContext('2d')!;
+  nCtx.fillStyle = '#8080ff';
+  nCtx.fillRect(0, 0, size, size);
 
-  for (let r = 0; r < rows; r++) {
-    const off = (r % 2) * (cw * 0.5);
-    for (let c = -1; c <= cols; c++) {
-      const tx = c * cw + off;
-      const ty = r * rh;
-      const shade = 186 + (rng() - 0.5) * 44;
-      const moss = rng() > 0.84 ? 1 : 0;
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = size;
+  roughCanvas.height = size;
+  const rCtx = roughCanvas.getContext('2d')!;
+  rCtx.fillStyle = '#cfcfcf';
+  rCtx.fillRect(0, 0, size, size);
 
-      const rr = clampByte(shade + (moss ? -22 : 4));
-      const rg = clampByte(shade + (moss ? 8 : 0));
-      const rb = clampByte(shade + (moss ? -28 : -4));
+  cachedRoad = {
+    map: configureTexture(colorCanvas, true, true),
+    bumpMap: configureTexture(bumpCanvas, false, true),
+    normalMap: configureTexture(normalCanvas, false, true),
+    roughnessMap: configureTexture(roughCanvas, false, true),
+  };
 
-      cCtx.fillStyle = `rgb(${rr},${rg},${rb})`;
-      cCtx.fillRect(tx + 1, ty + 1, cw - 2, rh - 2);
+  upgradeTextureFromPhoto(
+    TEXTURE_ASSETS.road_asphalt,
+    colorCanvas,
+    cachedRoad.map,
+    bumpCanvas,
+    cachedRoad.bumpMap,
+    {
+      targetMeanLum: 86,
+      desaturate: 0.35,
+      bumpStrength: 1.35,
+      normalStrength: 1.75,
+      roughnessRange: [0.64, 0.92],
+      postDraw: (ctx, sz) => {
+        const img = ctx.getImageData(0, 0, sz, sz);
+        const d = img.data;
+        for (let y = 0; y < sz; y++) {
+          const v = y / sz;
+          const edgeJitL = (periodicFbm(0.15, v, 8, 3, 811) - 0.5) * 0.04;
+          const edgeJitR = (periodicFbm(0.75, v, 8, 3, 829) - 0.5) * 0.04;
+          for (let x = 0; x < sz; x++) {
+            const u = x / sz;
+            const o = (y * sz + x) * 4;
 
-      // Subtle overlapping ridge gradient
-      const g = cCtx.createLinearGradient(tx, ty, tx, ty + rh);
-      g.addColorStop(0, 'rgba(255,255,255,0.12)');
-      g.addColorStop(0.76, 'rgba(0,0,0,0.06)');
-      g.addColorStop(1, 'rgba(0,0,0,0.34)');
-      cCtx.fillStyle = g;
-      cCtx.fillRect(tx, ty, cw, rh);
+            // Dual darkened wheel ruts along 0.31 and 0.69
+            const rutL = Math.exp(-Math.pow((u - 0.31) / 0.11, 2));
+            const rutR = Math.exp(-Math.pow((u - 0.69) / 0.11, 2));
+            const rut = Math.max(rutL, rutR);
+            const dampPatch = Math.max(0, (periodicFbm(u * 1.2, v * 2.0, 5, 3, 991) - 0.58) * 2.5) * rut;
+            const rDark = 1.0 - rut * 0.16 - dampPatch * 0.24;
 
-      // Vertical seam
-      cCtx.strokeStyle = 'rgba(28, 24, 22, 0.36)';
-      cCtx.lineWidth = 2;
-      cCtx.beginPath();
-      cCtx.moveTo(tx, ty);
-      cCtx.lineTo(tx, ty + rh);
-      cCtx.stroke();
+            let r = d[o] * rDark;
+            let g = d[o + 1] * rDark;
+            let b = d[o + 2] * rDark;
 
-      // Bump course shading
-      const bg = bCtx.createLinearGradient(tx, ty, tx, ty + rh);
-      bg.addColorStop(0, '#484848');
-      bg.addColorStop(0.2, '#b0b0b0');
-      bg.addColorStop(0.85, '#e2e2e2');
-      bg.addColorStop(1, '#262626');
-      bCtx.fillStyle = bg;
-      bCtx.fillRect(tx + 1, ty, cw - 2, rh);
-      bCtx.fillStyle = '#303030';
-      bCtx.fillRect(tx, ty, 2, rh);
-    }
-  }
+            // Opaque compacted gravel/earth shoulder along outer 0..14% & 86..100% (sinks smoothly into verge skirt)
+            const edgeDist = u < 0.5 ? u + edgeJitL : 1 - u + edgeJitR;
+            const shT = edgeDist < 0.14 ? Math.min(1, Math.max(0, (0.14 - edgeDist) / 0.085)) : 0;
+            if (shT > 0) {
+              const grit = periodicNoise(u, v, 96, 919);
+              const mudR = 78 + (grit - 0.5) * 26;
+              const mudG = 69 + (grit - 0.5) * 22;
+              const mudB = 53 + (grit - 0.5) * 18;
+              r = r * (1 - shT) + mudR * shT;
+              g = g * (1 - shT) + mudG * shT;
+              b = b * (1 - shT) + mudB * shT;
+            }
+
+            d[o] = clampByte(r);
+            d[o + 1] = clampByte(g);
+            d[o + 2] = clampByte(b);
+            d[o + 3] = 255; // Fully opaque for depthWrite: true!
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+
+        // Subtle weathered white edge lines & faded broken centerline dashes
+        const rLocal = mulberry32(4242);
+        for (const ex of [sz * 0.145, sz * 0.855]) {
+          ctx.fillStyle = 'rgba(182, 178, 162, 0.22)';
+          ctx.fillRect(ex - 4, 0, 8, sz);
+        }
+        for (let i = 0; i < 4; i++) {
+          const yStart = i * (sz / 4) + sz * 0.025;
+          const h = sz * 0.115;
+          ctx.fillStyle = `rgba(196, 188, 158, ${0.32 + rLocal() * 0.14})`;
+          ctx.fillRect(sz * 0.5 - 7, yStart, 14, h);
+          for (let s = 0; s < 36; s++) {
+            ctx.fillStyle = 'rgba(48, 50, 52, 0.58)';
+            ctx.fillRect(sz * 0.5 - 7 + rLocal() * 14, yStart + rLocal() * h, 2 + rLocal() * 4, 3 + rLocal() * 7);
+          }
+        }
+
+        // Tar-sealed asphalt cracks
+        for (let c = 0; c < 18; c++) {
+          let cx = sz * 0.16 + rLocal() * sz * 0.68;
+          let cy = rLocal() * sz;
+          ctx.strokeStyle = 'rgba(20, 21, 22, 0.68)';
+          ctx.lineWidth = 1.6 + rLocal() * 1.8;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          const segs = 6 + Math.floor(rLocal() * 7);
+          for (let s = 0; s < segs; s++) {
+            cx += (rLocal() - 0.5) * 44;
+            cy += (rLocal() - 0.5) * 42;
+            ctx.lineTo(cx, cy);
+          }
+          ctx.stroke();
+        }
+      },
+      postRoughnessDraw: (rCtxInner, sz) => {
+        // Low roughness (glossy damp sheen) in wheel ruts & rainwater puddles; matte shoulders
+        const img = rCtxInner.getImageData(0, 0, sz, sz);
+        const d = img.data;
+        for (let y = 0; y < sz; y++) {
+          const v = y / sz;
+          for (let x = 0; x < sz; x++) {
+            const u = x / sz;
+            const o = (y * sz + x) * 4;
+            const rutL = Math.exp(-Math.pow((u - 0.31) / 0.11, 2));
+            const rutR = Math.exp(-Math.pow((u - 0.69) / 0.11, 2));
+            const rut = Math.max(rutL, rutR);
+            const puddle = Math.max(0, (periodicFbm(u * 1.2, v * 2.0, 5, 3, 991) - 0.58) * 2.5) * rut;
+            const edgeDist = Math.min(u, 1 - u);
+            const shT = edgeDist < 0.14 ? 1 : 0;
+
+            let rVal = d[o] / 255;
+            rVal = rVal * (1 - rut * 0.28); // worn polished tire tracks
+            rVal = rVal * (1 - puddle) + 0.14 * puddle; // specular damp puddle patches
+            if (shT) rVal = Math.max(rVal, 0.94);
+
+            const bVal = clampByte(rVal * 255);
+            d[o] = bVal;
+            d[o + 1] = bVal;
+            d[o + 2] = bVal;
+          }
+        }
+        rCtxInner.putImageData(img, 0, 0);
+      },
+    },
+    normalCanvas,
+    cachedRoad.normalMap,
+    roughCanvas,
+    cachedRoad.roughnessMap
+  );
+  return cachedRoad;
+}
+
+/**
+ * 1024x1024 Eastern European weathered stucco/plaster, real weathered brick (`wall_brick.jpg`),
+ * and weathered barn/Fachwerk timber (`wall_timber.jpg`) — each with its OWN independent
+ * normalMap & roughnessMap (fixes the shared plaster normal overwrite bug!).
+ */
+export function createBuildingWallTextures(): BuildingWallTextureSet {
+  if (cachedWall) return cachedWall;
+
+  const plaster = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.wall_eastern,
+    '#cdc6b6',
+    {
+      targetMeanLum: 204,
+      desaturate: 0.06,
+      bumpStrength: 1.35,
+      normalStrength: 1.65,
+      roughnessRange: [0.78, 0.96],
+      postDraw: (ctx, sz) => {
+        // Subtle eaves rainwater drip streaks + damp base wash preserved AFTER photo load
+        const eaveGrad = ctx.createLinearGradient(0, 0, 0, sz * 0.18);
+        eaveGrad.addColorStop(0, 'rgba(34, 30, 24, 0.30)');
+        eaveGrad.addColorStop(1, 'rgba(34, 30, 24, 0)');
+        ctx.fillStyle = eaveGrad;
+        ctx.fillRect(0, 0, sz, sz * 0.18);
+
+        const dampGrad = ctx.createLinearGradient(0, sz * 0.72, 0, sz);
+        dampGrad.addColorStop(0, 'rgba(36, 40, 26, 0)');
+        dampGrad.addColorStop(0.65, 'rgba(34, 38, 24, 0.18)');
+        dampGrad.addColorStop(1, 'rgba(28, 30, 22, 0.38)');
+        ctx.fillStyle = dampGrad;
+        ctx.fillRect(0, sz * 0.72, sz, sz * 0.28);
+
+        const rng = mulberry32(7331);
+        for (let i = 0; i < 18; i++) {
+          const sx = rng() * sz;
+          const sw = 10 + rng() * 34;
+          const sg = ctx.createLinearGradient(0, 0, 0, sz * (0.24 + rng() * 0.32));
+          sg.addColorStop(0, 'rgba(42, 38, 30, 0.16)');
+          sg.addColorStop(1, 'rgba(42, 38, 30, 0)');
+          ctx.fillStyle = sg;
+          ctx.fillRect(sx, 0, sw, sz * 0.56);
+        }
+      },
+    },
+    1024
+  );
+
+  const brick = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.wall_brick,
+    '#9a6a58',
+    {
+      targetMeanLum: 158,
+      desaturate: 0.08,
+      bumpStrength: 1.6,
+      normalStrength: 2.25,
+      roughnessRange: [0.74, 0.97],
+      postDraw: (ctx, sz) => {
+        const dampGrad = ctx.createLinearGradient(0, sz * 0.76, 0, sz);
+        dampGrad.addColorStop(0, 'rgba(28, 32, 22, 0)');
+        dampGrad.addColorStop(1, 'rgba(26, 28, 20, 0.30)');
+        ctx.fillStyle = dampGrad;
+        ctx.fillRect(0, sz * 0.76, sz, sz * 0.24);
+      },
+    },
+    1024
+  );
+
+  const timber = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.wall_timber,
+    '#5c4c3b',
+    {
+      targetMeanLum: 126,
+      desaturate: 0.04,
+      bumpStrength: 1.5,
+      normalStrength: 2.05,
+      roughnessRange: [0.76, 0.96],
+    },
+    1024
+  );
+
+  cachedWall = {
+    plasterMap: plaster.map,
+    plasterNormalMap: plaster.normalMap!,
+    plasterRoughnessMap: plaster.roughnessMap!,
+    brickMap: brick.map,
+    brickNormalMap: brick.normalMap!,
+    brickRoughnessMap: brick.roughnessMap!,
+    timberMap: timber.map,
+    timberNormalMap: timber.normalMap!,
+    timberRoughnessMap: timber.roughnessMap!,
+    bumpMap: plaster.bumpMap,
+    normalMap: plaster.normalMap!,
+  };
+  return cachedWall;
+}
+
+/**
+ * 1024x1024 weathered terracotta / slate roof tile courses backed by `roof_tiles.jpg`
+ * with full paired tangent-space normalMap and roughnessMap.
+ */
+export function createRoofTexture(): RoofTextureSet {
+  if (cachedRoof) return cachedRoof;
+
+  const set = createPhotoBackedPbrSet(
+    TEXTURE_ASSETS.roof_tiles,
+    '#7c5446',
+    {
+      targetMeanLum: 176,
+      desaturate: 0.26,
+      bumpStrength: 1.55,
+      normalStrength: 2.2,
+      roughnessRange: [0.64, 0.94],
+    },
+    1024
+  );
 
   cachedRoof = {
-    map: configureTexture(cCanvas, true, true),
-    bumpMap: configureTexture(bCanvas, false, true),
+    map: set.map,
+    bumpMap: set.bumpMap,
+    normalMap: set.normalMap!,
+    roughnessMap: set.roughnessMap!,
   };
-  upgradeTextureFromPhoto(
-    TEXTURE_ASSETS.roof_tiles,
-    cCanvas,
-    cachedRoof.map,
-    bCanvas,
-    cachedRoof.bumpMap,
-    { targetMeanLum: 196, desaturate: 0.35, bumpStrength: 1.35 }
-  );
   return cachedRoof;
 }
 
@@ -1231,6 +1268,216 @@ export function createWindowTexture(): THREE.CanvasTexture {
 
   cachedWindow = configureTexture(canvas, true, false);
   return cachedWindow;
+}
+
+/**
+ * 512x512 2x2 PBR interior window atlas (`256x256` per variant):
+ *   - Variant 0 (top-left, u:[0,0.5], v:[0.5,1]): Draped lace curtains + dark room depth + overcast reflection
+ *   - Variant 1 (top-right, u:[0.5,1], v:[0.5,1]): Warm amber interior glow + room silhouettes + curtains
+ *   - Variant 2 (bot-left, u:[0,0.5], v:[0,0.5]): Shattered battle-damaged panes + dark void + diagonal board
+ *   - Variant 3 (bot-right, u:[0.5,1], v:[0,0.5]): Half-drawn interior wooden blinds / closed weathered shutters
+ */
+export function createWindowAtlasTexture(): WindowAtlasTextureSet {
+  if (cachedWindowAtlas) return cachedWindowAtlas;
+
+  const size = 512;
+  const half = size / 2;
+
+  const cCanvas = document.createElement('canvas');
+  cCanvas.width = size;
+  cCanvas.height = size;
+  const ctx = cCanvas.getContext('2d')!;
+
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = size;
+  rCanvas.height = size;
+  const rCtx = rCanvas.getContext('2d')!;
+
+  const eCanvas = document.createElement('canvas');
+  eCanvas.width = size;
+  eCanvas.height = size;
+  const eCtx = eCanvas.getContext('2d')!;
+
+  ctx.fillStyle = '#181a1c';
+  ctx.fillRect(0, 0, size, size);
+  rCtx.fillStyle = '#e0e0e0';
+  rCtx.fillRect(0, 0, size, size);
+  eCtx.fillStyle = '#000000';
+  eCtx.fillRect(0, 0, size, size);
+
+  const drawSashBase = (ox: number, oy: number, warm: boolean, broken: boolean, shuttered: boolean) => {
+    const pad = 12;
+    const iw = half - pad * 2;
+    const ih = half - pad * 2;
+
+    // Outer recessed sash reveal
+    ctx.fillStyle = '#4e483e';
+    ctx.fillRect(ox, oy, half, half);
+    ctx.fillStyle = '#1f1d1a';
+    ctx.fillRect(ox + 6, oy + 6, half - 12, half - 12);
+
+    // Interior room backdrop + glass depth
+    const bg = ctx.createLinearGradient(ox, oy + pad, ox, oy + half - pad);
+    if (warm) {
+      bg.addColorStop(0.0, '#5a4a36');
+      bg.addColorStop(0.35, '#9d6e38');
+      bg.addColorStop(0.75, '#7e5226');
+      bg.addColorStop(1.0, '#3a2614');
+    } else if (broken) {
+      bg.addColorStop(0.0, '#101417');
+      bg.addColorStop(0.5, '#08090b');
+      bg.addColorStop(1.0, '#040506');
+    } else {
+      bg.addColorStop(0.0, '#2d3f4d');
+      bg.addColorStop(0.35, '#172027');
+      bg.addColorStop(0.75, '#0c1014');
+      bg.addColorStop(1.0, '#07090b');
+    }
+    ctx.fillStyle = bg;
+    ctx.fillRect(ox + pad, oy + pad, iw, ih);
+
+    // Glossy glass roughness inside opening (unless broken void or shuttered)
+    rCtx.fillStyle = broken ? '#c8c8c8' : shuttered ? '#d8d8d8' : '#262626';
+    rCtx.fillRect(ox + pad, oy + pad, iw, ih);
+
+    if (warm) {
+      // Subtle interior lamp glow on emissive map
+      const eg = eCtx.createRadialGradient(
+        ox + half * 0.5,
+        oy + half * 0.58,
+        12,
+        ox + half * 0.5,
+        oy + half * 0.52,
+        half * 0.44
+      );
+      eg.addColorStop(0.0, '#d89b48');
+      eg.addColorStop(0.55, '#6e471c');
+      eg.addColorStop(1.0, '#000000');
+      eCtx.fillStyle = eg;
+      eCtx.fillRect(ox + pad, oy + pad, iw, ih);
+
+      // Subtle dark interior furniture silhouette at bottom
+      ctx.fillStyle = 'rgba(26, 18, 12, 0.58)';
+      ctx.fillRect(ox + pad + 26, oy + half - pad - 54, iw - 52, 54);
+    }
+
+    if (!broken && !shuttered) {
+      // Soft draped European lace curtains on both sides
+      const cL = ctx.createLinearGradient(ox + pad, 0, ox + pad + 56, 0);
+      cL.addColorStop(0.0, warm ? 'rgba(220, 198, 160, 0.65)' : 'rgba(150, 144, 128, 0.48)');
+      cL.addColorStop(0.65, warm ? 'rgba(176, 150, 112, 0.25)' : 'rgba(104, 100, 88, 0.16)');
+      cL.addColorStop(1.0, 'rgba(40, 38, 34, 0)');
+      ctx.fillStyle = cL;
+      ctx.fillRect(ox + pad, oy + pad, 56, ih);
+
+      const cR = ctx.createLinearGradient(ox + half - pad, 0, ox + half - pad - 56, 0);
+      cR.addColorStop(0.0, warm ? 'rgba(214, 192, 154, 0.62)' : 'rgba(144, 138, 122, 0.44)');
+      cR.addColorStop(0.65, warm ? 'rgba(168, 142, 106, 0.22)' : 'rgba(98, 94, 82, 0.14)');
+      cR.addColorStop(1.0, 'rgba(40, 38, 34, 0)');
+      ctx.fillStyle = cR;
+      ctx.fillRect(ox + half - pad - 56, oy + pad, 56, ih);
+
+      // Diagonal cool sky reflection streak
+      ctx.fillStyle = 'rgba(166, 192, 214, 0.22)';
+      ctx.beginPath();
+      ctx.moveTo(ox + pad + 8, oy + pad);
+      ctx.lineTo(ox + pad + 106, oy + pad);
+      ctx.lineTo(ox + pad + 38, oy + half - pad);
+      ctx.lineTo(ox + pad + 8, oy + half - pad);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    if (broken) {
+      // Jagged glass shard corners reflecting cool sky
+      ctx.fillStyle = 'rgba(130, 158, 178, 0.42)';
+      ctx.beginPath();
+      ctx.moveTo(ox + pad, oy + pad);
+      ctx.lineTo(ox + pad + 64, oy + pad);
+      ctx.lineTo(ox + pad + 26, oy + pad + 52);
+      ctx.lineTo(ox + pad, oy + pad + 72);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(ox + half - pad, oy + half - pad);
+      ctx.lineTo(ox + half - pad - 58, oy + half - pad);
+      ctx.lineTo(ox + half - pad - 18, oy + half - pad - 48);
+      ctx.lineTo(ox + half - pad, oy + half - pad - 66);
+      ctx.closePath();
+      ctx.fill();
+
+      // Splintered diagonal timber barricade plank nailed inside frame
+      ctx.save();
+      ctx.translate(ox + half * 0.5, oy + half * 0.58);
+      ctx.rotate(-0.18);
+      ctx.fillStyle = '#6c573f';
+      ctx.fillRect(-half * 0.46, -15, half * 0.92, 30);
+      ctx.strokeStyle = '#382a1c';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(-half * 0.46, -15, half * 0.92, 30);
+      ctx.restore();
+    }
+
+    if (shuttered) {
+      // Slatted weathered wooden interior louvers
+      for (let sy = oy + pad; sy < oy + half - pad; sy += 16) {
+        ctx.fillStyle = '#5c5344';
+        ctx.fillRect(ox + pad, sy, iw, 12);
+        ctx.fillStyle = 'rgba(16, 14, 12, 0.62)';
+        ctx.fillRect(ox + pad, sy + 12, iw, 4);
+      }
+      // Subtle soot drip from top lintel
+      const soot = ctx.createLinearGradient(0, oy + pad, 0, oy + pad + 76);
+      soot.addColorStop(0, 'rgba(18, 16, 14, 0.52)');
+      soot.addColorStop(1, 'rgba(18, 16, 14, 0)');
+      ctx.fillStyle = soot;
+      ctx.fillRect(ox + pad, oy + pad, iw, 76);
+    }
+
+    // Crisp wooden cross-mullions (matte in roughnessMap, opaque black in emissiveMap)
+    ctx.fillStyle = '#4e483e';
+    ctx.fillRect(ox + half * 0.5 - 6, oy + pad - 2, 12, ih + 4);
+    ctx.fillRect(ox + pad - 2, oy + half * 0.42 - 5, iw + 4, 10);
+    ctx.fillStyle = 'rgba(162, 152, 134, 0.28)';
+    ctx.fillRect(ox + half * 0.5 - 6, oy + pad - 2, 3, ih + 4);
+    ctx.fillRect(ox + pad - 2, oy + half * 0.42 - 5, iw + 4, 2.5);
+
+    rCtx.fillStyle = '#dcdcdc';
+    rCtx.fillRect(ox + half * 0.5 - 6, oy + pad - 2, 12, ih + 4);
+    rCtx.fillRect(ox + pad - 2, oy + half * 0.42 - 5, iw + 4, 10);
+    eCtx.fillStyle = '#000000';
+    eCtx.fillRect(ox + half * 0.5 - 6, oy + pad - 2, 12, ih + 4);
+    eCtx.fillRect(ox + pad - 2, oy + half * 0.42 - 5, iw + 4, 10);
+
+    // Deep recess top AO & bottom sill dust grime
+    const topAO = ctx.createLinearGradient(0, oy + pad, 0, oy + pad + 38);
+    topAO.addColorStop(0, 'rgba(6, 6, 6, 0.72)');
+    topAO.addColorStop(1, 'rgba(6, 6, 6, 0)');
+    ctx.fillStyle = topAO;
+    ctx.fillRect(ox + pad, oy + pad, iw, 38);
+
+    const botGrime = ctx.createLinearGradient(0, oy + half - pad - 44, 0, oy + half - pad);
+    botGrime.addColorStop(0, 'rgba(20, 18, 14, 0)');
+    botGrime.addColorStop(1, 'rgba(16, 14, 11, 0.68)');
+    ctx.fillStyle = botGrime;
+    ctx.fillRect(ox + pad, oy + half - pad - 44, iw, 44);
+  };
+
+  // Canvas Y=0 is top (UV v=1 in Three.js flipY=true):
+  // Top-left (0,0) -> Variant 0 (curtains); Top-right (half,0) -> Variant 1 (warm glow)
+  // Bot-left (0,half) -> Variant 2 (broken); Bot-right (half,half) -> Variant 3 (shuttered)
+  drawSashBase(0, 0, false, false, false);
+  drawSashBase(half, 0, true, false, false);
+  drawSashBase(0, half, false, true, false);
+  drawSashBase(half, half, false, false, true);
+
+  cachedWindowAtlas = {
+    map: configureTexture(cCanvas, true, false),
+    roughnessMap: configureTexture(rCanvas, false, false),
+    emissiveMap: configureTexture(eCanvas, true, false),
+  };
+  return cachedWindowAtlas;
 }
 
 /**
@@ -1884,11 +2131,126 @@ export function createBarkTextures(): GroundTextureSet {
   cCtx.putImageData(cImg, 0, 0);
   bCtx.putImageData(bImg, 0, 0);
 
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size;
+  nCanvas.height = size;
+  writeSobelNormalMap(bImg.data, size, nCanvas, 1.85);
+
   cachedBark = {
     map: configureTexture(cCanvas, true, true),
     bumpMap: configureTexture(bCanvas, false, true),
+    normalMap: configureTexture(nCanvas, false, true),
   };
   return cachedBark;
+}
+
+let cachedBirchBark: GroundTextureSet | null = null;
+
+/**
+ * 256x256 seamless European silver-birch bark (creamy white peeling bark with dark horizontal lenticels + fissures).
+ */
+export function createBirchBarkTextures(): GroundTextureSet {
+  if (cachedBirchBark) return cachedBirchBark;
+
+  const size = 256;
+  const cCanvas = document.createElement('canvas');
+  cCanvas.width = size;
+  cCanvas.height = size;
+  const cCtx = cCanvas.getContext('2d')!;
+
+  const bCanvas = document.createElement('canvas');
+  bCanvas.width = size;
+  bCanvas.height = size;
+  const bCtx = bCanvas.getContext('2d')!;
+
+  const cImg = cCtx.createImageData(size, size);
+  const bImg = bCtx.createImageData(size, size);
+  const cd = cImg.data;
+  const bd = bImg.data;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const baseDark = Math.pow(Math.max(0, (v - 0.72) / 0.28), 1.4);
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const macro = periodicFbm(u, v, 5, 3, 6101);
+      const streak = periodicNoise(u * 0.5, v * 1.0, 28, 6203);
+      const fine = periodicNoise(u, v, 64, 6301);
+      const lenticel = streak > 0.78 ? Math.min(1, (streak - 0.78) * 7.5) : 0;
+
+      const whiteBase = 196 + (macro - 0.5) * 32 + (fine - 0.5) * 18;
+      const dark = Math.min(1, lenticel * 0.72 + baseDark * 0.78);
+      const r = whiteBase * (1 - dark) + 42 * dark;
+      const g = (whiteBase - 3) * (1 - dark) + 39 * dark;
+      const b = (whiteBase - 11) * (1 - dark) + 34 * dark;
+
+      const o = (y * size + x) * 4;
+      cd[o] = clampByte(r);
+      cd[o + 1] = clampByte(g);
+      cd[o + 2] = clampByte(b);
+      cd[o + 3] = 255;
+
+      const bv = clampByte(142 + (fine - 0.5) * 36 - lenticel * 64 - baseDark * 52);
+      bd[o] = bv;
+      bd[o + 1] = bv;
+      bd[o + 2] = bv;
+      bd[o + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size;
+  nCanvas.height = size;
+  writeSobelNormalMap(bImg.data, size, nCanvas, 1.55);
+
+  cachedBirchBark = {
+    map: configureTexture(cCanvas, true, true),
+    bumpMap: configureTexture(bCanvas, false, true),
+    normalMap: configureTexture(nCanvas, false, true),
+  };
+  return cachedBirchBark;
+}
+
+function loadBotanicalAtlasTexture(url: string, fallbackTex: THREE.CanvasTexture): THREE.Texture {
+  const tex = new THREE.Texture(fallbackTex.image as HTMLCanvasElement);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = currentMaxAnisotropy;
+  tex.needsUpdate = true;
+  registeredAnisoTextures.add(tex);
+
+  const img = new Image();
+  img.onload = () => {
+    tex.image = img;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = currentMaxAnisotropy;
+    tex.needsUpdate = true;
+  };
+  img.src = url;
+  return tex;
+}
+
+/**
+ * Loads the 4 crisp 1024px RGBA botanical foliage atlases (`leaf_oak.png`, `leaf_birch.png`,
+ * `leaf_spruce.png`, `grass_tuft.png`) with baked 16px RGB edge dilation (alpha bleed),
+ * mipmap trilinear filtering, ClampToEdgeWrapping, and dynamic GPU anisotropy.
+ */
+export function createBotanicalFoliageTextures(): BotanicalFoliageTextureSet {
+  if (cachedBotanicalFoliage) return cachedBotanicalFoliage;
+
+  cachedBotanicalFoliage = {
+    oak: loadBotanicalAtlasTexture(FOLIAGE_ASSETS.leaf_oak, createLeafBranchTexture()),
+    birch: loadBotanicalAtlasTexture(FOLIAGE_ASSETS.leaf_birch, createLeafBranchTexture()),
+    spruce: loadBotanicalAtlasTexture(FOLIAGE_ASSETS.leaf_spruce, createPineBranchTexture()),
+    grass: loadBotanicalAtlasTexture(FOLIAGE_ASSETS.grass_tuft, createGrassTuftTexture()),
+  };
+  return cachedBotanicalFoliage;
 }
 
 /**

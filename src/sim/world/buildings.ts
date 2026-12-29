@@ -1,6 +1,12 @@
-import type { BuildingWindowSlot, Faction, WorldBuildingState } from '../types';
+import type {
+  BuildingLandmarkKind,
+  BuildingRoofType,
+  BuildingWindowSlot,
+  Faction,
+  WorldBuildingState,
+} from '../types';
 
-export const BUILDING_FLOOR_HEIGHT = 3.2;
+export const BUILDING_FLOOR_HEIGHT = 3.0;
 export const BUILDING_PARAPET_HEIGHT = 0.95;
 
 export interface BuildingBlueprint {
@@ -12,6 +18,8 @@ export interface BuildingBlueprint {
   depth: number;
   floors: number; // 2 or 3 (roof is floor index = floors - 1)
   rotation: number;
+  roofType: BuildingRoofType;
+  landmarkKind: BuildingLandmarkKind;
 }
 
 /**
@@ -21,19 +29,19 @@ export interface BuildingBlueprint {
  */
 export const OSTKAMM_BUILDINGS: readonly BuildingBlueprint[] = [
   // Flag B village core (crossroads at 192, 192)
-  { id: 1, name: 'Kirche St. Martin', x: 171, z: 173, width: 11, depth: 13, floors: 3, rotation: 0.04 },
-  { id: 2, name: 'Rathaus', x: 212, z: 173, width: 12, depth: 10, floors: 3, rotation: -0.05 },
-  { id: 3, name: 'Gasthof Krone', x: 171, z: 212, width: 12, depth: 10, floors: 2, rotation: -0.06 },
-  { id: 4, name: 'Bäckerei', x: 211, z: 211, width: 10, depth: 9, floors: 2, rotation: 0.07 },
+  { id: 1, name: 'Kirche St. Martin', x: 171, z: 173, width: 11, depth: 13, floors: 3, rotation: 0.04, roofType: 'pitched_dormer', landmarkKind: 'CHURCH' },
+  { id: 2, name: 'Rathaus', x: 212, z: 173, width: 12, depth: 10, floors: 3, rotation: -0.05, roofType: 'flat_parapet', landmarkKind: 'TOWNHALL' },
+  { id: 3, name: 'Gasthof Krone', x: 171, z: 212, width: 12, depth: 10, floors: 2, rotation: -0.06, roofType: 'pitched_dormer', landmarkKind: 'INN' },
+  { id: 4, name: 'Bäckerei', x: 211, z: 211, width: 10, depth: 9, floors: 2, rotation: 0.07, roofType: 'pitched_dormer', landmarkKind: 'BAKERY' },
   // West & East village approach flanks
-  { id: 5, name: 'Bauernhaus West', x: 152, z: 178, width: 10, depth: 8, floors: 2, rotation: 0.1 },
-  { id: 6, name: 'Scheune Ost', x: 232, z: 207, width: 12, depth: 9, floors: 2, rotation: -0.09 },
+  { id: 5, name: 'Bauernhaus West', x: 152, z: 178, width: 10, depth: 8, floors: 2, rotation: 0.1, roofType: 'pitched_dormer', landmarkKind: 'FARMHOUSE' },
+  { id: 6, name: 'Scheune Ost', x: 232, z: 207, width: 12, depth: 9, floors: 2, rotation: -0.09, roofType: 'pitched_dormer', landmarkKind: 'BARN' },
   // Northern saddle approaches (Flag A at 192, 86)
-  { id: 7, name: 'Forsthaus Nord', x: 164, z: 118, width: 10, depth: 8, floors: 2, rotation: 0.14 },
-  { id: 8, name: 'Wachturm Nord', x: 211, z: 112, width: 8.5, depth: 8.5, floors: 3, rotation: 0.0 },
+  { id: 7, name: 'Forsthaus Nord', x: 164, z: 118, width: 10, depth: 8, floors: 2, rotation: 0.14, roofType: 'pitched_dormer', landmarkKind: 'FORESTER' },
+  { id: 8, name: 'Wachturm Nord', x: 211, z: 112, width: 8.5, depth: 8.5, floors: 3, rotation: 0.0, roofType: 'flat_parapet', landmarkKind: 'WATCHTOWER' },
   // Southern saddle approaches (Flag C at 192, 298)
-  { id: 9, name: 'Mühle Süd', x: 173, z: 274, width: 11, depth: 9, floors: 2, rotation: -0.12 },
-  { id: 10, name: 'Speicher Süd', x: 219, z: 270, width: 10, depth: 9, floors: 3, rotation: 0.06 },
+  { id: 9, name: 'Mühle Süd', x: 173, z: 274, width: 11, depth: 9, floors: 2, rotation: -0.12, roofType: 'pitched_dormer', landmarkKind: 'MILL' },
+  { id: 10, name: 'Speicher Süd', x: 219, z: 270, width: 10, depth: 9, floors: 3, rotation: 0.06, roofType: 'flat_parapet', landmarkKind: 'GRANARY' },
 ];
 
 export interface BuildingPad {
@@ -107,7 +115,7 @@ function buildWindowSlots(
     const worldZ = bp.z + localX * sin + localZ * cos;
     const normalX = localNx * cos - localNz * sin;
     const normalZ = localNx * sin + localNz * cos;
-    const worldY = baseY + floor * BUILDING_FLOOR_HEIGHT + (isRoof ? 0.0 : 1.05);
+    const worldY = baseY + floor * BUILDING_FLOOR_HEIGHT;
     slots.push({
       id: nextId++,
       floor,
@@ -193,6 +201,8 @@ export class BuildingSystem {
         depth: bp.depth,
         floors: bp.floors,
         rotation: bp.rotation,
+        roofType: bp.roofType,
+        landmarkKind: bp.landmarkKind,
         hp: maxHp,
         maxHp,
         intactFloors: bp.floors,
@@ -391,11 +401,16 @@ export class BuildingSystem {
 
   deserialize(data: SerializedBuildingsState): void {
     this.nextSlotId = data.nextSlotId;
-    this.buildings = data.buildings.map((b) => ({
-      ...b,
-      occupantIds: [...b.occupantIds],
-      windows: b.windows.map((w) => ({ ...w })),
-    }));
+    this.buildings = data.buildings.map((b) => {
+      const bp = OSTKAMM_BUILDINGS.find((o) => o.id === b.id);
+      return {
+        ...b,
+        roofType: b.roofType ?? bp?.roofType ?? 'pitched_dormer',
+        landmarkKind: b.landmarkKind ?? bp?.landmarkKind ?? 'FARMHOUSE',
+        occupantIds: [...b.occupantIds],
+        windows: b.windows.map((w) => ({ ...w })),
+      };
+    });
     this.byId.clear();
     for (const b of this.buildings) {
       this.byId.set(b.id, b);

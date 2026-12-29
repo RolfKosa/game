@@ -8,7 +8,14 @@ import {
 } from '../constants';
 import type { BuildingState, Faction, SoldierState, Vec2 } from '../types';
 import { downOrKillSoldier } from '../combat/ballistics';
-import { awardSoldierXp, dist2D, type SimContext } from '../combat/context';
+import {
+  awardSoldierXp,
+  clamp,
+  dist2D,
+  normalizeAngle,
+  stepAngleToward,
+  type SimContext,
+} from '../combat/context';
 
 // Per-rescuer stabilizing timer stored outside SoldierState for zero contract drift
 const stabilizeTimers = new WeakMap<SoldierState, number>();
@@ -43,6 +50,7 @@ function resetRescuer(rescuer: SoldierState): void {
   rescuer.rescueTargetId = null;
   rescuer.rescuePartnerId = null;
   rescuer.ropeAnchor = null;
+  rescuer.turnVel = 0;
   stabilizeTimers.delete(rescuer);
 }
 
@@ -54,6 +62,11 @@ function completeRevive(ctx: SimContext, casualty: SoldierState, rescuer: Soldie
   casualty.morale = Math.min(100, casualty.morale + 25);
   casualty.posture = 'CROUCH';
   casualty.beingRescuedById = null;
+  casualty.vx = 0;
+  casualty.vz = 0;
+  casualty.speed = 0;
+  casualty.turnVel = 0;
+  casualty.y = ctx.world.getHeightAt(casualty.x, casualty.z);
 
   rescuer.rescues += 1;
   awardSoldierXp(rescuer, 1.4);
@@ -65,18 +78,58 @@ function completeRevive(ctx: SimContext, casualty: SoldierState, rescuer: Soldie
   }
 }
 
-function moveSoldierDirect(ctx: SimContext, soldier: SoldierState, tx: number, tz: number, speed: number, dt: number): number {
+function moveSoldierDirect(
+  ctx: SimContext,
+  soldier: SoldierState,
+  tx: number,
+  tz: number,
+  maxSpeed: number,
+  dt: number
+): number {
   const dx = tx - soldier.x;
   const dz = tz - soldier.z;
   const d = Math.hypot(dx, dz);
-  if (d < 0.05) return 0;
-  const step = Math.min(d, speed * dt);
-  soldier.x += (dx / d) * step;
-  soldier.z += (dz / d) * step;
+  if (d < 0.05) {
+    soldier.vx = 0;
+    soldier.vz = 0;
+    soldier.speed = 0;
+    soldier.turnVel = 0;
+    soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
+    return 0;
+  }
+
+  const desiredSpeed = d < 1.2 ? Math.max(0.75, maxSpeed * (d / 1.2)) : maxSpeed;
+  const desVx = (dx / d) * desiredSpeed;
+  const desVz = (dz / d) * desiredSpeed;
+  const curSpeed = Math.hypot(soldier.vx, soldier.vz);
+  const dvx = desVx - soldier.vx;
+  const dvz = desVz - soldier.vz;
+  const dv = Math.hypot(dvx, dvz);
+  const accelRate = desiredSpeed < curSpeed ? 18.0 : 14.0;
+  const maxDelta = accelRate * dt;
+
+  if (dv <= maxDelta) {
+    soldier.vx = desVx;
+    soldier.vz = desVz;
+  } else {
+    soldier.vx += (dvx / dv) * maxDelta;
+    soldier.vz += (dvz / dv) * maxDelta;
+  }
+  soldier.speed = Math.hypot(soldier.vx, soldier.vz);
+
+  const step = Math.min(d, soldier.speed * dt);
+  const moveDirX = soldier.speed > 0.05 ? soldier.vx / soldier.speed : dx / d;
+  const moveDirZ = soldier.speed > 0.05 ? soldier.vz / soldier.speed : dz / d;
+  soldier.x = clamp(soldier.x + moveDirX * step, 3, ctx.world.mapSize - 3);
+  soldier.z = clamp(soldier.z + moveDirZ * step, 3, ctx.world.mapSize - 3);
   soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
-  soldier.facing = Math.atan2(dx, dz);
+
+  const prevFacing = soldier.facing;
+  const desiredHeading = Math.atan2(dx, dz);
+  soldier.facing = stepAngleToward(soldier.facing, desiredHeading, 10.0 * dt);
+  soldier.turnVel = normalizeAngle(soldier.facing - prevFacing) / Math.max(dt, 1e-4);
   soldier.inTrenchId = ctx.world.getTrenchAt(soldier.x, soldier.z)?.id ?? null;
-  return d - step;
+  return Math.hypot(tx - soldier.x, tz - soldier.z);
 }
 
 export function stepMedicRescue(ctx: SimContext, dt: number): void {
@@ -181,6 +234,11 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
       const anchor = r.ropeAnchor ?? { x: r.x, y: r.y + 0.6, z: r.z };
       r.ropeAnchor = anchor;
       r.posture = r.inTrenchId !== null ? 'CROUCH' : 'PRONE';
+      r.vx = 0;
+      r.vz = 0;
+      r.speed = 0;
+      r.turnVel = 0;
+      r.y = ctx.world.getHeightAt(r.x, r.z);
       cas.posture = 'DRAGGED';
       cas.beingRescuedById = r.id;
 
@@ -191,12 +249,18 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
         // Pulled safely into cover! Stabilize right here.
         r.ropeAnchor = null;
         r.rescueState = 'STABILIZING';
+        cas.vx = 0;
+        cas.vz = 0;
+        cas.speed = 0;
         stabilizeTimers.set(r, isMedic ? REVIVE_TIME_MEDIC * 0.75 : REVIVE_TIME_ALLY * 0.7);
       } else {
         const step = Math.min(d, ROPE_REEL_SPEED * dt);
         cas.x += (dx / d) * step;
         cas.z += (dz / d) * step;
         cas.y = ctx.world.getHeightAt(cas.x, cas.z);
+        cas.vx = (dx / d) * (step / Math.max(dt, 1e-4));
+        cas.vz = (dz / d) * (step / Math.max(dt, 1e-4));
+        cas.speed = Math.hypot(cas.vx, cas.vz);
         cas.inTrenchId = ctx.world.getTrenchAt(cas.x, cas.z)?.id ?? null;
       }
       continue;
@@ -212,6 +276,10 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
       }
       if (rem <= 1.8) {
         r.rescueState = 'STABILIZING';
+        r.vx = 0;
+        r.vz = 0;
+        r.speed = 0;
+        r.turnVel = 0;
         const dur = partner && partner.alive && !partner.downed
           ? REVIVE_TIME_MEDIC * 0.55
           : isMedic
@@ -220,6 +288,10 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
         stabilizeTimers.set(r, dur);
         if (partner && partner.alive && !partner.downed) {
           partner.rescueState = 'STABILIZING';
+          partner.vx = 0;
+          partner.vz = 0;
+          partner.speed = 0;
+          partner.turnVel = 0;
         }
       }
       continue;
@@ -227,11 +299,21 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
 
     if (r.rescueState === 'STABILIZING') {
       r.posture = 'CROUCH';
+      r.vx = 0;
+      r.vz = 0;
+      r.speed = 0;
+      r.turnVel = 0;
+      r.y = ctx.world.getHeightAt(r.x, r.z);
       const tLeft = (stabilizeTimers.get(r) ?? (isMedic ? REVIVE_TIME_MEDIC : REVIVE_TIME_ALLY)) - dt;
       stabilizeTimers.set(r, tLeft);
       if (partner && partner.alive && !partner.downed) {
         processedPartners.add(partner.id);
         partner.posture = 'CROUCH';
+        partner.vx = 0;
+        partner.vz = 0;
+        partner.speed = 0;
+        partner.turnVel = 0;
+        partner.y = ctx.world.getHeightAt(partner.x, partner.z);
       }
       if (tLeft <= 0) {
         const tent = getNearestMedicTent(ctx, r.faction, r.x, r.z);
@@ -273,12 +355,16 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
       const rem = moveSoldierDirect(ctx, r, goal.x, goal.z, 3.25, dt);
 
       // Partner walks slightly behind carrying rear stretcher handles
-      const backX = r.x - Math.sin(r.facing) * 2.1;
-      const backZ = r.z - Math.cos(r.facing) * 2.1;
+      const backX = clamp(r.x - Math.sin(r.facing) * 2.1, 3, ctx.world.mapSize - 3);
+      const backZ = clamp(r.z - Math.cos(r.facing) * 2.1, 3, ctx.world.mapSize - 3);
       partner.x = backX;
       partner.z = backZ;
       partner.y = ctx.world.getHeightAt(backX, backZ);
       partner.facing = r.facing;
+      partner.vx = r.vx;
+      partner.vz = r.vz;
+      partner.speed = r.speed;
+      partner.turnVel = r.turnVel;
 
       // Casualty rests suspended on the stretcher between both bearers
       cas.x = (r.x + partner.x) * 0.5;
@@ -286,6 +372,10 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
       cas.y = ctx.world.getHeightAt(cas.x, cas.z) + 0.35;
       cas.posture = 'CARRIED';
       cas.facing = r.facing;
+      cas.vx = 0;
+      cas.vz = 0;
+      cas.speed = 0;
+      cas.turnVel = 0;
 
       if (!tent || rem <= MEDIC_TENT_HEAL_RADIUS * 0.72) {
         completeRevive(ctx, cas, r);
@@ -303,11 +393,15 @@ export function stepMedicRescue(ctx: SimContext, dt: number): void {
       const rem = moveSoldierDirect(ctx, r, goal.x, goal.z, 2.05, dt);
 
       // Casualty dragged directly behind surviving rescuer
-      cas.x = r.x - Math.sin(r.facing) * 1.1;
-      cas.z = r.z - Math.cos(r.facing) * 1.1;
+      cas.x = clamp(r.x - Math.sin(r.facing) * 1.1, 3, ctx.world.mapSize - 3);
+      cas.z = clamp(r.z - Math.cos(r.facing) * 1.1, 3, ctx.world.mapSize - 3);
       cas.y = ctx.world.getHeightAt(cas.x, cas.z);
       cas.posture = 'DRAGGED';
       cas.facing = r.facing;
+      cas.vx = 0;
+      cas.vz = 0;
+      cas.speed = 0;
+      cas.turnVel = 0;
 
       if (!tent || rem <= MEDIC_TENT_HEAL_RADIUS * 0.75) {
         completeRevive(ctx, cas, r);

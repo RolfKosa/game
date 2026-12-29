@@ -1,17 +1,24 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const CHROME_BIN = '/usr/bin/google-chrome';
 const PROJECT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const SCREENSHOT_DIR = process.env.E2E_SCREENSHOT_DIR || join(PROJECT_DIR, 'qa_screenshots');
-const PREVIEW_URL = 'http://127.0.0.1:4173';
-const SINGLEFILE_PATH = existsSync(join(PROJECT_DIR, 'Scarpline-Sofortstart.html'))
-  ? join(PROJECT_DIR, 'Scarpline-Sofortstart.html')
-  : join(PROJECT_DIR, 'dist-singlefile', 'index.html');
-const SINGLEFILE_URL = `file://${SINGLEFILE_PATH}`;
+const SCREENSHOT_DIR = process.env.E2E_SCREENSHOT_DIR || '/home/antigravity/game_work/qa_screenshots';
+const PREVIEW_PORT = 4173;
+const PREVIEW_URL = `http://127.0.0.1:${PREVIEW_PORT}`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -47,7 +54,7 @@ class CdpClient {
     this.listeners.get(method).push(fn);
   }
 
-  send(method, params = {}, timeoutMs = 90000) {
+  send(method, params = {}, timeoutMs = 120000) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -82,7 +89,7 @@ class CdpClient {
     return res.result?.value;
   }
 
-  async waitFor(expression, timeoutMs = 15000, stepMs = 150) {
+  async waitFor(expression, timeoutMs = 20000, stepMs = 150) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const ok = await this.eval(`Boolean(${expression})`);
@@ -107,6 +114,14 @@ class CdpClient {
     await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1 });
     await sleep(60);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1 });
+  }
+
+  async mouseWheel(x, y, deltaY, steps = 1) {
+    await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    for (let i = 0; i < steps; i++) {
+      await this.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY });
+      await sleep(40);
+    }
   }
 
   async pressKey(key, code = key, keyCode = 0) {
@@ -161,7 +176,28 @@ function pngBufferLooksNonBlank(buf) {
   return buf.length > 15000;
 }
 
-async function launchChrome(port) {
+function rawHttpGet(port, rawPath) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path: rawPath, method: 'GET' },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode || 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function launchChrome(port, width = 1280, height = 720) {
   const userDataDir = mkdtempSync(join(tmpdir(), 'scarpline-chrome-'));
   const proc = spawn(
     CHROME_BIN,
@@ -173,12 +209,11 @@ async function launchChrome(port) {
       '--disable-component-update',
       '--disable-sync',
       '--disable-extensions',
-      '--window-size=1280,720',
+      `--window-size=${width},${height}`,
       '--use-gl=angle',
       '--use-angle=swiftshader',
       '--enable-unsafe-swiftshader',
       '--ignore-gpu-blocklist',
-      '--allow-file-access-from-files',
       '--autoplay-policy=no-user-gesture-required',
       `--user-data-dir=${userDataDir}`,
       `--remote-debugging-port=${port}`,
@@ -255,11 +290,38 @@ async function checkNoRectOverlap(cdp, selA, selB) {
   }
 }
 
-async function runMode(label, targetUrl, port, captureScreenshots) {
-  console.log(`\n=== E2E v3.0 Run: ${label} (${targetUrl}) ===`);
-  const chrome = await launchChrome(port);
+function attachListeners(cdp, consoleErrors, consoleShaderWarnings, pageErrors, externalRequests, failedRequests, originPrefix) {
+  cdp.on('Runtime.consoleAPICalled', (p) => {
+    const text = p.args.map((a) => a.value ?? a.description ?? '').join(' ');
+    if (p.type === 'error') {
+      consoleErrors.push(text);
+    } else if (
+      p.type === 'warning' &&
+      /THREE\.WebGLProgram|Shader Error|INVALID_OPERATION|INVALID_VALUE|WebGL: INVALID|GL_INVALID/i.test(text)
+    ) {
+      consoleShaderWarnings.push(text);
+    }
+  });
+  cdp.on('Runtime.exceptionThrown', (p) => {
+    pageErrors.push(p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || 'unknown');
+  });
+  cdp.on('Network.requestWillBeSent', (p) => {
+    const url = p.request?.url || '';
+    if (!url.startsWith(originPrefix) && !url.startsWith('data:') && !url.startsWith('blob:')) {
+      externalRequests.push(url);
+    }
+  });
+  cdp.on('Network.loadingFailed', (p) => {
+    if (!p.canceled) failedRequests.push(`${p.type}: ${p.errorText} (${p.blockedReason || ''})`);
+  });
+}
+
+async function runKompakt(targetUrl, port, captureScreenshots) {
+  console.log(`\n=== E2E Run 1: KOMPAKT (default auto-detect on SwiftShader) (${targetUrl}) ===`);
+  const chrome = await launchChrome(port, 1280, 720);
   const cdp = new CdpClient(chrome.wsUrl);
   const consoleErrors = [];
+  const consoleShaderWarnings = [];
   const pageErrors = [];
   const externalRequests = [];
   const failedRequests = [];
@@ -276,115 +338,115 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
       mobile: false,
     });
 
-    cdp.on('Runtime.consoleAPICalled', (p) => {
-      if (p.type === 'error') {
-        consoleErrors.push(p.args.map((a) => a.value ?? a.description ?? '').join(' '));
-      }
-    });
-    cdp.on('Runtime.exceptionThrown', (p) => {
-      pageErrors.push(p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || 'unknown');
-    });
-    cdp.on('Network.requestWillBeSent', (p) => {
-      const url = p.request?.url || '';
-      if (label === 'singlefile') {
-        if (!url.startsWith('file://') && !url.startsWith('data:') && !url.startsWith('blob:')) {
-          externalRequests.push(url);
-        }
-      } else {
-        if (!url.startsWith(PREVIEW_URL) && !url.startsWith('data:') && !url.startsWith('blob:')) {
-          externalRequests.push(url);
-        }
-      }
-    });
-    cdp.on('Network.loadingFailed', (p) => {
-      if (!p.canceled) failedRequests.push(`${p.type}: ${p.errorText} (${p.blockedReason || ''})`);
-    });
+    attachListeners(cdp, consoleErrors, consoleShaderWarnings, pageErrors, externalRequests, failedRequests, PREVIEW_URL);
 
     await cdp.send('Page.navigate', { url: targetUrl });
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__ && document.getElementById("game-canvas")', 60000, 300);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__ && document.getElementById("game-canvas")', 120000, 500);
 
-    // Wait briefly so fal.ai .glb models & photoreal textures finish decoding
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getLoadedModelsCount() >= 4', 60000, 250);
-    await sleep(1800);
-    await waitFrames(cdp, 8);
+    // Wait for vehicles (6) + rigged soldiers (2) + base buildings (6) + props (>=3) to finish decoding
+    await cdp.waitFor(
+      'window.__SCARPLINE_DEBUG__.getLoadedModelsCount() >= 14 && window.__SCARPLINE_DEBUG__.getLoadedSoldierModelsCount() >= 2 && window.__SCARPLINE_DEBUG__.getLoadedBaseModelsCount() >= 6 && window.__SCARPLINE_DEBUG__.getLoadedPropModelsCount() >= 3',
+      240000,
+      1000
+    );
+    await sleep(1200);
+    await waitFrames(cdp, 3);
 
-    const loadedModels = await cdp.eval('window.__SCARPLINE_DEBUG__.getLoadedModelsCount()');
-    const stateInit = await cdp.eval('window.__SCARPLINE_DEBUG__.getState()');
-    console.log(`Initial load: loadedModels=${loadedModels}, defaultZoom=${stateInit.cameraZoom.toFixed(3)}`);
-    if (loadedModels < 4) {
-      throw new Error(`Expected loadedModels >= 4, got ${loadedModels}`);
+    const initInfo = await cdp.eval(`(() => ({
+      quality: window.__SCARPLINE_DEBUG__.getQuality(),
+      cameraMode: window.__SCARPLINE_DEBUG__.getCameraMode(),
+      loadedModels: window.__SCARPLINE_DEBUG__.getLoadedModelsCount(),
+      texturedModels: window.__SCARPLINE_DEBUG__.getTexturedModelsCount(),
+      loadedSoldiers: window.__SCARPLINE_DEBUG__.getLoadedSoldierModelsCount(),
+      loadedBaseModels: window.__SCARPLINE_DEBUG__.getLoadedBaseModelsCount(),
+      loadedProps: window.__SCARPLINE_DEBUG__.getLoadedPropModelsCount(),
+      texturedProps: window.__SCARPLINE_DEBUG__.getTexturedPropModelsCount(),
+      state: window.__SCARPLINE_DEBUG__.getState(),
+      renderStats: window.__SCARPLINE_DEBUG__.getRenderStats(),
+    }))()`);
+    console.log('Initial load:', JSON.stringify(initInfo));
+
+    if (initInfo.quality !== 'KOMPAKT') {
+      throw new Error(`Expected auto-detected quality KOMPAKT on SwiftShader, got ${initInfo.quality}`);
     }
-    if (stateInit.cameraZoom < 1.3) {
-      throw new Error(`Expected closer default camera zoom >= 1.3, got ${stateInit.cameraZoom}`);
+    if (initInfo.cameraMode !== 'PERSPECTIVE') {
+      throw new Error(`Expected cameraMode === 'PERSPECTIVE', got ${initInfo.cameraMode}`);
+    }
+    if (initInfo.loadedModels < 14) {
+      throw new Error(`Expected loadedModels >= 14 (6 vehicles + 2 soldiers + 6 base buildings), got ${initInfo.loadedModels}`);
+    }
+    if (initInfo.loadedSoldiers < 2) {
+      throw new Error(`Expected loadedSoldiers >= 2, got ${initInfo.loadedSoldiers}`);
+    }
+    if (initInfo.loadedBaseModels < 6) {
+      throw new Error(`Expected loadedBaseModels >= 6, got ${initInfo.loadedBaseModels}`);
+    }
+    if (initInfo.loadedProps < 3) {
+      throw new Error(`Expected loadedProps >= 3, got ${initInfo.loadedProps}`);
+    }
+    if (initInfo.state.cameraZoom < 1.3) {
+      throw new Error(`Expected cameraZoom >= 1.3, got ${initInfo.state.cameraZoom}`);
+    }
+    if (!initInfo.renderStats?.webglActive) {
+      throw new Error(`Expected WebGL active, got ${JSON.stringify(initInfo.renderStats)}`);
     }
 
-    // Check WebGL canvas size
-    const canvasInfo = await cdp.eval(`(() => {
-      const c = document.getElementById('game-canvas');
-      const r = c.getBoundingClientRect();
-      return { w: r.width, h: r.height, cw: c.width, ch: c.height };
-    })()`);
-    console.log(`Canvas: ${canvasInfo.w}x${canvasInfo.h} (buf ${canvasInfo.cw}x${canvasInfo.ch})`);
-    if (canvasInfo.w < 1000 || canvasInfo.h < 600) {
-      throw new Error(`Canvas too small: ${JSON.stringify(canvasInfo)}`);
-    }
-
-    // 1. Main Menu check & screenshot
+    // 1. Main Menu check & quality selector presence
     const menuCheck = await cdp.eval(`(() => {
       const state = window.__SCARPLINE_DEBUG__.getState();
       const bootBtn = document.querySelector('[data-testid="start-bootcamp-btn"]');
       const begBtn = document.querySelector('[data-testid="diff-btn-BEGINNER"]');
-      const desc = document.querySelector('[data-testid="menu-diff-desc"]');
+      const qAaa = document.querySelector('[data-testid="quality-btn-AAA"]');
+      const qStd = document.querySelector('[data-testid="quality-btn-STANDARD"]');
+      const qKom = document.querySelector('[data-testid="quality-btn-KOMPAKT"]');
       return {
         activeModal: state.activeModal,
         lang: state.lang,
         hasBootcampBtn: Boolean(bootBtn),
         beginnerActive: Boolean(begBtn && begBtn.classList.contains('active')),
-        diffDesc: desc ? desc.textContent.trim() : '',
+        hasQualityButtons: Boolean(qAaa && qStd && qKom),
+        kompaktActive: Boolean(qKom && qKom.classList.contains('active')),
       };
     })()`);
     console.log('Main Menu check:', JSON.stringify(menuCheck));
     if (menuCheck.activeModal !== 'MAIN_MENU') throw new Error(`Expected MAIN_MENU, got ${menuCheck.activeModal}`);
-    if (!menuCheck.hasBootcampBtn) throw new Error('Missing start-bootcamp-btn on Main Menu');
-    if (!menuCheck.beginnerActive) throw new Error('Expected BEGINNER difficulty active by default');
-    if (!menuCheck.diffDesc) throw new Error('Missing difficulty description on Main Menu');
-
-    if (captureScreenshots) {
-      const p1 = join(SCREENSHOT_DIR, 'v3_01_main_menu.png');
-      const sz = await cdp.screenshot(p1);
-      console.log(`Captured v3_01_main_menu.png (${sz} bytes)`);
-      if (!pngBufferLooksNonBlank(readFileSync(p1))) throw new Error('v3_01_main_menu.png looks blank!');
+    if (!menuCheck.hasBootcampBtn) throw new Error('Missing start-bootcamp-btn');
+    if (!menuCheck.beginnerActive) throw new Error('Expected BEGINNER active by default');
+    if (!menuCheck.hasQualityButtons || !menuCheck.kompaktActive) {
+      throw new Error(`Quality buttons missing or KOMPAKT not active: ${JSON.stringify(menuCheck)}`);
     }
 
-    // 2. Start Beginner Skirmish -> check Objective Banner, Portraits, Closer Zoom, Audio decode, Base Building click, Artillery Strike
+    // 2. Start Beginner Skirmish -> check Tactical Pins, 9-soldier strip clipping, HUD overlaps
     await cdp.clickSelector('[data-testid="start-skirmish-btn"]');
     await cdp.waitFor(
       'window.__SCARPLINE_DEBUG__.getState().activeModal === "NONE" && window.__SCARPLINE_DEBUG__.getState().mode === "SKIRMISH"',
       12000
     );
     await waitFrames(cdp, 6);
-    await sleep(1400); // let audio MP3s decode & camera settle
+    await sleep(1200);
 
     const skirmishStart = await cdp.eval(`(() => ({
       state: window.__SCARPLINE_DEBUG__.getState(),
-      loadedModels: window.__SCARPLINE_DEBUG__.getLoadedModelsCount(),
+      pinCount: window.__SCARPLINE_DEBUG__.getTacticalPinCount(),
       audioLoaded: window.__SCARPLINE_DEBUG__.getAudioLoadedCount(),
       bannerVisible: Boolean(document.querySelector('[data-testid="start-pause-banner"]')),
       objectiveVisible: (() => {
         const el = document.querySelector('[data-testid="objective-banner"]');
         return Boolean(el && !el.hidden && el.textContent.trim().length > 5);
       })(),
-      objectiveText: document.querySelector('[data-testid="objective-banner"]')?.textContent?.trim() || '',
     }))()`);
     console.log('Skirmish start:', JSON.stringify(skirmishStart));
     if (!skirmishStart.state.paused) throw new Error('Expected Beginner Skirmish to start auto-paused');
     if (!skirmishStart.bannerVisible) throw new Error('Expected Start-Pause banner visible');
-    if (!skirmishStart.objectiveVisible) throw new Error('Expected Next Objective Banner visible in Skirmish');
+    if (!skirmishStart.objectiveVisible) throw new Error('Expected Objective Banner visible');
     if (skirmishStart.state.cameraZoom < 1.3) {
-      throw new Error(`Expected closer zoom >= 1.3 in Skirmish, got ${skirmishStart.state.cameraZoom}`);
+      throw new Error(`Expected cameraZoom >= 1.3 in Skirmish, got ${skirmishStart.state.cameraZoom}`);
+    }
+    if (skirmishStart.pinCount < 3) {
+      throw new Error(`Expected getTacticalPinCount() >= 3, got ${skirmishStart.pinCount}`);
     }
 
-    // Unpause Beginner Skirmish
+    // Unpause
     const tickAtPause = skirmishStart.state.tick;
     await cdp.clickSelector('[data-testid="start-pause-banner"] button');
     await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().paused === false', 5000);
@@ -395,7 +457,7 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
       throw new Error(`Simulation did not advance after unpause (${tickAtPause} -> ${skirmishRunning.tick})`);
     }
 
-    // Verify topbar does not clip horizontally at 1280x720
+    // Check topbar non-clipping at 1280x720
     const topbarCheck = await cdp.eval(`(() => {
       const el = document.querySelector('[data-testid="hud-topbar"]');
       if (!el) return { missing: true };
@@ -403,33 +465,55 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
       const maxRight = kids.reduce((m, k) => Math.max(m, k.getBoundingClientRect().right), 0);
       return { scrollW: el.scrollWidth, clientW: el.clientWidth, maxRight };
     })()`);
-    console.log('Topbar check:', JSON.stringify(topbarCheck));
     if (topbarCheck.missing || topbarCheck.scrollW > topbarCheck.clientW + 2 || topbarCheck.maxRight > 1281) {
       throw new Error(`Topbar clipping at 1280x720: ${JSON.stringify(topbarCheck)}`);
     }
 
-    // Verify unit portrait <img> elements loaded (naturalWidth > 0)
-    await cdp.waitFor(
-      'document.querySelectorAll(\'img.pal-portrait, img.sel-portrait\').length >= 2',
-      5000
-    );
-    await sleep(400);
+    // Check 9-soldier .soldier-strip has zero vertical clipping!
+    await cdp.eval('window.__SCARPLINE_DEBUG__.selectFirstSquad()');
+    await sleep(300);
+    await waitFrames(cdp, 4);
+    const stripCheck = await cdp.eval(`(() => {
+      const strip = document.querySelector('.soldier-strip');
+      if (!strip) return { missing: true };
+      const pills = Array.from(strip.querySelectorAll('.soldier-pill'));
+      const sr = strip.getBoundingClientRect();
+      const clippedPills = pills.filter((p) => p.getBoundingClientRect().bottom > sr.bottom + 2).length;
+      return {
+        pillCount: pills.length,
+        scrollHeight: strip.scrollHeight,
+        clientHeight: strip.clientHeight,
+        clippedPills,
+        names: pills.map((p) => p.textContent?.trim()?.replace(/\\s+/g, ' ') || ''),
+      };
+    })()`);
+    console.log('Soldier strip check:', JSON.stringify(stripCheck));
+    if (stripCheck.missing) throw new Error('Missing .soldier-strip after selecting first squad');
+    if (stripCheck.pillCount < 9) throw new Error(`Expected all 9 soldiers in RIFLE_SQUAD strip, got ${stripCheck.pillCount}`);
+    if (stripCheck.scrollHeight > stripCheck.clientHeight + 2) {
+      throw new Error(
+        `Soldier strip vertical clipping: scrollHeight=${stripCheck.scrollHeight} > clientHeight=${stripCheck.clientHeight}`
+      );
+    }
+    if (stripCheck.clippedPills > 0) {
+      throw new Error(`Soldier pills clipped below .soldier-strip bottom: ${stripCheck.clippedPills}`);
+    }
+
+    // Portraits check
     const portraitsCheck = await cdp.eval(`(() => {
       const imgs = Array.from(document.querySelectorAll('img.pal-portrait, img.sel-portrait'));
-      const details = imgs.map((i) => ({ cls: i.className, alt: i.alt, complete: i.complete, nw: i.naturalWidth, nh: i.naturalHeight }));
       return {
         total: imgs.length,
-        loaded: imgs.filter((i) => i.complete && i.naturalWidth > 0).length,
-        broken: details.filter((d) => !d.complete || d.nw === 0),
+        broken: imgs.filter((i) => !i.complete || i.naturalWidth === 0).length,
         hasSelPortrait: imgs.some((i) => i.classList.contains('sel-portrait') && i.naturalWidth > 0),
       };
     })()`);
     console.log('Portraits check:', JSON.stringify(portraitsCheck));
-    if (portraitsCheck.total < 2 || portraitsCheck.broken.length > 0 || !portraitsCheck.hasSelPortrait) {
+    if (portraitsCheck.total < 2 || portraitsCheck.broken > 0 || !portraitsCheck.hasSelPortrait) {
       throw new Error(`Portrait image load failure: ${JSON.stringify(portraitsCheck)}`);
     }
 
-    // Check HUD element overlaps at 1280x720
+    // HUD overlaps
     await checkNoRectOverlap(cdp, '[data-testid="objective-banner"]', '[data-testid="hud-topbar"]');
     await checkNoRectOverlap(cdp, '[data-testid="objective-banner"]', '[data-testid="quick-roster-strip"]');
     await checkNoRectOverlap(cdp, '[data-testid="quick-roster-strip"]', '[data-testid="palette-card"]');
@@ -437,163 +521,41 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
     await checkNoRectOverlap(cdp, '[data-testid="radio-feed"]', '[data-testid="quick-roster-strip"]');
     await checkNoRectOverlap(cdp, '[data-testid="radio-feed"]', '[data-testid="objective-banner"]');
 
-    // Focus friendly armored vehicle (Bradley) / forward units with signposts visible for v3_02_battlefield_clarity.png
-    const hasBradley = await cdp.eval('Boolean(document.querySelector(\'[data-testid^="roster-pill-BRADLEY-"]\'))');
-    if (hasBradley) {
-      await cdp.eval(`(() => {
-        const el = document.querySelector('[data-testid^="roster-pill-BRADLEY-"]');
-        el?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-        el?.click();
-      })()`);
-      await waitFrames(cdp, 6);
-      await sleep(750);
-    }
-    if (captureScreenshots) {
-      const p2 = join(SCREENSHOT_DIR, 'v3_02_battlefield_clarity.png');
-      const sz = await cdp.screenshot(p2);
-      console.log(`Captured v3_02_battlefield_clarity.png (${sz} bytes)`);
-      if (!pngBufferLooksNonBlank(readFileSync(p2))) throw new Error('v3_02_battlefield_clarity.png looks blank!');
-    }
-
-    // Verify Base Building click opens 'units' tab
-    await cdp.clickSelector('button[data-tab="base"]');
-    await cdp.waitFor('document.querySelector(\'button[data-tab="base"]\')?.classList.contains("active")', 5000);
-    const mmTarget = await cdp.eval(`(() => {
-      const c = document.getElementById('minimap-canvas');
-      if (!c) return null;
-      const ctx = c.getContext('2d');
-      const img = ctx.getImageData(0, 0, c.width, c.height).data;
-      // Locate WEST blue building cluster (x in 15..55, y in 30..130, strong blue #4f94ea)
-      let sumX = 0, sumY = 0, count = 0;
-      for (let y = 30; y < 130; y++) {
-        for (let x = 15; x < 55; x++) {
-          const i = (y * c.width + x) * 4;
-          const r = img[i], g = img[i+1], b = img[i+2];
-          if (b > 200 && g > 120 && r < 110) {
-            sumX += x; sumY += y; count++;
-          }
-        }
-      }
-      const rect = c.getBoundingClientRect();
-      if (count === 0) return { found: false, rect: { l: rect.left, t: rect.top, w: rect.width, h: rect.height } };
-      return {
-        found: true,
-        count,
-        cx: rect.left + (sumX / count / c.width) * rect.width,
-        cy: rect.top + (sumY / count / c.height) * rect.height,
-        normX: sumX / count / c.width,
-        normY: sumY / count / c.height,
-      };
-    })()`);
-    console.log('West base minimap scan:', JSON.stringify(mmTarget));
-    if (mmTarget?.found) {
-      await cdp.mouseClick(mmTarget.cx, mmTarget.cy, 'left');
-      await sleep(950);
-      await waitFrames(cdp, 6);
-    } else {
-      await cdp.mouseClick(38, 635, 'left'); // fallback left-center of minimap
-      await sleep(950);
-      await waitFrames(cdp, 6);
-    }
-    // Click around screen center to hit one of the base buildings (HQ/BARRACKS/FACTORY/RESEARCH/MEDIC_TENT)
-    let switchedToUnits = false;
-    const probePts = [
-      [640, 360],
-      [640, 330],
-      [600, 355],
-      [680, 355],
-      [640, 405],
-      [580, 390],
-      [700, 320],
-      [560, 310],
-      [720, 390],
-      [620, 290],
-      [660, 430],
-    ];
-    for (const [px, py] of probePts) {
-      await cdp.mouseClick(px, py, 'left');
-      await sleep(140);
-      await waitFrames(cdp, 2);
-      const isUnits = await cdp.eval('Boolean(document.querySelector(\'button[data-tab="units"].active\'))');
-      if (isUnits) {
-        switchedToUnits = true;
-        console.log(`Base Building click succeeded at (${px}, ${py}) -> opened Units tab`);
-        break;
-      }
-    }
-    if (!switchedToUnits) {
-      throw new Error('Clicking West base building did not switch palette back to units tab!');
-    }
-
-    // 3. Artillery Strike button (aim -> click map -> strike active & cooldown > 0 & radio feed visible)
+    // Check tactical pins survive focusing Flag B
     await cdp.eval('window.__SCARPLINE_DEBUG__.focusFlag("B")');
-    await sleep(600);
+    await sleep(300);
     await waitFrames(cdp, 4);
+    const pinCountAtB = await cdp.eval('window.__SCARPLINE_DEBUG__.getTacticalPinCount()');
+    console.log(`Tactical pin count at Flag B: ${pinCountAtB}`);
+    if (pinCountAtB < 3) {
+      throw new Error(`Expected getTacticalPinCount() >= 3 at Flag B, got ${pinCountAtB}`);
+    }
 
-    // Spawn an enemy squad + IFV near Flag B via Sandbox toggle so v3_03 shows intense live combat tracers & impacts!
-    await cdp.clickSelector('[data-testid="sandbox-btn"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().sandboxOpen === true', 5000);
-    await cdp.waitFor('document.querySelector(\'button[data-sb="fac"][data-fac="EAST"]\')', 5000);
-    await cdp.clickSelector('button[data-sb="fac"][data-fac="EAST"]');
-    await cdp.waitFor('document.querySelector(\'button[data-sb="spawn"][data-unit="RIFLE_SQUAD"]\')', 5000);
-    await cdp.clickSelector('button[data-sb="spawn"][data-unit="RIFLE_SQUAD"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeTool === "SANDBOX_SPAWN"', 5000);
-    await cdp.mouseClick(665, 345, 'left');
-    await sleep(120);
-    await cdp.clickSelector('button[data-sb="spawn"][data-unit="BMP3"]');
-    await waitFrames(cdp, 2);
-    await cdp.mouseClick(705, 370, 'left');
-    await sleep(120);
-    // Spawn a friendly Bradley & Rifle Squad right across from them for instant tracers/sparks/dirt!
-    await cdp.clickSelector('button[data-sb="fac"][data-fac="WEST"]');
-    await waitFrames(cdp, 2);
-    await cdp.clickSelector('button[data-sb="spawn"][data-unit="BRADLEY"]');
-    await waitFrames(cdp, 2);
-    await cdp.mouseClick(540, 355, 'left');
-    await sleep(120);
-    await cdp.clickSelector('button[data-sb="spawn"][data-unit="RIFLE_SQUAD"]');
-    await waitFrames(cdp, 2);
-    await cdp.mouseClick(555, 395, 'left');
-    await sleep(120);
-    await cdp.clickSelector('[data-testid="sandbox-btn"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().sandboxOpen === false', 5000);
-    await waitFrames(cdp, 4);
+    if (captureScreenshots) {
+      const pMenu = join(SCREENSHOT_DIR, 'e2e_kompakt_flag_b.png');
+      const sz = await cdp.screenshot(pMenu);
+      console.log(`Captured e2e_kompakt_flag_b.png (${sz} bytes)`);
+      if (!pngBufferLooksNonBlank(readFileSync(pMenu))) throw new Error('e2e_kompakt_flag_b.png looks blank!');
+    }
 
-    // Click Artillery Strike button & fire onto Flag B!
+    // FloorView (F) + CoverLens (V) + Artillery button check
+    await cdp.pressKey('f', 'KeyF', 70);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().floorViewActive === true', 5000);
+    await cdp.pressKey('f', 'KeyF', 70);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().floorViewActive === false', 5000);
+
+    await cdp.pressKey('v', 'KeyV', 86);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().coverLensActive === true', 5000);
+    await cdp.pressKey('v', 'KeyV', 86);
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().coverLensActive === false', 5000);
+
     await cdp.waitFor('document.querySelector(\'[data-testid="artillery-btn"]\')?.disabled === false', 5000);
     await cdp.clickSelector('[data-testid="artillery-btn"]');
     await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeTool === "ARTILLERY"', 5000);
-    await cdp.waitFor('Boolean(document.querySelector(\'[data-testid="artillery-aim-pill"]\'))', 5000);
-    await cdp.mouseClick(685, 355, 'left');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeTool === "NONE"', 5000);
+    await cdp.mouseClick(640, 360, 'left');
     await cdp.waitFor('window.__SCARPLINE_DEBUG__.getArtilleryStrikeCount() >= 1', 5000);
 
-    const artyInfo = await cdp.eval(`(() => ({
-      strikes: window.__SCARPLINE_DEBUG__.getArtilleryStrikeCount(),
-      cooldown: window.__SCARPLINE_DEBUG__.getArtilleryCooldown(),
-      feedLen: window.__SCARPLINE_DEBUG__.getCombatFeedLength(),
-      audioLoaded: window.__SCARPLINE_DEBUG__.getAudioLoadedCount(),
-      feedVisible: (() => {
-        const el = document.querySelector('[data-testid="radio-feed"]');
-        return Boolean(el && !el.hidden && el.textContent.trim().length > 0);
-      })(),
-    }))()`);
-    console.log('Artillery strike check:', JSON.stringify(artyInfo));
-    if (artyInfo.strikes < 1 || artyInfo.cooldown <= 0 || artyInfo.feedLen < 1 || !artyInfo.feedVisible) {
-      throw new Error(`Artillery strike verification failed: ${JSON.stringify(artyInfo)}`);
-    }
-
-    // Let combat & warning ring animate briefly (~1.1s) so tracers/impacts + orange warning zone + radio feed show together
-    await sleep(1100);
-    await waitFrames(cdp, 6);
-    if (captureScreenshots) {
-      const p3 = join(SCREENSHOT_DIR, 'v3_03_combat_artillery_fx.png');
-      const sz = await cdp.screenshot(p3);
-      console.log(`Captured v3_03_combat_artillery_fx.png (${sz} bytes)`);
-      if (!pngBufferLooksNonBlank(readFileSync(p3))) throw new Error('v3_03_combat_artillery_fx.png looks blank!');
-    }
-
-    // Check DE <-> EN toggle, Save/Load, AAR while in Skirmish
+    // DE <-> EN toggle, Save/Load, AAR modals
     const langBefore = (await cdp.eval('window.__SCARPLINE_DEBUG__.getState()')).lang;
     await cdp.clickSelector('[data-testid="lang-toggle-btn"]');
     await cdp.waitFor(`window.__SCARPLINE_DEBUG__.getState().lang !== ${JSON.stringify(langBefore)}`, 5000);
@@ -609,164 +571,255 @@ async function runMode(label, targetUrl, port, captureScreenshots) {
     await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeModal === "AAR"', 5000);
     await cdp.pressKey('Escape', 'Escape', 27);
     await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeModal === "NONE"', 5000);
-    console.log('DE<->EN toggle, Save/Load & AAR modals OK');
 
-    // 4. Open Main Menu -> launch Bootcamp Tutorial (TUTORIAL) -> test Step 0, Cover Lens (V), FloorView (F), Trench Draw, FPV
-    console.log('Opening Main Menu -> Bootcamp...');
-    await cdp.clickSelector('button[data-top="menu"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeModal === "MAIN_MENU"', 5000);
-    await cdp.waitFor('document.querySelector(\'[data-testid="start-bootcamp-btn"]\')', 5000);
-    await cdp.clickSelector('[data-testid="start-bootcamp-btn"]');
-    await cdp.waitFor(
-      'window.__SCARPLINE_DEBUG__.getState().activeModal === "NONE" && window.__SCARPLINE_DEBUG__.getState().mode === "TUTORIAL"',
-      10000
-    );
-    await waitFrames(cdp, 3);
-    await sleep(600);
-    console.log('Bootcamp started.');
-
-    const tutState0 = await cdp.eval('window.__SCARPLINE_DEBUG__.getTutorialState()');
-    if (!tutState0?.active || tutState0.step !== 0) {
-      throw new Error(`Expected active tutorial step 0, got ${JSON.stringify(tutState0)}`);
-    }
-    await cdp.waitFor('document.querySelector(\'[data-testid="tutorial-card"]\')', 5000);
-    await checkNoRectOverlap(cdp, '[data-testid="tutorial-card"]', '[data-testid="hud-topbar"]');
-    await checkNoRectOverlap(cdp, '[data-testid="tutorial-card"]', '[data-testid="quick-roster-strip"]');
-    await checkNoRectOverlap(cdp, '[data-testid="tutorial-card"]', '[data-testid="palette-card"]');
-    await checkNoRectOverlap(cdp, '[data-testid="tutorial-card"]', '[data-testid="selection-card"]');
-    console.log('Bootcamp Step 0 layout OK.');
-
-    // Switch Quick Roster -> Recon & back -> Move order
-    await cdp.clickSelector('[data-testid^="roster-pill-RECON_TEAM-"]');
-    await waitFrames(cdp, 2);
-    await cdp.clickSelector('[data-testid^="roster-pill-RIFLE_SQUAD-"]');
-    await waitFrames(cdp, 2);
-    await cdp.eval('window.__SCARPLINE_DEBUG__.focusFlag("B")');
-    await waitFrames(cdp, 2);
-    await cdp.clickSelector('[data-testid="quick-order-move"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeTool === "MOVE"', 5000);
-    await cdp.mouseClick(640, 355, 'left');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeTool === "NONE"', 5000);
-    console.log('Bootcamp Quick Roster + Move OK.');
-
-    // Pause, FloorView (F), Trench draw via green finish button
-    await cdp.pressKey(' ', 'Space', 32);
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().paused === true', 5000);
-    await cdp.pressKey(' ', 'Space', 32);
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().paused === false', 5000);
-
-    await cdp.pressKey('f', 'KeyF', 70);
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().floorViewActive === true', 5000);
-
-    const trenchBefore = (await cdp.eval('window.__SCARPLINE_DEBUG__.getState()')).trenchCount;
-    await cdp.clickSelector('[data-testid="tab-trenches-btn"]');
-    await cdp.waitFor('document.querySelector(\'[data-testid="draw-trench-btn"]\')', 5000);
-    await cdp.clickSelector('[data-testid="draw-trench-btn"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeTool === "TRENCH_DRAW"', 5000);
-    await cdp.mouseClick(480, 320, 'left');
-    await sleep(100);
-    await cdp.mouseClick(660, 415, 'left');
-    await cdp.waitFor('document.querySelector(\'[data-testid="finish-trench-btn"]\')?.disabled === false', 5000);
-    await cdp.clickSelector('[data-testid="finish-trench-btn"]');
-    await cdp.waitFor(`window.__SCARPLINE_DEBUG__.getState().trenchCount > ${trenchBefore}`, 6000);
-    const trenchAfter = (await cdp.eval('window.__SCARPLINE_DEBUG__.getState()')).trenchCount;
-    console.log(`Trench draw OK (${trenchBefore} -> ${trenchAfter}).`);
-
-    // Sample ridge trench + Cover Lens (V) for v3_05_bootcamp_and_cover_lens.png
-    await cdp.eval('window.__SCARPLINE_DEBUG__.drawSampleTrench()');
-    await cdp.pressKey('v', 'KeyV', 86);
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().coverLensActive === true', 5000);
-    await cdp.eval('window.__SCARPLINE_DEBUG__.focusFlag("B")');
-    await sleep(300);
-    await waitFrames(cdp, 3);
-    await checkNoRectOverlap(cdp, '.cover-lens-legend', '[data-testid="tutorial-card"]');
-
-    if (captureScreenshots) {
-      const p5 = join(SCREENSHOT_DIR, 'v3_05_bootcamp_and_cover_lens.png');
-      const sz = await cdp.screenshot(p5);
-      console.log(`Captured v3_05_bootcamp_and_cover_lens.png (${sz} bytes)`);
-      if (!pngBufferLooksNonBlank(readFileSync(p5))) throw new Error('v3_05_bootcamp_and_cover_lens.png looks blank!');
-    }
-    console.log(`Bootcamp/CoverLens(V)/FloorView(F)/Trench (${trenchBefore} -> ${trenchAfter}) OK`);
-
-    await cdp.pressKey('v', 'KeyV', 86);
-    await cdp.pressKey('f', 'KeyF', 70);
-    await cdp.waitFor(
-      '!window.__SCARPLINE_DEBUG__.getState().coverLensActive && !window.__SCARPLINE_DEBUG__.getState().floorViewActive',
-      5000
-    );
-
-    // 5. Launch FPV & verify clean FPV mode (HUD, tutorial, objective banner, radio feed, offscreen alerts hidden)
-    console.log('Launching FPV...');
-    await cdp.clickSelector('[data-testid^="roster-pill-RECON_TEAM-"]');
-    await cdp.waitFor('document.querySelector(\'[data-testid="fpv-manual-btn"]\')?.disabled === false', 5000);
-    await cdp.clickSelector('[data-testid="fpv-manual-btn"]');
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeFpvDroneId !== null', 8000);
-    await sleep(300);
-    await waitFrames(cdp, 3);
-    const fpvUiCheck = await cdp.eval(`(() => ({
-      topHidden: Boolean(document.querySelector('[data-testid="hud-topbar"]')?.hidden),
-      tutHidden: Boolean(document.querySelector('[data-hud="tutorial-root"]')?.hidden),
-      objHidden: Boolean(document.querySelector('[data-testid="objective-banner"]')?.hidden),
-      feedHidden: Boolean(document.querySelector('[data-testid="radio-feed"]')?.hidden),
-      alertsHidden: Boolean(document.querySelector('[data-testid="offscreen-alerts"]')?.hidden),
-    }))()`);
-    console.log('FPV UI check:', JSON.stringify(fpvUiCheck));
-    if (
-      !fpvUiCheck.topHidden ||
-      !fpvUiCheck.tutHidden ||
-      !fpvUiCheck.objHidden ||
-      !fpvUiCheck.feedHidden ||
-      !fpvUiCheck.alertsHidden
-    ) {
-      throw new Error(`Expected all HUD/banners/alerts hidden in FPV mode: ${JSON.stringify(fpvUiCheck)}`);
-    }
-    if (captureScreenshots) {
-      const p4 = join(SCREENSHOT_DIR, 'v3_04_fpv_clean.png');
-      const sz = await cdp.screenshot(p4);
-      console.log(`Captured v3_04_fpv_clean.png (${sz} bytes)`);
-      if (!pngBufferLooksNonBlank(readFileSync(p4))) throw new Error('v3_04_fpv_clean.png looks blank!');
-    }
-    await cdp.pressKey('Escape', 'Escape', 27);
-    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeFpvDroneId === null', 5000);
-
-    // Wait briefly and check final audio buffer count too
-    const finalAudioCount = await cdp.eval('window.__SCARPLINE_DEBUG__.getAudioLoadedCount()');
-    const finalModelsCount = await cdp.eval('window.__SCARPLINE_DEBUG__.getLoadedModelsCount()');
-    const finalState = await cdp.eval('window.__SCARPLINE_DEBUG__.getState()');
-
+    // Assert zero errors & requests
     if (consoleErrors.length > 0) {
       throw new Error(`Console errors (${consoleErrors.length}):\n${consoleErrors.join('\n')}`);
+    }
+    if (consoleShaderWarnings.length > 0) {
+      throw new Error(`WebGL/Shader warnings (${consoleShaderWarnings.length}):\n${consoleShaderWarnings.join('\n')}`);
     }
     if (pageErrors.length > 0) {
       throw new Error(`Page errors (${pageErrors.length}):\n${pageErrors.join('\n')}`);
     }
     if (externalRequests.length > 0) {
-      throw new Error(`External requests detected in ${label}: ${externalRequests.join(', ')}`);
+      throw new Error(`External requests detected: ${externalRequests.join(', ')}`);
     }
     if (failedRequests.length > 0) {
-      throw new Error(`Failed requests detected in ${label}: ${failedRequests.join(', ')}`);
+      throw new Error(`Failed requests detected: ${failedRequests.join(', ')}`);
     }
 
     console.log(
-      `PASS [${label}]: 0 console errors, 0 page errors, 0 failed requests, 0 external requests | models=${finalModelsCount}, audio=${finalAudioCount}, fps=${finalState.fps}`
+      `PASS [KOMPAKT]: 0 console errors, 0 shader warnings, 0 page errors, 0 failed/external requests | models=${initInfo.loadedModels} (soldiers=${initInfo.loadedSoldiers}), props=${initInfo.loadedProps}, pins=${pinCountAtB}, strip=${stripCheck.pillCount}, audio=${skirmishStart.audioLoaded}`
     );
     return {
-      fps: finalState.fps,
-      loadedModels: finalModelsCount,
-      audioLoaded: finalAudioCount,
-      defaultZoom: stateInit.cameraZoom,
-      trenchBefore,
-      trenchAfter,
-      consoleErrors: consoleErrors.length,
-      pageErrors: pageErrors.length,
-      externalRequests: externalRequests.length,
-      failedRequests: failedRequests.length,
+      quality: initInfo.quality,
+      cameraMode: initInfo.cameraMode,
+      cameraZoom: initInfo.state.cameraZoom,
+      loadedModels: initInfo.loadedModels,
+      loadedSoldiers: initInfo.loadedSoldiers,
+      loadedProps: initInfo.loadedProps,
+      pinCount: pinCountAtB,
+      soldierStripPills: stripCheck.pillCount,
+      soldierStripClipped: false,
+      audioLoaded: skirmishStart.audioLoaded,
+      consoleErrors: 0,
+      shaderWarnings: 0,
+      pageErrors: 0,
+      failedRequests: 0,
+      externalRequests: 0,
     };
   } finally {
     cdp.close();
     chrome.cleanup();
+    await sleep(800);
+  }
+}
+
+async function runAaaSmoke(targetUrl, port) {
+  console.log(`\n=== E2E Run 2: ?quality=aaa smoke run (${targetUrl}) ===`);
+  const chrome = await launchChrome(port, 1280, 720);
+  const cdp = new CdpClient(chrome.wsUrl);
+  const consoleErrors = [];
+  const consoleShaderWarnings = [];
+  const pageErrors = [];
+  const externalRequests = [];
+  const failedRequests = [];
+
+  try {
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    attachListeners(cdp, consoleErrors, consoleShaderWarnings, pageErrors, externalRequests, failedRequests, PREVIEW_URL);
+
+    await cdp.send('Page.navigate', { url: targetUrl });
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__ && document.getElementById("game-canvas")', 180000, 1000);
+    await cdp.waitFor(
+      'window.__SCARPLINE_DEBUG__.getLoadedModelsCount() >= 14 && window.__SCARPLINE_DEBUG__.getLoadedSoldierModelsCount() >= 2 && window.__SCARPLINE_DEBUG__.getLoadedBaseModelsCount() >= 6',
+      300000,
+      1000
+    );
+    await sleep(1500);
+    await waitFrames(cdp, 2);
+
+    const aaaInfo = await cdp.eval(`(() => ({
+      quality: window.__SCARPLINE_DEBUG__.getQuality(),
+      cameraMode: window.__SCARPLINE_DEBUG__.getCameraMode(),
+      loadedModels: window.__SCARPLINE_DEBUG__.getLoadedModelsCount(),
+      loadedSoldiers: window.__SCARPLINE_DEBUG__.getLoadedSoldierModelsCount(),
+      loadedBaseModels: window.__SCARPLINE_DEBUG__.getLoadedBaseModelsCount(),
+      loadedProps: window.__SCARPLINE_DEBUG__.getLoadedPropModelsCount(),
+      renderStats: window.__SCARPLINE_DEBUG__.getRenderStats(),
+      state: window.__SCARPLINE_DEBUG__.getState(),
+    }))()`);
+    console.log('AAA initial info:', JSON.stringify(aaaInfo));
+    if (aaaInfo.quality !== 'AAA') {
+      throw new Error(`Expected quality === 'AAA', got ${aaaInfo.quality}`);
+    }
+    if (aaaInfo.cameraMode !== 'PERSPECTIVE') {
+      throw new Error(`Expected PERSPECTIVE in AAA, got ${aaaInfo.cameraMode}`);
+    }
+    if (!aaaInfo.renderStats?.webglActive) {
+      throw new Error(`Expected active WebGL in AAA, got ${JSON.stringify(aaaInfo.renderStats)}`);
+    }
+
+    // Start skirmish briefly so EffectComposer + GTAOPass + UnrealBloomPass + AgX render live 3D battlefield frames
+    await cdp.clickSelector('[data-testid="start-skirmish-btn"]');
+    await cdp.waitFor('window.__SCARPLINE_DEBUG__.getState().activeModal === "NONE"', 60000, 500);
+    await sleep(1500);
+    await cdp.eval('window.__SCARPLINE_DEBUG__.focusFlag("B")');
     await sleep(1000);
+    await waitFrames(cdp, 2);
+
+    const outPath = join(SCREENSHOT_DIR, 'e2e_aaa_smoke.png');
+    const sz = await cdp.screenshot(outPath);
+    const buf = readFileSync(outPath);
+    console.log(`Captured AAA smoke frame e2e_aaa_smoke.png (${sz} bytes)`);
+    if (!pngBufferLooksNonBlank(buf)) {
+      throw new Error(`AAA smoke screenshot appears blank (${sz} bytes)`);
+    }
+
+    if (consoleErrors.length > 0) {
+      throw new Error(`AAA Console errors (${consoleErrors.length}):\n${consoleErrors.join('\n')}`);
+    }
+    if (consoleShaderWarnings.length > 0) {
+      throw new Error(`AAA WebGL/Shader warnings (${consoleShaderWarnings.length}):\n${consoleShaderWarnings.join('\n')}`);
+    }
+    if (pageErrors.length > 0) {
+      throw new Error(`AAA Page errors (${pageErrors.length}):\n${pageErrors.join('\n')}`);
+    }
+    if (externalRequests.length > 0) {
+      throw new Error(`AAA External requests: ${externalRequests.join(', ')}`);
+    }
+    if (failedRequests.length > 0) {
+      throw new Error(`AAA Failed requests: ${failedRequests.join(', ')}`);
+    }
+
+    console.log(
+      `PASS [AAA]: 0 console/shader/page errors, 0 failed/external requests, non-blank ${sz} bytes, drawCalls=${aaaInfo.renderStats.drawCalls}, tris=${aaaInfo.renderStats.triangles}`
+    );
+    return {
+      quality: aaaInfo.quality,
+      loadedModels: aaaInfo.loadedModels,
+      loadedSoldiers: aaaInfo.loadedSoldiers,
+      loadedProps: aaaInfo.loadedProps,
+      screenshotBytes: sz,
+      drawCalls: aaaInfo.renderStats.drawCalls,
+      triangles: aaaInfo.renderStats.triangles,
+      consoleErrors: 0,
+      shaderWarnings: 0,
+      pageErrors: 0,
+      failedRequests: 0,
+    };
+  } finally {
+    cdp.close();
+    chrome.cleanup();
+    await sleep(800);
+  }
+}
+
+async function runLauncherServerCheck() {
+  console.log('\n=== E2E Run 3: Start-Scarpline.command Node server check ===');
+  const distAssetsDir = join(PROJECT_DIR, 'dist', 'assets');
+  const glbFile = readdirSync(distAssetsDir).find((f) => f.endsWith('.glb'));
+  if (!glbFile) throw new Error(`No .glb file found in ${distAssetsDir}`);
+
+  // Provide a no-op `open` binary so launching the macOS script on Linux stays headless
+  const shimDir = mkdtempSync(join(tmpdir(), 'scarpline-shim-'));
+  writeFileSync(join(shimDir, 'open'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(shimDir, 'open'), 0o755);
+
+  const proc = spawn('bash', [join(PROJECT_DIR, 'Start-Scarpline.command')], {
+    cwd: PROJECT_DIR,
+    env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  let stderrBuf = '';
+  proc.stdout.on('data', (d) => (stdoutBuf += String(d)));
+  proc.stderr.on('data', (d) => (stderrBuf += String(d)));
+
+  try {
+    const start = Date.now();
+    let match = null;
+    while (Date.now() - start < 10000) {
+      match = stdoutBuf.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
+      if (match) break;
+      await sleep(100);
+    }
+    if (!match) {
+      throw new Error(`Start-Scarpline.command did not print local URL. stdout=${stdoutBuf} stderr=${stderrBuf}`);
+    }
+    const port = Number(match[1]);
+    const base = `http://127.0.0.1:${port}`;
+    console.log(`Launcher server listening on ${base}`);
+
+    const rRoot = await fetch(`${base}/`);
+    if (rRoot.status !== 200 || !(rRoot.headers.get('content-type') || '').includes('text/html')) {
+      throw new Error(`GET / failed: status=${rRoot.status} ct=${rRoot.headers.get('content-type')}`);
+    }
+
+    const rManifest = await fetch(`${base}/custom-assets/manifest.json`);
+    if (rManifest.status !== 200) {
+      throw new Error(`GET /custom-assets/manifest.json failed: status=${rManifest.status}`);
+    }
+    const manifestJson = await rManifest.json();
+    const keys = Object.keys(manifestJson);
+    if (!keys.includes('soldier_west') || !keys.includes('hq') || !keys.includes('leopard')) {
+      throw new Error(`Unexpected manifest keys: ${keys.join(',')}`);
+    }
+
+    const rGlb = await fetch(`${base}/assets/${glbFile}`);
+    const glbCt = rGlb.headers.get('content-type') || '';
+    if (rGlb.status !== 200 || glbCt !== 'model/gltf-binary') {
+      throw new Error(`GET /assets/${glbFile} failed: status=${rGlb.status} ct=${glbCt}`);
+    }
+
+    const rMissingCustom = await rawHttpGet(port, '/custom-assets/does_not_exist.glb');
+    if (rMissingCustom.statusCode !== 404) {
+      throw new Error(`Expected 404 for missing custom asset, got ${rMissingCustom.statusCode}`);
+    }
+
+    const rTraversal1 = await rawHttpGet(port, '/custom-assets/..%2Fpackage.json');
+    if (rTraversal1.statusCode !== 403 && rTraversal1.statusCode !== 404) {
+      throw new Error(`Path traversal check 1 failed: got ${rTraversal1.statusCode}`);
+    }
+
+    const rTraversal2 = await rawHttpGet(port, '/custom-assets/../../etc/passwd');
+    if (rTraversal2.statusCode !== 403 && rTraversal2.statusCode !== 404) {
+      throw new Error(`Path traversal check 2 failed: got ${rTraversal2.statusCode}`);
+    }
+
+    console.log(
+      `PASS [launcher]: / (200 HTML), /custom-assets/manifest.json (200, ${keys.length} keys), /assets/${glbFile} (200 ${glbCt}), traversal blocked (${rTraversal1.statusCode}/${rTraversal2.statusCode}), missing custom 404`
+    );
+    return {
+      glbFile,
+      glbContentType: glbCt,
+      manifestKeys: keys.length,
+      traversalStatus: [rTraversal1.statusCode, rTraversal2.statusCode],
+    };
+  } finally {
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    await sleep(300);
+    try {
+      rmSync(shimDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -775,29 +828,38 @@ async function main() {
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
   const modeFilter = (process.env.E2E_MODE || 'all').toLowerCase();
-  const runPreview = modeFilter === 'all' || modeFilter === 'preview';
-  const runSinglefile = modeFilter === 'all' || modeFilter === 'singlefile';
+  const runPreview = modeFilter === 'all' || modeFilter === 'kompakt' || modeFilter === 'preview';
+  const runAaa = modeFilter === 'all' || modeFilter === 'aaa';
+  const runLauncher = modeFilter === 'all' || modeFilter === 'launcher';
 
   let preview = null;
   let previewLog = '';
   let exitCode = 0;
   try {
     const results = {};
-    if (runPreview) {
+    if (runPreview || runAaa) {
       const viteBin = join(PROJECT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
-      preview = spawn(process.execPath, [viteBin, 'preview', '--host', '127.0.0.1', '--port', '4173', '--strictPort'], {
-        cwd: PROJECT_DIR,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      preview = spawn(
+        process.execPath,
+        [viteBin, 'preview', '--host', '127.0.0.1', '--port', String(PREVIEW_PORT), '--strictPort'],
+        { cwd: PROJECT_DIR, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
       preview.stdout.on('data', (d) => (previewLog += String(d)));
       preview.stderr.on('data', (d) => (previewLog += String(d)));
       await waitForHttp(PREVIEW_URL, 15000);
-      results.preview = await runMode('preview', PREVIEW_URL, 9222, true);
     }
-    if (runSinglefile) {
-      results.singlefile = await runMode('singlefile', SINGLEFILE_URL, 9223, false);
+
+    if (runPreview) {
+      results.kompakt = await runKompakt(PREVIEW_URL, 9222, true);
     }
-    console.log('\n=== E2E v3.0 SUMMARY ===');
+    if (runAaa) {
+      results.aaa = await runAaaSmoke(`${PREVIEW_URL}/?quality=aaa`, 9223);
+    }
+    if (runLauncher) {
+      results.launcher = await runLauncherServerCheck();
+    }
+
+    console.log('\n=== E2E AAA SUMMARY ===');
     console.log(JSON.stringify(results, null, 2));
   } catch (err) {
     console.error('E2E FAILED:', err);

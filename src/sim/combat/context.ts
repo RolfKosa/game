@@ -189,7 +189,6 @@ export function isPointNearEnemy(ctx: SimContext, faction: Faction, x: number, z
 }
 
 export function getSoldierEyeHeight(soldier: SoldierState): number {
-  const floorOffset = soldier.inBuildingId !== null ? soldier.floorIndex * 2.8 : 0;
   const postureH =
     soldier.posture === 'STAND'
       ? 1.55
@@ -198,7 +197,7 @@ export function getSoldierEyeHeight(soldier: SoldierState): number {
         : soldier.posture === 'PRONE'
           ? 0.38
           : 0.25;
-  return soldier.y + floorOffset + postureH;
+  return soldier.y + postureH;
 }
 
 export function isVehicleCombat(kind: VehicleState['kind']): boolean {

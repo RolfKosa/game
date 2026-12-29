@@ -29,6 +29,8 @@ export interface PlacementGhost {
 
 export type OrderPingKind = 'MOVE' | 'ATTACK' | 'GARRISON' | 'TRENCH' | 'ARTILLERY';
 
+export type QualityPreset = 'AAA' | 'STANDARD' | 'KOMPAKT';
+
 export interface TutorialBeacon {
   x: number;
   z: number;
@@ -60,6 +62,10 @@ export interface IWorldRenderer {
   focusCamera(x: number, z: number): void;
   getCameraTarget(): Vec2;
   getCameraZoom(): number;
+
+  // Quality presets (AAA / STANDARD / KOMPAKT)
+  setQualityPreset(preset: QualityPreset): void;
+  getQualityPreset(): QualityPreset;
 
   // Tactical cover overlays, order feedback, tutorial beacons & FloorView
   setCoverLens(lens: CoverLensData | null): void;

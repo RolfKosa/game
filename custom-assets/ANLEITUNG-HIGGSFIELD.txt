@@ -1,0 +1,85 @@
+================================================================================
+SCARPLINE — EIGENE 3D-MODELLE AUS HIGGSFIELD / MIXAMO EINBINDEN (OHNE REBUILD!)
+================================================================================
+
+In diesem Ordner ("custom-assets/") kannst du eigene exportierte .glb-Modelle
+(z. B. aus deinem Higgsfield-Abo, 3D Jutsu, Tripo, Meshy oder Adobe Mixamo)
+direkt ablegen und aktivieren — ganz ohne "npm run build" ausführen zu müssen,
+sobald Scarpline über einen lokalen Webserver oder "Start-Scarpline.command"
+gestartet wird.
+
+1. SCHNELLSTART
+--------------
+1. Exportiere dein gewünschtes 3D-Modell als binäres glTF (.glb) mit
+   eingebetteten PBR-Texturen (BaseColor / Normal / MetallicRoughness).
+2. Kopiere die .glb-Datei direkt hier in den Ordner:
+      custom-assets/
+   Beispiel:
+      custom-assets/mein_leopard.glb
+      custom-assets/mein_soldat_west.glb
+3. Öffne die Datei "custom-assets/manifest.json" mit einem Texteditor.
+4. Ersetze beim gewünschten Schlüssel den Wert  null  durch den Dateinamen
+   in Anführungszeichen (ohne Kommentare, gültiges JSON beachten!):
+   Beispiel:
+      {
+        "soldier_west": "mein_soldat_west.glb",
+        "soldier_east": null,
+        "leopard": "mein_leopard.glb",
+        ...
+      }
+5. Speichere "manifest.json" und lade das Spiel neu (Cmd+R im Browser).
+   Ist ein Eintrag "null" oder fehlt die Datei, nutzt Scarpline automatisch
+   das eingebaute Standard-Modell.
+
+2. UNTERSTÜTZTE SCHLÜSSEL & EMPFEHLUNGEN
+----------------------------------------
+Infanterie (geriggt mit Mixamo-Skelett, ≤ 3.500 Tris pro Figur):
+  - "soldier_west"   -> NATO-/West-Infanteriesoldat (MultiCam / OPS-CORE)
+  - "soldier_east"   -> Ost-Infanteriesoldat (EMR / 6B47 / Ratnik)
+
+  Wichtige Animations-Clip-Namen (optional, falls in der .glb enthalten):
+    Idle, Walk, Run, CrouchIdle, CrouchWalk, AimFire, ProneCrawl, Death
+  Tipp für Higgsfield -> Mixamo:
+    1) Erstelle einen Soldaten im A-Pose (leere Hände, Arme ca. 35° abgespreizt,
+       Füße hüftbreit, neutraler weißer Hintergrund).
+    2) Exportiere als .glb/.fbx und lade ihn auf mixamo.com hoch (Auto-Rigger).
+    3) Exportiere als glTF/GLB (über Blender: FBX -> GLB mit eingebetteten
+       Texturen und NLA-Clips exakt wie oben benannt).
+
+Basisgebäude (statisches PBR-.glb, ca. 3.000–5.000 Tris):
+  - "hq"             -> Hauptquartier-Kommandobunker (flaches Dach für C-RAM)
+  - "factory"        -> Panzer-/Fahrzeug-Wartungshangar
+  - "barracks"       -> Truppen-Unterkunft / Kaserne
+  - "research"       -> EloKa-/Drohnen-Forschungszentrum (Sockel für Radar)
+  - "medic_tent"     -> Feldlazarett / Sanitätszelt (weißes Feld + rotes Kreuz)
+  - "fob"            -> Vorgeschobener Stützpunkt (Hesco-Bastion / Munition)
+
+Fahrzeuge (statisches PBR-.glb, ca. 5.000–15.000 Tris, Front nach +Z):
+  - "leopard"        -> Kampfpanzer West (Leopard 2A7V)
+  - "bradley"        -> Schützenpanzer West (M2A3 Bradley)
+  - "t90"            -> Kampfpanzer Ost (T-90M)
+  - "bmp3"           -> Schützenpanzer Ost (BMP-3)
+  - "lorry"          -> Versorgungs-/Munitions-Lkw (6x6)
+  - "digger"         -> Pionier-Bagger
+
+3. TIPPS ZU DATEIGRÖSSE & TEXTUREN
+----------------------------------
+- Empfohlene Texturauflösung innerhalb der .glb: 512×512 oder 1024×1024 px.
+- Ziel-Dateigröße: ≤ 1,5 MB pro Fahrzeug/Gebäude, ≤ 2,5 MB pro geriggtem
+  Soldaten inklusive Animationen, damit alle Einheiten flüssig mit 60 FPS laden.
+- Keine externen .bin- oder Texturdateien verlinken — im Blender-GLB-Export
+  "Format: glTF Binary (.glb)" und "Textures: Include" wählen.
+- Falls das Spiel über eine direkte Einzeldatei ("Scarpline-Sofortstart.html"
+  per file://) ohne lokalen HTTP-Server gestartet wird, können Browser das
+  Nachladen lokaler JSON-Dateien aus Sicherheitsgründen blockieren; starte in
+  diesem Fall Scarpline über "Start-Scarpline.command" (lokaler Webserver).
+
+4. FEHLERBEHEBUNG
+-----------------
+- Modell lädt nicht: Prüfe in "manifest.json", dass keine nachgestellten
+  Kommas oder Kommentare enthalten sind (z. B. https://jsonlint.com).
+- Falsche Blickrichtung: Drehe das Modell in Blender um Z bzw. Y (Front auf +Z)
+  und wende "Apply Rotation & Scale" (Strg+A / Cmd+A) vor dem erneuten Export an.
+- Zu dunkel/hell: Achte darauf, dass PBR-Materialien (BaseColor/Roughness)
+  normal exportiert wurden und keine extremen Emissionswerte aktiv sind.
+================================================================================
