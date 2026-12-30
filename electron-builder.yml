@@ -1,0 +1,34 @@
+appId: com.scarpline.game
+productName: Scarpline
+directories:
+  output: dist-electron
+  buildResources: build
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+extraResources:
+  - from: custom-assets
+    to: custom-assets
+mac:
+  category: public.app-category.strategy-games
+  icon: build/icon.png
+  identity: null
+  hardenedRuntime: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+  artifactName: Scarpline-${version}-${arch}.${ext}
+dmg:
+  title: Scarpline
+  contents:
+    - x: 140
+      y: 220
+    - x: 400
+      y: 220
+      type: link
+      path: /Applications
