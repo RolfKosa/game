@@ -142,7 +142,7 @@ def align4(b: bytes, pad: bytes = b"\x00") -> bytes:
     return b if rem == 0 else b + pad * (4 - rem)
 
 
-def optimize_glb(src_path: str, dst_path: str, max_tex: int = 512, jpeg_q: int = 74) -> None:
+def optimize_glb(src_path: str, dst_path: str, max_tex: int = 1024, jpeg_q: int = 90) -> None:
     with open(src_path, "rb") as f:
         data = f.read()
 
@@ -172,43 +172,99 @@ def optimize_glb(src_path: str, dst_path: str, max_tex: int = 512, jpeg_q: int =
         return
 
     images = json_chunk.get("images", [])
+    textures = json_chunk.get("textures", [])
+    materials = json_chunk.get("materials", [])
     buffer_views = json_chunk.get("bufferViews", [])
     image_bv_indices = {im["bufferView"] for im in images if "bufferView" in im}
 
-    # Rebuild BIN buffer replacing embedded image bytes with downscaled JPEG while preserving every other view
+    def _tex_source(tex_info) -> int | None:
+        if not isinstance(tex_info, dict) or "index" not in tex_info:
+            return None
+        ti = tex_info["index"]
+        if 0 <= ti < len(textures):
+            return textures[ti].get("source")
+        return None
+
+    # Classify non-color linear data images (MUST remain lossless PNG — NEVER JPEG!)
+    normal_img_indices = set()
+    data_img_indices = set()
+    for mat in materials:
+        n_src = _tex_source(mat.get("normalTexture"))
+        if n_src is not None:
+            normal_img_indices.add(n_src)
+            data_img_indices.add(n_src)
+        occ_src = _tex_source(mat.get("occlusionTexture"))
+        if occ_src is not None:
+            data_img_indices.add(occ_src)
+        pbr = mat.get("pbrMetallicRoughness") or {}
+        mr_src = _tex_source(pbr.get("metallicRoughnessTexture"))
+        if mr_src is not None:
+            data_img_indices.add(mr_src)
+
+    # Rebuild BIN buffer preserving lossless PNG for normal/ORM/occlusion maps
     new_bin = bytearray()
     bv_remap = {}
+    color_q = max(90, jpeg_q)
     for i, bv in enumerate(buffer_views):
         bv_off = bv.get("byteOffset", 0)
         bv_len = bv.get("byteLength", 0)
         raw_bytes = bin_chunk[bv_off : bv_off + bv_len]
 
         if i in image_bv_indices:
-            # Find referencing image object(s)
-            matching_imgs = [im for im in images if im.get("bufferView") == i]
+            matching_img_indices = [idx for idx, im in enumerate(images) if im.get("bufferView") == i]
+            matching_imgs = [images[idx] for idx in matching_img_indices]
+            is_normal = any(idx in normal_img_indices for idx in matching_img_indices)
+            is_data = any(idx in data_img_indices for idx in matching_img_indices)
             try:
                 im = Image.open(io.BytesIO(raw_bytes))
+                w, h = im.size
+                needs_resize = w > max_tex or h > max_tex
                 has_alpha = im.mode in ("RGBA", "LA") or ("transparency" in im.info)
-                im.thumbnail((max_tex, max_tex), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
-                if has_alpha:
-                    im_rgba = im.convert("RGBA")
-                    # Check if actually transparent
-                    extrema = im_rgba.getextrema()
-                    if extrema[3][0] < 245:
-                        im_rgba.save(buf, "PNG", optimize=True)
-                        mime = "image/png"
-                    else:
-                        im_rgba.convert("RGB").save(buf, "JPEG", quality=jpeg_q, optimize=True)
-                        mime = "image/jpeg"
+
+                if is_data:
+                    # STRICT RULE: normal / metallicRoughness / occlusion MUST stay lossless PNG
+                    if needs_resize:
+                        im = im.convert("RGB")
+                        im.thumbnail((max_tex, max_tex), Image.Resampling.LANCZOS)
+                        if is_normal:
+                            import numpy as np
+                            arr = (np.asarray(im, dtype=np.float32) / 255.0) * 2.0 - 1.0
+                            arr[..., 2] = np.maximum(arr[..., 2], 0.05)
+                            norm = np.linalg.norm(arr, axis=-1, keepdims=True)
+                            arr = np.clip(((arr / np.maximum(norm, 1e-6)) * 0.5 + 0.5) * 255.0, 0.0, 255.0)
+                            im = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+                    elif im.mode not in ("RGB", "RGBA", "L"):
+                        im = im.convert("RGB")
+                    im.save(buf, "PNG", optimize=True, compress_level=9)
+                    mime = "image/png"
+                    new_bytes = buf.getvalue()
+                    orig_mime = matching_imgs[0].get("mimeType", "") if matching_imgs else ""
+                    # Always replace if resizing, converting away from JPEG/non-PNG, or smaller PNG
+                    if needs_resize or orig_mime != "image/png" or len(new_bytes) < len(raw_bytes):
+                        raw_bytes = new_bytes
+                        for m_im in matching_imgs:
+                            m_im["mimeType"] = mime
                 else:
-                    im.convert("RGB").save(buf, "JPEG", quality=jpeg_q, optimize=True)
-                    mime = "image/jpeg"
-                new_bytes = buf.getvalue()
-                if len(new_bytes) < len(raw_bytes):
-                    raw_bytes = new_bytes
-                    for m_im in matching_imgs:
-                        m_im["mimeType"] = mime
+                    if needs_resize:
+                        im.thumbnail((max_tex, max_tex), Image.Resampling.LANCZOS)
+                    if has_alpha:
+                        im_rgba = im.convert("RGBA")
+                        extrema = im_rgba.getextrema()
+                        if extrema[3][0] < 245:
+                            im_rgba.save(buf, "PNG", optimize=True)
+                            mime = "image/png"
+                        else:
+                            im_rgba.convert("RGB").save(buf, "JPEG", quality=color_q, optimize=True)
+                            mime = "image/jpeg"
+                    else:
+                        im.convert("RGB").save(buf, "JPEG", quality=color_q, optimize=True)
+                        mime = "image/jpeg"
+                    new_bytes = buf.getvalue()
+                    if needs_resize or len(new_bytes) < len(raw_bytes):
+                        raw_bytes = new_bytes
+                        for m_im in matching_imgs:
+                            m_im["mimeType"] = mime
             except Exception as e:
                 print(f"  warn image bv {i} in {os.path.basename(src_path)}: {e}")
 
@@ -272,7 +328,7 @@ def main() -> None:
                 continue
             if props_only and fn not in prop_names:
                 continue
-            optimize_glb(os.path.join(RAW_MOD, fn), os.path.join(OUT_MOD, fn), max_tex=512, jpeg_q=72)
+            optimize_glb(os.path.join(RAW_MOD, fn), os.path.join(OUT_MOD, fn), max_tex=1024, jpeg_q=90)
 
 
 if __name__ == "__main__":

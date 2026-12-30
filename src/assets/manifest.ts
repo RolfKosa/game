@@ -23,30 +23,72 @@ import radioFpvUrl from './audio/radio_fpv.mp3?url';
 import radioArtilleryUrl from './audio/radio_artillery.mp3?url';
 import radioFlagUrl from './audio/radio_flag.mp3?url';
 
-import groundGrassMudUrl from './textures/ground_grass_mud.jpg?url';
-import groundFieldUrl from './textures/ground_field.jpg?url';
-import groundForestUrl from './textures/ground_forest.jpg?url';
-import groundGravelUrl from './textures/ground_gravel.jpg?url';
-import roadAsphaltUrl from './textures/road_asphalt.jpg?url';
-import wallEasternUrl from './textures/wall_eastern.jpg?url';
-import wallBrickUrl from './textures/wall_brick.jpg?url';
-import wallTimberUrl from './textures/wall_timber.jpg?url';
-import roofTilesUrl from './textures/roof_tiles.jpg?url';
-import cobblestoneUrl from './textures/cobblestone.jpg?url';
+import groundGrassMudAlbedoUrl from './textures/ground_grass_mud_albedo.webp?url';
+import groundGrassMudNormalUrl from './textures/ground_grass_mud_normal.png?url';
+import groundGrassMudOrmUrl from './textures/ground_grass_mud_orm.png?url';
 
-import leafOakUrl from './textures/leaf_oak.png?url';
-import leafBirchUrl from './textures/leaf_birch.png?url';
-import leafSpruceUrl from './textures/leaf_spruce.png?url';
-import grassTuftUrl from './textures/grass_tuft.png?url';
+import groundFieldAlbedoUrl from './textures/ground_field_albedo.webp?url';
+import groundFieldNormalUrl from './textures/ground_field_normal.png?url';
+import groundFieldOrmUrl from './textures/ground_field_orm.png?url';
 
-import portraitRifleUrl from './portraits/rifle.jpg?url';
-import portraitMgUrl from './portraits/mg.jpg?url';
-import portraitAtUrl from './portraits/at.jpg?url';
-import portraitReconUrl from './portraits/recon.jpg?url';
-import portraitEngineerUrl from './portraits/engineer.jpg?url';
-import portraitMedicUrl from './portraits/medic.jpg?url';
-import portraitBradleyUrl from './portraits/bradley.jpg?url';
-import portraitLeopardUrl from './portraits/leopard.jpg?url';
+import groundForestAlbedoUrl from './textures/ground_forest_albedo.webp?url';
+import groundForestNormalUrl from './textures/ground_forest_normal.png?url';
+import groundForestOrmUrl from './textures/ground_forest_orm.png?url';
+
+import groundGravelAlbedoUrl from './textures/ground_gravel_albedo.webp?url';
+import groundGravelNormalUrl from './textures/ground_gravel_normal.png?url';
+import groundGravelOrmUrl from './textures/ground_gravel_orm.png?url';
+
+import roadAsphaltAlbedoUrl from './textures/road_asphalt_albedo.webp?url';
+import roadAsphaltNormalUrl from './textures/road_asphalt_normal.png?url';
+import roadAsphaltOrmUrl from './textures/road_asphalt_orm.png?url';
+
+import cobblestoneAlbedoUrl from './textures/cobblestone_albedo.webp?url';
+import cobblestoneNormalUrl from './textures/cobblestone_normal.png?url';
+import cobblestoneOrmUrl from './textures/cobblestone_orm.png?url';
+
+import wallBrickAlbedoUrl from './textures/wall_brick_albedo.webp?url';
+import wallBrickNormalUrl from './textures/wall_brick_normal.png?url';
+import wallBrickOrmUrl from './textures/wall_brick_orm.png?url';
+
+import wallEasternAlbedoUrl from './textures/wall_eastern_albedo.webp?url';
+import wallEasternNormalUrl from './textures/wall_eastern_normal.png?url';
+import wallEasternOrmUrl from './textures/wall_eastern_orm.png?url';
+
+import wallTimberAlbedoUrl from './textures/wall_timber_albedo.webp?url';
+import wallTimberNormalUrl from './textures/wall_timber_normal.png?url';
+import wallTimberOrmUrl from './textures/wall_timber_orm.png?url';
+
+import roofTilesAlbedoUrl from './textures/roof_tiles_albedo.webp?url';
+import roofTilesNormalUrl from './textures/roof_tiles_normal.png?url';
+import roofTilesOrmUrl from './textures/roof_tiles_orm.png?url';
+
+import concreteWeatheredAlbedoUrl from './textures/concrete_weathered_albedo.webp?url';
+import concreteWeatheredNormalUrl from './textures/concrete_weathered_normal.png?url';
+import concreteWeatheredOrmUrl from './textures/concrete_weathered_orm.png?url';
+
+import leafOakUrl from './textures/leaf_oak.webp?url';
+import leafBirchUrl from './textures/leaf_birch.webp?url';
+import leafSpruceUrl from './textures/leaf_spruce.webp?url';
+import grassTuftUrl from './textures/grass_tuft.webp?url';
+
+import skyAfternoonUrl from './textures/sky_afternoon.hdr?url';
+import cloudShadowMaskUrl from './textures/cloud_shadow_mask.webp?url';
+import vfxSmokeAtlasUrl from './textures/vfx_smoke_8x8.webp?url';
+import vfxFireAtlasUrl from './textures/vfx_fire_8x8.webp?url';
+import vfxDustAtlasUrl from './textures/vfx_dust_8x8.webp?url';
+import decalsBattlefieldUrl from './textures/decals_battlefield.webp?url';
+
+import portraitRifleUrl from './portraits/rifle.webp?url';
+import portraitMgUrl from './portraits/mg.webp?url';
+import portraitAtUrl from './portraits/at.webp?url';
+import portraitReconUrl from './portraits/recon.webp?url';
+import portraitEngineerUrl from './portraits/engineer.webp?url';
+import portraitMedicUrl from './portraits/medic.webp?url';
+import portraitBradleyUrl from './portraits/bradley.webp?url';
+import portraitLeopardUrl from './portraits/leopard.webp?url';
+import portraitT90Url from './portraits/t90.webp?url';
+import portraitBmp3Url from './portraits/bmp3.webp?url';
 
 import modelLeopardUrl from './models/leopard.glb?url';
 import modelBradleyUrl from './models/bradley.glb?url';
@@ -57,6 +99,10 @@ import modelDiggerUrl from './models/digger.glb?url';
 import propWreckedCarUrl from './models/wrecked_car.glb?url';
 import propFieldGeneratorUrl from './models/field_generator.glb?url';
 import propFarmTractorUrl from './models/farm_tractor.glb?url';
+
+import propSandbagWallUrl from './models/sandbag_wall.glb?url';
+import propBarbedWireUrl from './models/barbed_wire_coil.glb?url';
+import propSoldierRifleUrl from './models/soldier_rifle_kit.glb?url';
 
 import soldierWestUrl from './models/soldier_west.glb?url';
 import soldierEastUrl from './models/soldier_east.glb?url';
@@ -69,6 +115,12 @@ import baseMedicTentUrl from './models/medic_tent.glb?url';
 import baseFobUrl from './models/fob.glb?url';
 
 import type { BuildingKind, Faction, RadioCueKind, UnitKind } from '../sim/types';
+
+export interface PbrTextureSetUrls {
+  readonly albedo: string;
+  readonly normal: string;
+  readonly orm: string;
+}
 
 export const AUDIO_SFX_ASSETS = {
   rifle_1: rifle1Url,
@@ -99,17 +151,78 @@ export const AUDIO_RADIO_ASSETS: Record<RadioCueKind, string> = {
   FLAG: radioFlagUrl,
 };
 
+export const PBR_TEXTURE_ASSETS = {
+  ground_grass_mud: {
+    albedo: groundGrassMudAlbedoUrl,
+    normal: groundGrassMudNormalUrl,
+    orm: groundGrassMudOrmUrl,
+  },
+  ground_field: {
+    albedo: groundFieldAlbedoUrl,
+    normal: groundFieldNormalUrl,
+    orm: groundFieldOrmUrl,
+  },
+  ground_forest: {
+    albedo: groundForestAlbedoUrl,
+    normal: groundForestNormalUrl,
+    orm: groundForestOrmUrl,
+  },
+  ground_gravel: {
+    albedo: groundGravelAlbedoUrl,
+    normal: groundGravelNormalUrl,
+    orm: groundGravelOrmUrl,
+  },
+  road_asphalt: {
+    albedo: roadAsphaltAlbedoUrl,
+    normal: roadAsphaltNormalUrl,
+    orm: roadAsphaltOrmUrl,
+  },
+  cobblestone: {
+    albedo: cobblestoneAlbedoUrl,
+    normal: cobblestoneNormalUrl,
+    orm: cobblestoneOrmUrl,
+  },
+  wall_brick: {
+    albedo: wallBrickAlbedoUrl,
+    normal: wallBrickNormalUrl,
+    orm: wallBrickOrmUrl,
+  },
+  wall_eastern: {
+    albedo: wallEasternAlbedoUrl,
+    normal: wallEasternNormalUrl,
+    orm: wallEasternOrmUrl,
+  },
+  wall_timber: {
+    albedo: wallTimberAlbedoUrl,
+    normal: wallTimberNormalUrl,
+    orm: wallTimberOrmUrl,
+  },
+  roof_tiles: {
+    albedo: roofTilesAlbedoUrl,
+    normal: roofTilesNormalUrl,
+    orm: roofTilesOrmUrl,
+  },
+  concrete_weathered: {
+    albedo: concreteWeatheredAlbedoUrl,
+    normal: concreteWeatheredNormalUrl,
+    orm: concreteWeatheredOrmUrl,
+  },
+} as const satisfies Record<string, PbrTextureSetUrls>;
+
+export type PbrTextureKey = keyof typeof PBR_TEXTURE_ASSETS;
+
 export const TEXTURE_ASSETS = {
-  ground_grass_mud: groundGrassMudUrl,
-  ground_field: groundFieldUrl,
-  ground_forest: groundForestUrl,
-  ground_gravel: groundGravelUrl,
-  road_asphalt: roadAsphaltUrl,
-  wall_eastern: wallEasternUrl,
-  wall_brick: wallBrickUrl,
-  wall_timber: wallTimberUrl,
-  roof_tiles: roofTilesUrl,
-  cobblestone: cobblestoneUrl,
+  ground_grass_mud: groundGrassMudAlbedoUrl,
+  ground_field: groundFieldAlbedoUrl,
+  ground_forest: groundForestAlbedoUrl,
+  ground_gravel: groundGravelAlbedoUrl,
+  road_asphalt: roadAsphaltAlbedoUrl,
+  wall_eastern: wallEasternAlbedoUrl,
+  wall_brick: wallBrickAlbedoUrl,
+  wall_timber: wallTimberAlbedoUrl,
+  roof_tiles: roofTilesAlbedoUrl,
+  cobblestone: cobblestoneAlbedoUrl,
+  concrete_weathered: concreteWeatheredAlbedoUrl,
 } as const;
 
 export const FOLIAGE_ASSETS = {
@@ -118,6 +231,17 @@ export const FOLIAGE_ASSETS = {
   leaf_spruce: leafSpruceUrl,
   grass_tuft: grassTuftUrl,
 } as const;
+
+export const SKY_HDRI_URL = skyAfternoonUrl;
+export const CLOUD_SHADOW_URL = cloudShadowMaskUrl;
+
+export const VFX_ATLAS_ASSETS = {
+  smoke: vfxSmokeAtlasUrl,
+  fire: vfxFireAtlasUrl,
+  dust: vfxDustAtlasUrl,
+} as const;
+
+export const DECAL_ATLAS_URL = decalsBattlefieldUrl;
 
 export const PORTRAIT_ASSETS: Partial<Record<UnitKind, string>> = {
   RIFLE_SQUAD: portraitRifleUrl,
@@ -128,8 +252,8 @@ export const PORTRAIT_ASSETS: Partial<Record<UnitKind, string>> = {
   MEDEVAC_TEAM: portraitMedicUrl,
   BRADLEY: portraitBradleyUrl,
   LEOPARD_2A7V: portraitLeopardUrl,
-  BMP3: portraitBradleyUrl,
-  T90: portraitLeopardUrl,
+  BMP3: portraitBmp3Url,
+  T90: portraitT90Url,
 };
 
 export const MODEL_ASSETS = {
@@ -149,6 +273,14 @@ export const PROP_MODEL_ASSETS = {
 } as const;
 
 export type PropModelKind = keyof typeof PROP_MODEL_ASSETS;
+
+export const PROP_KIT_MODEL_ASSETS = {
+  SANDBAG_WALL: propSandbagWallUrl,
+  BARBED_WIRE_COIL: propBarbedWireUrl,
+  SOLDIER_RIFLE_KIT: propSoldierRifleUrl,
+} as const;
+
+export type PropKitModelKind = keyof typeof PROP_KIT_MODEL_ASSETS;
 
 export const SOLDIER_MODEL_ASSETS: Record<Faction, string> = {
   WEST: soldierWestUrl,
