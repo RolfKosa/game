@@ -9,8 +9,8 @@ import type {
   SaveGamePayload,
   TimelineSample,
 } from '../sim/types';
-
 import type { QualityPreset } from '../view/api';
+import { natoIcon } from './natoIcons';
 
 export type ActiveModal = 'NONE' | 'MAIN_MENU' | 'SAVE_LOAD' | 'AAR' | 'HELP';
 export type AarTab = 'battle' | 'general' | 'men';
@@ -133,9 +133,9 @@ function buildTimelineSvg(timeline: TimelineSample[], lang: Language): string {
       const tVal = Math.round(maxTickets * f);
       const aVal = Math.round(maxAlive * f);
       return `
-        <line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="rgba(196,206,178,0.12)" />
-        <text x="${padL - 6}" y="${Number(y) + 3}" fill="#7f8975" font-size="9" text-anchor="end" font-family="ui-monospace, monospace">${tVal}</text>
-        <text x="${w - padR + 6}" y="${Number(y) + 3}" fill="#7f8975" font-size="9" text-anchor="start" font-family="ui-monospace, monospace">${aVal}</text>
+        <line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="rgba(154,178,198,0.14)" />
+        <text x="${padL - 6}" y="${Number(y) + 3}" fill="#728292" font-size="9" text-anchor="end" font-family="ui-monospace, monospace">${tVal}</text>
+        <text x="${w - padR + 6}" y="${Number(y) + 3}" fill="#728292" font-size="9" text-anchor="start" font-family="ui-monospace, monospace">${aVal}</text>
       `;
     })
     .join('');
@@ -143,15 +143,15 @@ function buildTimelineSvg(timeline: TimelineSample[], lang: Language): string {
   return `
     <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" role="img" aria-label="${escapeHtml(t.aar.timelineTitle)}">
       ${gridLines}
-      <path d="${westT}" fill="none" stroke="#4f94ea" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="${westT}" fill="none" stroke="#4da3ff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
       <path d="${eastT}" fill="none" stroke="#df5b4e" stroke-width="2.4" stroke-dasharray="9 5" stroke-linecap="round" stroke-linejoin="round" />
-      <path d="${westA}" fill="none" stroke="#8ec4ff" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round" />
+      <path d="${westA}" fill="none" stroke="#93c7ff" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round" />
       <path d="${eastA}" fill="none" stroke="#ff9f95" stroke-width="1.6" stroke-dasharray="2 4" stroke-linecap="round" />
-      <text x="${padL}" y="11" fill="#adb6a2" font-size="9.5" font-family="ui-monospace, monospace">${escapeHtml(t.aar.ticketsAxis)}</text>
-      <text x="${w - padR}" y="11" fill="#adb6a2" font-size="9.5" text-anchor="end" font-family="ui-monospace, monospace">${escapeHtml(t.aar.aliveAxis)} (- -)</text>
-      <text x="${padL}" y="${h - 7}" fill="#7f8975" font-size="9" font-family="ui-monospace, monospace">00:00</text>
-      <text x="${w / 2}" y="${h - 7}" fill="#7f8975" font-size="9" text-anchor="middle" font-family="ui-monospace, monospace">${formatClock(maxT / 2)}</text>
-      <text x="${w - padR}" y="${h - 7}" fill="#7f8975" font-size="9" text-anchor="end" font-family="ui-monospace, monospace">${formatClock(maxT)}</text>
+      <text x="${padL}" y="11" fill="#a7b4c2" font-size="9.5" font-family="ui-monospace, monospace">${escapeHtml(t.aar.ticketsAxis)}</text>
+      <text x="${w - padR}" y="11" fill="#a7b4c2" font-size="9.5" text-anchor="end" font-family="ui-monospace, monospace">${escapeHtml(t.aar.aliveAxis)} (- -)</text>
+      <text x="${padL}" y="${h - 7}" fill="#728292" font-size="9" font-family="ui-monospace, monospace">00:00</text>
+      <text x="${w / 2}" y="${h - 7}" fill="#728292" font-size="9" text-anchor="middle" font-family="ui-monospace, monospace">${formatClock(maxT / 2)}</text>
+      <text x="${w - padR}" y="${h - 7}" fill="#728292" font-size="9" text-anchor="end" font-family="ui-monospace, monospace">${formatClock(maxT)}</text>
     </svg>
   `;
 }
@@ -273,7 +273,8 @@ export class MenuAndModals {
       <div class="menu-overlay" data-testid="main-menu">
         <div class="menu-card">
           <div class="menu-header">
-            <div>
+            <div class="menu-brand">
+              <div class="menu-kicker">${natoIcon('SHIELD', 'kicker-ico')}<span>OSTKAMM SECTOR · APP-6</span></div>
               <h1 class="menu-title">${escapeHtml(t.appTitle)}</h1>
               <div class="menu-sub">${escapeHtml(t.appSubtitle)}</div>
             </div>
@@ -284,13 +285,19 @@ export class MenuAndModals {
           </div>
 
           <div class="menu-actions-hero">
-            <button type="button" class="bootcamp-btn" data-action="start-bootcamp" data-testid="start-bootcamp-btn">${escapeHtml(t.menu.startBootcamp)}</button>
+            <button type="button" class="bootcamp-btn icon-label-btn" data-action="start-bootcamp" data-testid="start-bootcamp-btn">
+              ${natoIcon('TARGET', 'btn-ico')}<span>${escapeHtml(t.menu.startBootcamp)}</span>
+            </button>
             <div class="menu-actions">
-              <button type="button" class="primary" data-action="start" data-testid="start-skirmish-btn">${escapeHtml(startLabel)}</button>
-              <button type="button" data-action="open-load" data-testid="menu-load-btn">${escapeHtml(t.menu.loadSave)}</button>
+              <button type="button" class="primary icon-label-btn" data-action="start" data-testid="start-skirmish-btn">
+                ${natoIcon('PLAY', 'btn-ico')}<span>${escapeHtml(startLabel)}</span>
+              </button>
+              <button type="button" class="icon-label-btn" data-action="open-load" data-testid="menu-load-btn">
+                ${natoIcon('LOAD', 'btn-ico')}<span>${escapeHtml(t.menu.loadSave)}</span>
+              </button>
               ${
                 state.hasActiveMatch
-                  ? `<button type="button" data-action="resume">${escapeHtml(t.menu.resumeMatch)}</button>`
+                  ? `<button type="button" class="icon-label-btn" data-action="resume">${natoIcon('CHECK', 'btn-ico')}<span>${escapeHtml(t.menu.resumeMatch)}</span></button>`
                   : ''
               }
             </div>
@@ -364,13 +371,13 @@ export class MenuAndModals {
       <div class="modal-backdrop" data-action="backdrop">
         <div class="modal-card" data-testid="saveload-modal">
           <div class="modal-head">
-            <h2>${escapeHtml(t.saveLoad.title)}</h2>
-            <button type="button" data-action="close">${escapeHtml(t.saveLoad.close)}</button>
+            <h2 class="modal-title-row">${natoIcon('SAVE', 'modal-head-ico')}<span>${escapeHtml(t.saveLoad.title)}</span></h2>
+            <button type="button" class="icon-label-btn" data-action="close">${natoIcon('CLOSE', 'btn-ico')}<span>${escapeHtml(t.saveLoad.close)}</span></button>
           </div>
           <div class="modal-body">
             ${
               !state.storageAvailable
-                ? `<div class="notice-box">${escapeHtml(t.saveLoad.storageUnavailable)}</div>`
+                ? `<div class="notice-box icon-label-row">${natoIcon('WARNING', 'btn-ico')}<span>${escapeHtml(t.saveLoad.storageUnavailable)}</span></div>`
                 : ''
             }
             ${
@@ -390,17 +397,17 @@ export class MenuAndModals {
                       <span class="save-slot-meta">${info}</span>
                     </div>
                     <div class="btn-group">
-                      <button type="button" data-action="save-slot" data-slot="${slot.slot}" ${!state.storageAvailable ? 'disabled' : ''}>${escapeHtml(t.saveLoad.save)}</button>
-                      <button type="button" data-action="load-slot" data-slot="${slot.slot}" ${!slot.exists || !state.storageAvailable ? 'disabled' : ''}>${escapeHtml(t.saveLoad.load)}</button>
-                      <button type="button" class="danger" data-action="delete-slot" data-slot="${slot.slot}" ${!slot.exists || !state.storageAvailable ? 'disabled' : ''}>${escapeHtml(t.saveLoad.delete)}</button>
+                      <button type="button" class="icon-label-btn" data-action="save-slot" data-slot="${slot.slot}" ${!state.storageAvailable ? 'disabled' : ''}>${natoIcon('SAVE', 'btn-ico')}<span>${escapeHtml(t.saveLoad.save)}</span></button>
+                      <button type="button" class="icon-label-btn" data-action="load-slot" data-slot="${slot.slot}" ${!slot.exists || !state.storageAvailable ? 'disabled' : ''}>${natoIcon('LOAD', 'btn-ico')}<span>${escapeHtml(t.saveLoad.load)}</span></button>
+                      <button type="button" class="danger icon-label-btn" data-action="delete-slot" data-slot="${slot.slot}" ${!slot.exists || !state.storageAvailable ? 'disabled' : ''}>${natoIcon('TRASH', 'btn-ico')}<span>${escapeHtml(t.saveLoad.delete)}</span></button>
                     </div>
                   </div>
                 `;
               })
               .join('')}
             <div style="display:flex;gap:8px;justify-content:flex-end;border-top:1px solid var(--border-subtle);padding-top:10px">
-              <button type="button" data-action="export-json" data-testid="export-json-btn">${escapeHtml(t.saveLoad.exportJson)}</button>
-              <button type="button" class="primary" data-action="import-json" data-testid="import-json-btn">${escapeHtml(t.saveLoad.importJson)}</button>
+              <button type="button" class="icon-label-btn" data-action="export-json" data-testid="export-json-btn">${natoIcon('DOWNLOAD', 'btn-ico')}<span>${escapeHtml(t.saveLoad.exportJson)}</span></button>
+              <button type="button" class="primary icon-label-btn" data-action="import-json" data-testid="import-json-btn">${natoIcon('UPLOAD', 'btn-ico')}<span>${escapeHtml(t.saveLoad.importJson)}</span></button>
             </div>
           </div>
         </div>
@@ -441,7 +448,7 @@ export class MenuAndModals {
           <thead>
             <tr>
               <th>${escapeHtml(t.aar.metric)}</th>
-              <th class="num" style="color:#84b8ff">${escapeHtml(t.factions.WEST)}</th>
+              <th class="num" style="color:#8ec4ff">${escapeHtml(t.factions.WEST)}</th>
               <th class="num" style="color:#ff9489">${escapeHtml(t.factions.EAST)}</th>
             </tr>
           </thead>
@@ -520,20 +527,22 @@ export class MenuAndModals {
         <div class="modal-card wide" data-testid="aar-modal">
           <div class="modal-head">
             <div style="display:flex;align-items:center;gap:10px">
-              <h2>${escapeHtml(t.aar.title)}</h2>
-              <span class="badge ${aar?.winner ? (isVictory ? 'badge-rescue' : 'badge-danger') : 'badge-alert'}">${escapeHtml(statusText)}</span>
+              <h2 class="modal-title-row">${natoIcon('PERF', 'modal-head-ico')}<span>${escapeHtml(t.aar.title)}</span></h2>
+              <span class="badge ${aar?.winner ? (isVictory ? 'badge-rescue' : 'badge-danger') : 'badge-alert'}">
+                ${natoIcon(aar?.winner ? (isVictory ? 'TROPHY' : 'WARNING') : 'RADIO', 'badge-ico')}${escapeHtml(statusText)}
+              </span>
               <span class="tabular" style="color:var(--text-muted);font-size:11px">${aar ? formatClock(aar.durationSec) : '00:00'}</span>
             </div>
             <div class="btn-group">
-              ${aar?.winner ? `<button type="button" class="primary" data-action="new-skirmish">${escapeHtml(t.aar.newSkirmish)}</button>` : ''}
-              <button type="button" data-action="close">${escapeHtml(t.aar.close)}</button>
+              ${aar?.winner ? `<button type="button" class="primary icon-label-btn" data-action="new-skirmish">${natoIcon('PLAY', 'btn-ico')}<span>${escapeHtml(t.aar.newSkirmish)}</span></button>` : ''}
+              <button type="button" class="icon-label-btn" data-action="close">${natoIcon('CLOSE', 'btn-ico')}<span>${escapeHtml(t.aar.close)}</span></button>
             </div>
           </div>
           ${reasonText ? `<div class="hint-line">${escapeHtml(reasonText)}</div>` : ''}
           <div class="aar-tabs">
-            <button type="button" data-action="aar-tab" data-tab="battle" class="${state.aarTab === 'battle' ? 'active' : ''}">${escapeHtml(t.aar.tabs.battle)}</button>
-            <button type="button" data-action="aar-tab" data-tab="general" class="${state.aarTab === 'general' ? 'active' : ''}">${escapeHtml(t.aar.tabs.general)}</button>
-            <button type="button" data-action="aar-tab" data-tab="men" class="${state.aarTab === 'men' ? 'active' : ''}">${escapeHtml(t.aar.tabs.men)}</button>
+            <button type="button" data-action="aar-tab" data-tab="battle" class="icon-label-btn ${state.aarTab === 'battle' ? 'active' : ''}">${natoIcon('TARGET', 'btn-ico')}<span>${escapeHtml(t.aar.tabs.battle)}</span></button>
+            <button type="button" data-action="aar-tab" data-tab="general" class="icon-label-btn ${state.aarTab === 'general' ? 'active' : ''}">${natoIcon('RADIO', 'btn-ico')}<span>${escapeHtml(t.aar.tabs.general)}</span></button>
+            <button type="button" data-action="aar-tab" data-tab="men" class="icon-label-btn ${state.aarTab === 'men' ? 'active' : ''}">${natoIcon('INFANTRY', 'btn-ico')}<span>${escapeHtml(t.aar.tabs.men)}</span></button>
           </div>
           <div class="modal-body">${bodyHtml}</div>
         </div>
@@ -547,8 +556,8 @@ export class MenuAndModals {
       <div class="modal-backdrop" data-action="backdrop">
         <div class="modal-card" data-testid="help-modal">
           <div class="modal-head">
-            <h2>${escapeHtml(t.help.title)}</h2>
-            <button type="button" data-action="close">${escapeHtml(t.help.close)}</button>
+            <h2 class="modal-title-row">${natoIcon('HELP', 'modal-head-ico')}<span>${escapeHtml(t.help.title)}</span></h2>
+            <button type="button" class="icon-label-btn" data-action="close">${natoIcon('CLOSE', 'btn-ico')}<span>${escapeHtml(t.help.close)}</span></button>
           </div>
           <div class="modal-body">
             ${t.help.sections
@@ -558,7 +567,7 @@ export class MenuAndModals {
                   <span class="menu-field-label">${escapeHtml(sec.heading)}</span>
                   ${sec.rows
                     .map(
-                      (row) => `<div class="guide-row" style="padding:4px 0;border-bottom:1px solid rgba(196,206,178,0.08)"><span class="guide-key">${escapeHtml(row.key)}</span><span class="guide-desc">${escapeHtml(row.desc)}</span></div>`
+                      (row) => `<div class="guide-row" style="padding:4px 0;border-bottom:1px solid rgba(154,178,198,0.1)"><span class="guide-key">${escapeHtml(row.key)}</span><span class="guide-desc">${escapeHtml(row.desc)}</span></div>`
                     )
                     .join('')}
                 </div>
@@ -577,11 +586,11 @@ export class MenuAndModals {
     const reason = state.aar ? (state.lang === 'de' ? state.aar.reasonDe : state.aar.reasonEn) : '';
     return `
       <div class="victory-banner ${won ? '' : 'defeat'}" data-testid="victory-banner">
-        <h2>${escapeHtml(won ? t.aar.victory : t.aar.defeat)}</h2>
+        <h2 class="victory-title">${natoIcon(won ? 'TROPHY' : 'WARNING', 'victory-ico')}<span>${escapeHtml(won ? t.aar.victory : t.aar.defeat)}</span></h2>
         ${reason ? `<p>${escapeHtml(reason)}</p>` : ''}
         <div class="btn-group">
-          <button type="button" class="primary" data-action="open-aar">${escapeHtml(t.aar.openAnalyse)}</button>
-          <button type="button" data-action="new-skirmish">${escapeHtml(t.aar.newSkirmish)}</button>
+          <button type="button" class="primary icon-label-btn" data-action="open-aar">${natoIcon('PERF', 'btn-ico')}<span>${escapeHtml(t.aar.openAnalyse)}</span></button>
+          <button type="button" class="icon-label-btn" data-action="new-skirmish">${natoIcon('PLAY', 'btn-ico')}<span>${escapeHtml(t.aar.newSkirmish)}</span></button>
         </div>
       </div>
     `;

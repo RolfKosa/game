@@ -5,15 +5,34 @@ import {
   BASE_BUILDING_MODEL_ASSETS,
   loadBinaryAsset,
   MODEL_ASSETS,
+  PROP_KIT_MODEL_ASSETS,
   PROP_MODEL_ASSETS,
   SOLDIER_MODEL_ASSETS,
+  type PropKitModelKind,
   type PropModelKind,
 } from '../assets/manifest';
 import type { BuildingKind, Faction, VehicleUnitKind } from '../sim/types';
 
+export interface VehicleRigInstance {
+  root: THREE.Group;
+  hull?: THREE.Object3D;
+  turret?: THREE.Object3D;
+  barrel?: THREE.Object3D;
+  muzzle?: THREE.Object3D;
+  boom?: THREE.Object3D;
+  stick?: THREE.Object3D;
+  bucket?: THREE.Object3D;
+  wheels: THREE.Object3D[];
+  cargoNodes: THREE.Object3D[];
+  hasNativeRig: boolean;
+}
+
+type DecodedImage = ImageBitmap | HTMLImageElement;
+
 interface ModelSpec {
   url: string;
   customKey: string;
+  /** Target Hull horizontal length (meters) when a native `Hull` rig node exists, or full bbox length otherwise. */
   lengthM: number;
   /** Y-axis rotation (radians) to align the GLB's front bumper / gun barrel with local +Z. */
   rotY: number;
@@ -30,7 +49,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
     url: MODEL_ASSETS.LEOPARD_2A7V,
     customKey: 'leopard',
     lengthM: 7.4,
-    rotY: -Math.PI / 2,
+    rotY: 0,
     targetP75: 110,
     tintRgb: [0.78, 0.86, 0.67],
     fallbackHex: 0x525d42,
@@ -48,7 +67,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
     url: MODEL_ASSETS.T90,
     customKey: 't90',
     lengthM: 7.2,
-    rotY: Math.PI,
+    rotY: 0,
     targetP75: 106,
     tintRgb: [0.75, 0.86, 0.77],
     fallbackHex: 0x3b4d40,
@@ -83,7 +102,7 @@ const MODEL_SPECS: Record<VehicleUnitKind, ModelSpec> = {
   DIGGER: {
     url: MODEL_ASSETS.DIGGER,
     customKey: 'digger',
-    lengthM: 5.8,
+    lengthM: 4.6,
     rotY: 0,
     targetP75: 122,
     tintRgb: [0.92, 0.87, 0.7],
@@ -98,6 +117,42 @@ const UNIQUE_KINDS: VehicleUnitKind[] = [
   'BMP3',
   'SUPPLY_LORRY',
   'DIGGER',
+];
+
+const PROP_KIT_SPECS: Record<PropKitModelKind, ModelSpec> = {
+  SANDBAG_WALL: {
+    url: PROP_KIT_MODEL_ASSETS.SANDBAG_WALL,
+    customKey: 'sandbag_wall',
+    lengthM: 2.61,
+    rotY: 0,
+    targetP75: 115,
+    tintRgb: [1, 1, 1],
+    fallbackHex: 0x8f8266,
+  },
+  BARBED_WIRE_COIL: {
+    url: PROP_KIT_MODEL_ASSETS.BARBED_WIRE_COIL,
+    customKey: 'barbed_wire_coil',
+    lengthM: 2.35,
+    rotY: 0,
+    targetP75: 110,
+    tintRgb: [1, 1, 1],
+    fallbackHex: 0x5a5f64,
+  },
+  SOLDIER_RIFLE_KIT: {
+    url: PROP_KIT_MODEL_ASSETS.SOLDIER_RIFLE_KIT,
+    customKey: 'soldier_rifle_kit',
+    lengthM: 0.91,
+    rotY: 0,
+    targetP75: 90,
+    tintRgb: [1, 1, 1],
+    fallbackHex: 0x22262a,
+  },
+};
+
+const PROP_KIT_KINDS: PropKitModelKind[] = [
+  'SANDBAG_WALL',
+  'BARBED_WIRE_COIL',
+  'SOLDIER_RIFLE_KIT',
 ];
 
 interface ExtractedGlbImage {
@@ -217,7 +272,17 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function decodeExtractedImage(im: ExtractedGlbImage): Promise<HTMLImageElement> {
+async function decodeExtractedImage(im: ExtractedGlbImage): Promise<DecodedImage> {
+  if (!im.dataUri && im.bytes.length >= 16 && typeof createImageBitmap === 'function') {
+    try {
+      const ownedCopy = new Uint8Array(im.bytes.byteLength);
+      ownedCopy.set(im.bytes);
+      const blob = new Blob([ownedCopy.buffer], { type: im.mimeType });
+      return await createImageBitmap(blob, { imageOrientation: 'none' });
+    } catch {
+      // Fallback to data URI Image decoding below (e.g. strict CSP or unsupported format)
+    }
+  }
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
@@ -228,6 +293,13 @@ function decodeExtractedImage(im: ExtractedGlbImage): Promise<HTMLImageElement> 
       img.src = `data:${im.mimeType};base64,${uint8ToBase64(im.bytes)}`;
     }
   });
+}
+
+function getDecodedImageSize(img: DecodedImage): { w: number; h: number } {
+  if (typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement) {
+    return { w: img.naturalWidth || img.width || 0, h: img.naturalHeight || img.height || 0 };
+  }
+  return { w: img.width || 0, h: img.height || 0 };
 }
 
 function align4Bytes(src: Uint8Array, padByte: number): Uint8Array {
@@ -399,15 +471,15 @@ function extractAndStripGlbImages(arrayBuffer: ArrayBuffer): StrippedGlbResult |
 async function decodeAllExtractedImages(
   stripped: StrippedGlbResult | null,
   label: string
-): Promise<Map<number, HTMLImageElement>> {
-  const decoded = new Map<number, HTMLImageElement>();
+): Promise<Map<number, DecodedImage>> {
+  const decoded = new Map<number, DecodedImage>();
   if (!stripped) return decoded;
   for (let i = 0; i < stripped.images.length; i++) {
     const im = stripped.images[i];
     if (!im.dataUri && im.bytes.length < 16) continue;
     try {
-      const htmlImg = await decodeExtractedImage(im);
-      decoded.set(i, htmlImg);
+      const img = await decodeExtractedImage(im);
+      decoded.set(i, img);
     } catch (err) {
       console.warn(`[ModelLibrary] Embedded texture decode failed for ${label} image[${i}]:`, err);
     }
@@ -415,13 +487,14 @@ async function decodeAllExtractedImages(
   return decoded;
 }
 
-function makeGltfTexture(img: HTMLImageElement, isSRGB: boolean, anisotropy: number): THREE.Texture {
-  const tex = new THREE.Texture(img);
+function makeGltfTexture(img: DecodedImage, isSRGB: boolean, anisotropy: number): THREE.Texture {
+  const tex = new THREE.Texture(img as HTMLImageElement);
   tex.flipY = false;
   tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.anisotropy = Math.max(1, anisotropy);
+  tex.userData.sharedTexture = true;
   tex.needsUpdate = true;
   return tex;
 }
@@ -481,14 +554,17 @@ function createFallbackArmorMaps(spec: ModelSpec, anisotropy: number): VehiclePb
   map.colorSpace = THREE.SRGBColorSpace;
   map.flipY = false;
   map.anisotropy = Math.max(1, anisotropy);
+  map.userData.sharedTexture = true;
   map.needsUpdate = true;
 
   const bumpMap = new THREE.CanvasTexture(bCanvas);
   bumpMap.flipY = false;
+  bumpMap.userData.sharedTexture = true;
   bumpMap.needsUpdate = true;
 
   const roughnessMap = new THREE.CanvasTexture(rCanvas);
   roughnessMap.flipY = false;
+  roughnessMap.userData.sharedTexture = true;
   roughnessMap.needsUpdate = true;
 
   return { map, bumpMap, roughnessMap, hasNativePbr: false };
@@ -496,12 +572,12 @@ function createFallbackArmorMaps(spec: ModelSpec, anisotropy: number): VehiclePb
 
 /**
  * Calibrates vehicle/prop hull albedo using the 75th percentile luminance (ignoring black UV padding
- * and dark undercarriage/tracks) and applies European theater camo grading. Used for legacy
- * baseColor-only Trellis vehicle GLBs, or optionally to color-grade baseColor while keeping real
- * baked `normalTexture` / `metallicRoughnessTexture` from Tripo P2 / Meshy v6 / Higgsfield GLBs.
+ * and dark undercarriage/tracks) and applies European theater camo grading. Used ONLY for legacy
+ * baseColor-only Trellis vehicle GLBs without native PBR normal/roughness maps.
  */
-function buildGradedAlbedoCanvas(img: HTMLImageElement, spec: ModelSpec): { canvas: HTMLCanvasElement; rawLum: Float32Array } {
-  const size = Math.min(1024, Math.max(512, img.naturalWidth || img.width || 512));
+function buildGradedAlbedoCanvas(img: DecodedImage, spec: ModelSpec): { canvas: HTMLCanvasElement; rawLum: Float32Array } {
+  const { w } = getDecodedImageSize(img);
+  const size = Math.min(1024, Math.max(512, w || 512));
   const cCanvas = document.createElement('canvas');
   cCanvas.width = size;
   cCanvas.height = size;
@@ -648,11 +724,13 @@ function buildSyntheticReliefMaps(rawLum: Float32Array, anisotropy: number): {
   const bumpMap = new THREE.CanvasTexture(bCanvas);
   bumpMap.flipY = false;
   bumpMap.anisotropy = Math.min(4, Math.max(1, anisotropy));
+  bumpMap.userData.sharedTexture = true;
   bumpMap.needsUpdate = true;
 
   const roughnessMap = new THREE.CanvasTexture(rCanvas);
   roughnessMap.flipY = false;
   roughnessMap.anisotropy = Math.min(4, Math.max(1, anisotropy));
+  roughnessMap.userData.sharedTexture = true;
   roughnessMap.needsUpdate = true;
 
   return { bumpMap, roughnessMap };
@@ -660,16 +738,17 @@ function buildSyntheticReliefMaps(rawLum: Float32Array, anisotropy: number): {
 
 function buildMaterialPbrMaps(
   slots: MaterialTextureSlots | undefined,
-  decodedImages: Map<number, HTMLImageElement>,
+  decodedImages: Map<number, DecodedImage>,
   anisotropy: number,
   ownedTextures: THREE.Texture[],
-  gradeSpec?: ModelSpec
+  gradeSpec?: ModelSpec,
+  allowSingleImageFallback = false
 ): VehiclePbrMaps | null {
   const baseIdx = slots?.baseColor;
   const baseImg =
     baseIdx !== undefined
       ? decodedImages.get(baseIdx) ?? null
-      : decodedImages.size === 1
+      : allowSingleImageFallback && decodedImages.size === 1
         ? decodedImages.values().next().value ?? null
         : null;
 
@@ -696,26 +775,21 @@ function buildMaterialPbrMaps(
     map.colorSpace = THREE.SRGBColorSpace;
     map.flipY = false;
     map.anisotropy = Math.max(1, anisotropy);
+    map.userData.sharedTexture = true;
     map.needsUpdate = true;
     const synth = buildSyntheticReliefMaps(rawLum, anisotropy);
     bumpMap = synth.bumpMap;
     roughnessMap = synth.roughnessMap;
     ownedTextures.push(map, bumpMap, roughnessMap);
   } else {
-    if (baseImg && gradeSpec) {
-      const { canvas } = buildGradedAlbedoCanvas(baseImg, gradeSpec);
-      map = new THREE.CanvasTexture(canvas);
-      map.colorSpace = THREE.SRGBColorSpace;
-      map.flipY = false;
-      map.anisotropy = Math.max(1, anisotropy);
-      map.needsUpdate = true;
-      ownedTextures.push(map);
-    } else if (baseImg) {
+    // Native PBR GLB: keep calibrated PBR albedo intact and skip 256x256 Sobel synthesis completely
+    if (baseImg) {
       map = makeGltfTexture(baseImg, true, anisotropy);
       ownedTextures.push(map);
     } else {
       const fallback = new THREE.DataTexture(new Uint8Array([200, 200, 200, 255]), 1, 1);
       fallback.colorSpace = THREE.SRGBColorSpace;
+      fallback.userData.sharedTexture = true;
       fallback.needsUpdate = true;
       map = fallback;
       ownedTextures.push(map);
@@ -758,7 +832,7 @@ function buildMaterialPbrMaps(
 function bindDecodedPbrToScene(
   rawScene: THREE.Group,
   stripped: StrippedGlbResult | null,
-  decodedImages: Map<number, HTMLImageElement>,
+  decodedImages: Map<number, DecodedImage>,
   anisotropy: number,
   envMap: THREE.Texture | null,
   envMapIntensity: number,
@@ -771,11 +845,14 @@ function bindDecodedPbrToScene(
     defaultRoughness?: number;
     defaultMetalness?: number;
     disableFrustumCulled?: boolean;
+    colorScale?: number;
   } = {}
 ): void {
   const seenGeo = new Set<THREE.BufferGeometry>();
   const seenMat = new Set<THREE.Material>();
   const builtPerMatIdx = new Map<number, VehiclePbrMaps | null>();
+  const hasMultipleMaterials = (stripped?.materialSlots.size ?? 0) > 1;
+  const sceneHasNoDecodedTextures = decodedImages.size === 0;
   let fallbackMatIdx = 0;
 
   rawScene.traverse((obj) => {
@@ -791,6 +868,7 @@ function bindDecodedPbrToScene(
       if (!obj.geometry.attributes.normal) {
         obj.geometry.computeVertexNormals();
       }
+      obj.geometry.userData.sharedGeometry = true;
       ownedGeometries.push(obj.geometry);
     }
 
@@ -798,16 +876,27 @@ function bindDecodedPbrToScene(
     for (const m of mats) {
       if (!m || seenMat.has(m)) continue;
       seenMat.add(m);
+      m.userData.sharedMaterial = true;
       ownedMaterials.push(m);
 
       if (!(m instanceof THREE.MeshStandardMaterial)) continue;
 
       const taggedIdx = typeof m.userData?.__scarplineMatIdx === 'number' ? m.userData.__scarplineMatIdx : fallbackMatIdx++;
+      const slots = hasMultipleMaterials
+        ? stripped?.materialSlots.get(taggedIdx)
+        : stripped?.materialSlots.get(taggedIdx) ?? stripped?.materialSlots.get(0);
+
       let pbr = builtPerMatIdx.get(taggedIdx);
       if (pbr === undefined) {
-        const slots = stripped?.materialSlots.get(taggedIdx) ?? stripped?.materialSlots.get(0);
-        pbr = buildMaterialPbrMaps(slots, decodedImages, anisotropy, ownedTextures, opts.gradeSpec);
-        if (!pbr && opts.fallbackSpec) {
+        pbr = buildMaterialPbrMaps(
+          slots,
+          decodedImages,
+          anisotropy,
+          ownedTextures,
+          opts.gradeSpec,
+          !hasMultipleMaterials
+        );
+        if (!pbr && sceneHasNoDecodedTextures && opts.fallbackSpec) {
           pbr = createFallbackArmorMaps(opts.fallbackSpec, anisotropy);
           ownedTextures.push(pbr.map);
           if (pbr.bumpMap) ownedTextures.push(pbr.bumpMap);
@@ -816,13 +905,16 @@ function bindDecodedPbrToScene(
         builtPerMatIdx.set(taggedIdx, pbr);
       }
 
-      const slots = stripped?.materialSlots.get(taggedIdx) ?? stripped?.materialSlots.get(0);
       m.flatShading = false;
       m.envMap = envMap;
       m.envMapIntensity = envMapIntensity;
+      m.userData.targetEnvMapIntensity = envMapIntensity;
 
       if (pbr) {
         m.color.setHex(0xffffff);
+        if (opts.colorScale !== undefined && opts.colorScale !== 1.0) {
+          m.color.multiplyScalar(opts.colorScale);
+        }
         m.map = pbr.map;
         if (pbr.normalMap) {
           m.normalMap = pbr.normalMap;
@@ -869,9 +961,95 @@ function updateTexturesAnisotropy(textures: THREE.Texture[], anisotropy: number)
   }
 }
 
+function extractHullOnlyBox(hullNode: THREE.Object3D): THREE.Box3 {
+  const hullBox = new THREE.Box3();
+  const meshBox = new THREE.Box3();
+  const visit = (node: THREE.Object3D): void => {
+    const nm = node.name;
+    if (
+      nm === 'Turret' ||
+      nm === 'Barrel' ||
+      nm === 'Muzzle' ||
+      nm === 'Boom' ||
+      nm === 'Stick' ||
+      nm === 'Bucket'
+    ) {
+      return;
+    }
+    if (node instanceof THREE.Mesh && node.geometry) {
+      node.geometry.computeBoundingBox();
+      if (node.geometry.boundingBox) {
+        meshBox.copy(node.geometry.boundingBox);
+        meshBox.applyMatrix4(node.matrixWorld);
+        hullBox.union(meshBox);
+      }
+    }
+    for (const child of node.children) visit(child);
+  };
+  visit(hullNode);
+  return hullBox;
+}
+
+function resolveVehicleRigFromClone(root: THREE.Group): VehicleRigInstance {
+  let hull: THREE.Object3D | undefined;
+  let turret: THREE.Object3D | undefined;
+  let barrel: THREE.Object3D | undefined;
+  let muzzle: THREE.Object3D | undefined;
+  let boom: THREE.Object3D | undefined;
+  let stick: THREE.Object3D | undefined;
+  let bucket: THREE.Object3D | undefined;
+  const wheels: THREE.Object3D[] = [];
+  const cargoNodes: THREE.Object3D[] = [];
+
+  root.traverse((obj) => {
+    const name = obj.name;
+    if (!name) return;
+    if (name === 'Hull' && !hull) hull = obj;
+    else if (name === 'Turret' && !turret) turret = obj;
+    else if (name === 'Barrel' && !barrel) barrel = obj;
+    else if (name === 'Muzzle' && !muzzle) muzzle = obj;
+    else if (name === 'Boom' && !boom) boom = obj;
+    else if (name === 'Stick' && !stick) stick = obj;
+    else if (name === 'Bucket' && !bucket) bucket = obj;
+    else if (/^Wheel_[LR]\d+$/i.test(name)) wheels.push(obj);
+    else if (/^Cargo_\d+$/i.test(name)) cargoNodes.push(obj);
+  });
+
+  wheels.sort((a, b) => a.name.localeCompare(b.name));
+  cargoNodes.sort((a, b) => {
+    const na = parseInt(a.name.replace(/\D+/g, ''), 10) || 0;
+    const nb = parseInt(b.name.replace(/\D+/g, ''), 10) || 0;
+    return na - nb;
+  });
+
+  if (barrel) barrel.userData.baseZ = barrel.position.z;
+  if (boom) boom.userData.baseRotX = boom.rotation.x;
+  if (stick) stick.userData.baseRotX = stick.rotation.x;
+  if (bucket) bucket.userData.baseRotX = bucket.rotation.x;
+
+  const hasNativeRig = Boolean(
+    turret || barrel || boom || stick || bucket || wheels.length > 0 || cargoNodes.length > 0
+  );
+
+  return {
+    root,
+    hull,
+    turret,
+    barrel,
+    muzzle,
+    boom,
+    stick,
+    bucket,
+    wheels,
+    cargoNodes,
+    hasNativeRig,
+  };
+}
+
 interface SharedVehicleCache {
   loader: GLTFLoader;
   templatesByKey: Map<string, THREE.Group>;
+  propKitTemplates: Map<PropKitModelKind, THREE.Group>;
   inFlightByKey: Map<string, Promise<void>>;
   ownedTextures: THREE.Texture[];
   ownedGeometries: THREE.BufferGeometry[];
@@ -891,6 +1069,7 @@ function acquireSharedVehicleCache(): SharedVehicleCache {
     sharedVehicleCache = {
       loader: createConfiguredGltfLoader(),
       templatesByKey: new Map<string, THREE.Group>(),
+      propKitTemplates: new Map<PropKitModelKind, THREE.Group>(),
       inFlightByKey: new Map<string, Promise<void>>(),
       ownedTextures: [],
       ownedGeometries: [],
@@ -917,15 +1096,16 @@ function releaseSharedVehicleCache(cache: SharedVehicleCache): void {
     cache.ownedMaterials.length = 0;
     cache.ownedTextures.length = 0;
     cache.templatesByKey.clear();
+    cache.propKitTemplates.clear();
     cache.inFlightByKey.clear();
     sharedVehicleCache = null;
   }
 }
 
 /**
- * Loads, normalizes, and caches textured 3D GLB vehicle models using a ref-counted
- * shared module cache so multiple consumers (`UnitRenderer`, `TerrainMeshManager`)
- * fetch, parse, and grade each of the 6 vehicle GLBs exactly once.
+ * Loads, normalizes, and caches modular PBR 3D GLB vehicle models and tactical prop kits
+ * using a ref-counted shared module cache so multiple consumers (`UnitRenderer`,
+ * `TerrainMeshManager`) fetch and decode each GLB exactly once.
  */
 export class ModelLibrary {
   private readonly cache: SharedVehicleCache;
@@ -943,7 +1123,10 @@ export class ModelLibrary {
     for (const m of this.cache.ownedMaterials) {
       if (m instanceof THREE.MeshStandardMaterial) {
         m.envMap = tex;
-        m.envMapIntensity = 1.05;
+        m.envMapIntensity =
+          typeof m.userData.targetEnvMapIntensity === 'number'
+            ? m.userData.targetEnvMapIntensity
+            : 0.45;
         m.needsUpdate = true;
       }
     }
@@ -955,11 +1138,18 @@ export class ModelLibrary {
   }
 
   public async preloadAll(): Promise<void> {
-    await Promise.all(UNIQUE_KINDS.map((kind) => this.loadKind(kind)));
+    await Promise.all([
+      ...UNIQUE_KINDS.map((kind) => this.loadKind(kind)),
+      ...PROP_KIT_KINDS.map((kind) => this.loadPropKit(kind)),
+    ]);
   }
 
   public ensureLoaded(kind: VehicleUnitKind): void {
     void this.loadKind(kind);
+  }
+
+  public ensurePropKitLoaded(kind: PropKitModelKind): void {
+    void this.loadPropKit(kind);
   }
 
   private async loadKind(kind: VehicleUnitKind): Promise<void> {
@@ -1020,6 +1210,60 @@ export class ModelLibrary {
     await job;
   }
 
+  private async loadPropKit(kind: PropKitModelKind): Promise<void> {
+    const spec = PROP_KIT_SPECS[kind];
+    if (!spec || this.disposed) return;
+    if (this.cache.propKitTemplates.has(kind)) return;
+
+    const flightKey = `propkit:${kind}`;
+    const existingPromise = this.cache.inFlightByKey.get(flightKey);
+    if (existingPromise) {
+      await existingPromise;
+      return;
+    }
+
+    const job = (async () => {
+      try {
+        const customMap = await loadCustomAssetManifest();
+        const customUrl = customMap[spec.customKey];
+        const urlToLoad = customUrl || spec.url;
+
+        let arrayBuffer: ArrayBuffer;
+        try {
+          arrayBuffer = await loadBinaryAsset(urlToLoad);
+        } catch {
+          if (customUrl) {
+            arrayBuffer = await loadBinaryAsset(spec.url);
+          } else {
+            throw new Error(`Failed to fetch ${spec.url}`);
+          }
+        }
+        if (this.cache.refCount <= 0) return;
+
+        const stripped = extractAndStripGlbImages(arrayBuffer);
+        const parseBuf = stripped ? stripped.patchedBuffer : arrayBuffer;
+        const decodedImages = await decodeAllExtractedImages(stripped, `propkit:${kind}`);
+        if (this.cache.refCount <= 0) return;
+
+        const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+          this.cache.loader.parse(parseBuf, '', (res) => resolve(res), (err) => reject(err));
+        });
+        if (this.cache.refCount <= 0) return;
+
+        const normalized = this.normalizeScene(gltf.scene, spec, stripped, decodedImages, true);
+        this.cache.propKitTemplates.set(kind, normalized);
+        this.cache.loadedVersion++;
+      } catch (err) {
+        console.warn(`[ModelLibrary] Failed to load prop kit GLB for ${kind}:`, err);
+      } finally {
+        this.cache.inFlightByKey.delete(flightKey);
+      }
+    })();
+
+    this.cache.inFlightByKey.set(flightKey, job);
+    await job;
+  }
+
   private isTemplateTextured(tpl: THREE.Group): boolean {
     let meshCount = 0;
     let texturedMeshes = 0;
@@ -1027,21 +1271,22 @@ export class ModelLibrary {
       if (!(obj instanceof THREE.Mesh)) return;
       meshCount++;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      const ok = mats.every((m) => {
+      const ok = mats.some((m) => {
         if (!(m instanceof THREE.MeshStandardMaterial) || !m.map) return false;
         const im = m.map.image as { width?: number; height?: number } | undefined;
         return Boolean(im && (im.width ?? 0) > 0 && (im.height ?? 0) > 0);
       });
       if (ok) texturedMeshes++;
     });
-    return meshCount > 0 && texturedMeshes === meshCount;
+    return meshCount > 0 && texturedMeshes > 0;
   }
 
   private normalizeScene(
     rawScene: THREE.Group,
     spec: ModelSpec,
     stripped: StrippedGlbResult | null,
-    decodedImages: Map<number, HTMLImageElement>
+    decodedImages: Map<number, DecodedImage>,
+    skipArmorGrade = false
   ): THREE.Group {
     const pivot = new THREE.Group();
     const inner = new THREE.Group();
@@ -1049,14 +1294,27 @@ export class ModelLibrary {
     inner.add(rawScene);
     inner.updateMatrixWorld(true);
 
-    const box = new THREE.Box3().setFromObject(inner);
-    const size = box.getSize(new THREE.Vector3());
-    const center = box.getCenter(new THREE.Vector3());
+    const hullNode = skipArmorGrade ? undefined : rawScene.getObjectByName('Hull');
+    let refBox: THREE.Box3;
+    let groundMinY: number;
+
+    if (hullNode) {
+      const hullOnlyBox = extractHullOnlyBox(hullNode);
+      const fullBox = new THREE.Box3().setFromObject(inner);
+      refBox = hullOnlyBox.isEmpty() ? fullBox : hullOnlyBox;
+      groundMinY = Math.min(fullBox.min.y, refBox.min.y);
+    } else {
+      refBox = new THREE.Box3().setFromObject(inner);
+      groundMinY = refBox.min.y;
+    }
+
+    const size = refBox.getSize(new THREE.Vector3());
+    const center = refBox.getCenter(new THREE.Vector3());
     const longestHoriz = Math.max(size.x, size.z, 0.001);
     const scale = spec.lengthM / longestHoriz;
 
     inner.scale.setScalar(scale);
-    inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+    inner.position.set(-center.x * scale, -groundMinY * scale, -center.z * scale);
     pivot.add(inner);
 
     bindDecodedPbrToScene(
@@ -1065,12 +1323,12 @@ export class ModelLibrary {
       decodedImages,
       this.cache.maxAnisotropy,
       this.cache.envMap,
-      1.05,
+      0.45,
       this.cache.ownedGeometries,
       this.cache.ownedMaterials,
       this.cache.ownedTextures,
       {
-        gradeSpec: spec,
+        gradeSpec: skipArmorGrade ? undefined : spec,
         fallbackSpec: spec,
         defaultRoughness: 0.86,
         defaultMetalness: 0.24,
@@ -1088,6 +1346,27 @@ export class ModelLibrary {
     const tpl = this.cache.templatesByKey.get(spec.customKey);
     if (!tpl) {
       this.ensureLoaded(kind);
+      return null;
+    }
+    return tpl.clone(true);
+  }
+
+  /**
+   * Returns a cloned vehicle hierarchy with resolved articulated pivot references
+   * (`Hull`, `Turret`, `Barrel`, `Muzzle`, `Boom`, `Stick`, `Bucket`, `Wheel_*`, `Cargo_*`).
+   * Un-rigged custom GLBs return cleanly with `hasNativeRig: false`.
+   */
+  public getVehicleRig(kind: VehicleUnitKind): VehicleRigInstance | null {
+    const clone = this.getModel(kind);
+    if (!clone) return null;
+    return resolveVehicleRigFromClone(clone);
+  }
+
+  /** Returns a freshly cloned tactical prop kit GLB (`SANDBAG_WALL`, `BARBED_WIRE_COIL`, `SOLDIER_RIFLE_KIT`). */
+  public getPropKitModel(kind: PropKitModelKind): THREE.Object3D | null {
+    const tpl = this.cache.propKitTemplates.get(kind);
+    if (!tpl) {
+      this.ensurePropKitLoaded(kind);
       return null;
     }
     return tpl.clone(true);
@@ -1180,7 +1459,10 @@ export class PropModelLibrary {
     for (const m of this.ownedMaterials) {
       if (m instanceof THREE.MeshStandardMaterial) {
         m.envMap = tex;
-        m.envMapIntensity = 0.9;
+        m.envMapIntensity =
+          typeof m.userData.targetEnvMapIntensity === 'number'
+            ? m.userData.targetEnvMapIntensity
+            : 0.45;
         m.needsUpdate = true;
       }
     }
@@ -1245,7 +1527,7 @@ export class PropModelLibrary {
     rawScene: THREE.Group,
     spec: ModelSpec,
     stripped: StrippedGlbResult | null,
-    decodedImages: Map<number, HTMLImageElement>
+    decodedImages: Map<number, DecodedImage>
   ): THREE.Group {
     const pivot = new THREE.Group();
     const inner = new THREE.Group();
@@ -1263,13 +1545,14 @@ export class PropModelLibrary {
     inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
     pivot.add(inner);
 
+    const isWreckedCar = spec.customKey === 'wrecked_car';
     bindDecodedPbrToScene(
       rawScene,
       stripped,
       decodedImages,
       this.maxAnisotropy,
       this.envMap,
-      0.9,
+      isWreckedCar ? 0.35 : 0.45,
       this.ownedGeometries,
       this.ownedMaterials,
       this.ownedTextures,
@@ -1278,6 +1561,7 @@ export class PropModelLibrary {
         fallbackSpec: spec,
         defaultRoughness: 0.88,
         defaultMetalness: 0.22,
+        colorScale: isWreckedCar ? 0.52 : 0.8,
       }
     );
 
@@ -1292,6 +1576,10 @@ export class PropModelLibrary {
       return null;
     }
     return tpl.clone(true);
+  }
+
+  public getPropModel(kind: PropModelKind): THREE.Group | null {
+    return this.getModel(kind);
   }
 
   public getLoadedCount(): number {
@@ -1564,7 +1852,10 @@ export class SoldierModelLibrary {
     for (const m of this.ownedMaterials) {
       if (m instanceof THREE.MeshStandardMaterial) {
         m.envMap = tex;
-        m.envMapIntensity = 0.9;
+        m.envMapIntensity =
+          typeof m.userData.targetEnvMapIntensity === 'number'
+            ? m.userData.targetEnvMapIntensity
+            : 0.35;
         m.needsUpdate = true;
       }
     }
@@ -1643,14 +1934,15 @@ export class SoldierModelLibrary {
         decodedImages,
         this.maxAnisotropy,
         this.envMap,
-        0.9,
+        0.35,
         this.ownedGeometries,
         this.ownedMaterials,
         this.ownedTextures,
         {
-          defaultRoughness: 0.82,
-          defaultMetalness: 0.12,
+          defaultRoughness: 0.86,
+          defaultMetalness: 0.08,
           disableFrustumCulled: true,
+          colorScale: faction === 'WEST' ? 0.66 : 0.62,
         }
       );
 
@@ -1705,3 +1997,30 @@ export class SoldierModelLibrary {
     this.assets.clear();
   }
 }
+
+/**
+ * Convenience accessor returning a freshly cloned rigged vehicle hierarchy from the active
+ * shared `ModelLibrary` cache, or `null` if no library is initialized or the GLB is still loading.
+ */
+export function getVehicleRig(kind: VehicleUnitKind): VehicleRigInstance | null {
+  const cache = sharedVehicleCache;
+  if (!cache) return null;
+  const spec = MODEL_SPECS[kind];
+  if (!spec) return null;
+  const tpl = cache.templatesByKey.get(spec.customKey);
+  if (!tpl) return null;
+  return resolveVehicleRigFromClone(tpl.clone(true));
+}
+
+/**
+ * Convenience accessor returning a freshly cloned tactical prop kit GLB from the active
+ * shared `ModelLibrary` cache, or `null` if no library is initialized or the GLB is still loading.
+ */
+export function getPropKitModel(kind: PropKitModelKind): THREE.Object3D | null {
+  const cache = sharedVehicleCache;
+  if (!cache) return null;
+  const tpl = cache.propKitTemplates.get(kind);
+  if (!tpl) return null;
+  return tpl.clone(true);
+}
+

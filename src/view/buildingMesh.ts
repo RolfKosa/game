@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { BuildingLandmarkKind, BuildingWindowSlot, WorldBuildingState } from '../sim/types';
 import { BUILDING_FLOOR_HEIGHT, BUILDING_PARAPET_HEIGHT } from '../sim/world/buildings';
 import type { QualityPreset } from './api';
+import { disposeObject3D } from './dispose';
 import {
   createBuildingWallTextures,
   createCobblestoneTextures,
@@ -139,25 +140,25 @@ interface LandmarkPalette {
 function getLandmarkPalette(kind: BuildingLandmarkKind): LandmarkPalette {
   switch (kind) {
     case 'CHURCH':
-      return { wallKind: 'plaster', wallHex: 0xc8c1b0, trimHex: 0x7b766c, roofHex: 0x46515a, shutterHex: null, tileM: 3.4 };
+      return { wallKind: 'plaster', wallHex: 0xd8d1c2, trimHex: 0x8d877c, roofHex: 0x4f5a64, shutterHex: null, tileM: 4.0 };
     case 'TOWNHALL':
-      return { wallKind: 'plaster', wallHex: 0xc9b58e, trimHex: 0x827968, roofHex: 0x525a62, shutterHex: 0x475a45, tileM: 3.4 };
+      return { wallKind: 'plaster', wallHex: 0xd6c4a2, trimHex: 0x908776, roofHex: 0x5c646c, shutterHex: 0x475a45, tileM: 4.0 };
     case 'INN':
-      return { wallKind: 'plaster', wallHex: 0xd0c6b0, trimHex: 0x54402f, roofHex: 0x8f503c, shutterHex: 0x4d6247, tileM: 3.4 };
+      return { wallKind: 'plaster', wallHex: 0xdcd3bf, trimHex: 0x5a4533, roofHex: 0x9c5a44, shutterHex: 0x4d6247, tileM: 4.0 };
     case 'BAKERY':
-      return { wallKind: 'brick', upperKind: 'plaster', wallHex: 0xc6a994, trimHex: 0x6f675d, roofHex: 0x864c3b, shutterHex: 0x6b4738, tileM: 2.0 };
+      return { wallKind: 'brick', upperKind: 'plaster', wallHex: 0xd4b9a6, trimHex: 0x7b7369, roofHex: 0x945745, shutterHex: 0x6b4738, tileM: 2.5 };
     case 'FARMHOUSE':
-      return { wallKind: 'plaster', wallHex: 0xc7bfb0, trimHex: 0x706c62, roofHex: 0x894e3d, shutterHex: 0x3f5841, tileM: 3.4 };
+      return { wallKind: 'plaster', wallHex: 0xd5cdbe, trimHex: 0x7e7a70, roofHex: 0x965a47, shutterHex: 0x3f5841, tileM: 4.0 };
     case 'BARN':
-      return { wallKind: 'brick', upperKind: 'timber', wallHex: 0xb6a08d, trimHex: 0x594533, roofHex: 0x6a473a, shutterHex: null, tileM: 2.0 };
+      return { wallKind: 'brick', upperKind: 'timber', wallHex: 0xcab5a2, trimHex: 0x614c39, roofHex: 0x785244, shutterHex: null, tileM: 2.5 };
     case 'FORESTER':
-      return { wallKind: 'plaster', upperKind: 'timber', wallHex: 0xb9b09c, trimHex: 0x4f3e2e, roofHex: 0x4b535a, shutterHex: 0x3e523a, tileM: 3.2 };
+      return { wallKind: 'plaster', upperKind: 'timber', wallHex: 0xc8c0ad, trimHex: 0x584635, roofHex: 0x545d64, shutterHex: 0x3e523a, tileM: 4.0 };
     case 'WATCHTOWER':
-      return { wallKind: 'brick', wallHex: 0x9b9288, trimHex: 0x65625b, roofHex: 0x4d5359, shutterHex: null, tileM: 2.1 };
+      return { wallKind: 'brick', wallHex: 0xb2a89d, trimHex: 0x736f67, roofHex: 0x555c62, shutterHex: null, tileM: 2.5 };
     case 'MILL':
-      return { wallKind: 'brick', upperKind: 'timber', wallHex: 0xb69c8a, trimHex: 0x604f3d, roofHex: 0x7a4a3a, shutterHex: 0x5c4635, tileM: 2.1 };
+      return { wallKind: 'brick', upperKind: 'timber', wallHex: 0xc8b09e, trimHex: 0x685745, roofHex: 0x865646, shutterHex: 0x5c4635, tileM: 2.5 };
     case 'GRANARY':
-      return { wallKind: 'brick', wallHex: 0xc09684, trimHex: 0x625a52, roofHex: 0x494f56, shutterHex: null, tileM: 1.9 };
+      return { wallKind: 'brick', wallHex: 0xcfa795, trimHex: 0x70675f, roofHex: 0x525860, shutterHex: null, tileM: 2.5 };
   }
 }
 
@@ -484,9 +485,15 @@ function buildPitchedDormerRoof(
   const slopeAng = Math.atan2(pitchH, halfSpan + overhang);
   const roofLen = run + overhang * 2;
 
-  // Timber eaves soffit & exposed rafter tails along both eaves
-  const eaves = new THREE.Mesh(new THREE.BoxGeometry(w + overhang * 1.85, 0.18, d + overhang * 1.85), trimMat);
-  eaves.position.y = roofY + 0.06;
+  // Beveled stone eaves cornice molding + timber soffit & exposed rafter tails along both eaves
+  const corniceMold = new THREE.Mesh(makeWallBoxGeo(w + 0.56, 0.22, d + 0.56, 4.0), trimMat);
+  corniceMold.position.y = roofY - 0.08;
+  corniceMold.castShadow = true;
+  corniceMold.receiveShadow = true;
+  rg.add(corniceMold);
+
+  const eaves = new THREE.Mesh(new THREE.BoxGeometry(w + overhang * 1.92, 0.16, d + overhang * 1.92), trimMat);
+  eaves.position.y = roofY + 0.07;
   eaves.castShadow = true;
   eaves.receiveShadow = true;
   rg.add(eaves);
@@ -843,6 +850,7 @@ export class BuildingMeshManager {
   private readonly contactShadowMat: THREE.MeshBasicMaterial;
 
   private readonly sharedMats: Set<THREE.Material>;
+  private readonly sharedAssets = new Set<unknown>();
 
   constructor() {
     this.group.name = 'world-buildings-root';
@@ -860,18 +868,25 @@ export class BuildingMeshManager {
       map: this.wallTex.plasterMap,
       normalMap: this.wallTex.plasterNormalMap,
       normalScale: new THREE.Vector2(0.85, 0.85),
+      aoMap: this.wallTex.plasterAoMap,
+      aoMapIntensity: 0.85,
       roughnessMap: this.wallTex.plasterRoughnessMap,
-      color: 0x8e887d,
+      metalnessMap: this.wallTex.plasterMetalnessMap,
+      color: 0x9b958a,
       roughness: 1.0,
-      metalness: 0.02,
+      metalness: 1.0,
     });
     this.doorMat = new THREE.MeshStandardMaterial({
       map: this.wallTex.timberMap,
       normalMap: this.wallTex.timberNormalMap,
-      normalScale: new THREE.Vector2(0.9, 0.9),
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      aoMap: this.wallTex.timberAoMap,
+      aoMapIntensity: 0.9,
       roughnessMap: this.wallTex.timberRoughnessMap,
-      color: 0x84694f,
+      metalnessMap: this.wallTex.timberMetalnessMap,
+      color: 0x9a7d60,
       roughness: 1.0,
+      metalness: 1.0,
     });
     this.sashMat = new THREE.MeshStandardMaterial({
       map: this.woodSandTex.woodMap,
@@ -881,18 +896,26 @@ export class BuildingMeshManager {
     this.slabMat = new THREE.MeshStandardMaterial({
       map: this.concreteTex.map,
       normalMap: this.concreteTex.normalMap,
-      normalScale: new THREE.Vector2(0.8, 0.8),
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      aoMap: this.concreteTex.aoMap,
+      aoMapIntensity: 0.85,
       roughnessMap: this.concreteTex.roughnessMap,
-      color: 0x868178,
+      metalnessMap: this.concreteTex.metalnessMap,
+      color: 0x928d84,
       roughness: 1.0,
+      metalness: 1.0,
     });
     this.concreteDeckMat = new THREE.MeshStandardMaterial({
       map: this.concreteTex.map,
       normalMap: this.concreteTex.normalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      aoMap: this.concreteTex.aoMap,
+      aoMapIntensity: 0.85,
       roughnessMap: this.concreteTex.roughnessMap,
-      color: 0x7b7870,
+      metalnessMap: this.concreteTex.metalnessMap,
+      color: 0x86827a,
       roughness: 1.0,
+      metalness: 1.0,
     });
     this.floorInnerMat = new THREE.MeshStandardMaterial({
       map: this.woodSandTex.woodMap,
@@ -903,8 +926,12 @@ export class BuildingMeshManager {
       map: this.wallTex.plasterMap,
       normalMap: this.wallTex.plasterNormalMap,
       normalScale: new THREE.Vector2(0.55, 0.55),
-      color: 0xb2aa98,
-      roughness: 0.94,
+      aoMap: this.wallTex.plasterAoMap,
+      aoMapIntensity: 0.75,
+      roughnessMap: this.wallTex.plasterRoughnessMap,
+      color: 0xbcb4a2,
+      roughness: 1.0,
+      metalness: 0.0,
     });
     this.interiorDarkMat = new THREE.MeshStandardMaterial({
       color: 0x16181a,
@@ -923,27 +950,39 @@ export class BuildingMeshManager {
       roughness: 0.96,
     });
     this.rubbleMat = new THREE.MeshStandardMaterial({
-      map: this.wallTex.plasterMap,
-      normalMap: this.wallTex.plasterNormalMap,
+      map: this.concreteTex.map,
+      normalMap: this.concreteTex.normalMap,
       normalScale: new THREE.Vector2(1.25, 1.25),
-      color: 0x6a6359,
-      roughness: 0.96,
+      aoMap: this.concreteTex.aoMap,
+      aoMapIntensity: 0.9,
+      roughnessMap: this.concreteTex.roughnessMap,
+      color: 0x787166,
+      roughness: 1.0,
+      metalness: 0.02,
     });
     this.brickRubbleMat = new THREE.MeshStandardMaterial({
       map: this.wallTex.brickMap,
       normalMap: this.wallTex.brickNormalMap,
       normalScale: new THREE.Vector2(1.4, 1.4),
+      aoMap: this.wallTex.brickAoMap,
+      aoMapIntensity: 0.9,
       roughnessMap: this.wallTex.brickRoughnessMap,
-      color: 0xa88172,
+      metalnessMap: this.wallTex.brickMetalnessMap,
+      color: 0xb89080,
       roughness: 1.0,
+      metalness: 1.0,
     });
     this.chimneyMat = new THREE.MeshStandardMaterial({
       map: this.wallTex.brickMap,
       normalMap: this.wallTex.brickNormalMap,
       normalScale: new THREE.Vector2(1.3, 1.3),
+      aoMap: this.wallTex.brickAoMap,
+      aoMapIntensity: 0.85,
       roughnessMap: this.wallTex.brickRoughnessMap,
-      color: 0xb08272,
+      metalnessMap: this.wallTex.brickMetalnessMap,
+      color: 0xc29382,
       roughness: 1.0,
+      metalness: 1.0,
     });
     this.capMat = new THREE.MeshStandardMaterial({
       color: 0x35312e,
@@ -982,10 +1021,13 @@ export class BuildingMeshManager {
       map: this.cobbleTex.map,
       normalMap: this.cobbleTex.normalMap,
       normalScale: new THREE.Vector2(1.35, 1.35),
+      aoMap: this.cobbleTex.aoMap,
+      aoMapIntensity: 0.9,
       roughnessMap: this.cobbleTex.roughnessMap,
-      color: 0xb8b2a6,
+      metalnessMap: this.cobbleTex.metalnessMap,
+      color: 0xc2bcb0,
       roughness: 1.0,
-      metalness: 0.04,
+      metalness: 1.0,
     });
     this.contactShadowMat = new THREE.MeshBasicMaterial({
       map: this.contactShadowTex,
@@ -1022,6 +1064,9 @@ export class BuildingMeshManager {
       this.cobbleMat,
       this.contactShadowMat,
     ]);
+    for (const m of this.sharedMats) {
+      this.sharedAssets.add(m);
+    }
   }
 
   public setEnvMap(tex: THREE.Texture | null): void {
@@ -1069,10 +1114,13 @@ export class BuildingMeshManager {
         map: this.wallTex.brickMap,
         normalMap: this.wallTex.brickNormalMap,
         normalScale: new THREE.Vector2(1.35, 1.35),
+        aoMap: this.wallTex.brickAoMap,
+        aoMapIntensity: 0.9,
         roughnessMap: this.wallTex.brickRoughnessMap,
+        metalnessMap: this.wallTex.brickMetalnessMap,
         color: tintHex,
         roughness: 1.0,
-        metalness: 0.02,
+        metalness: 1.0,
       });
     }
     if (kind === 'timber') {
@@ -1080,20 +1128,26 @@ export class BuildingMeshManager {
         map: this.wallTex.timberMap,
         normalMap: this.wallTex.timberNormalMap,
         normalScale: new THREE.Vector2(1.2, 1.2),
+        aoMap: this.wallTex.timberAoMap,
+        aoMapIntensity: 0.9,
         roughnessMap: this.wallTex.timberRoughnessMap,
+        metalnessMap: this.wallTex.timberMetalnessMap,
         color: tintHex,
         roughness: 1.0,
-        metalness: 0.02,
+        metalness: 1.0,
       });
     }
     return new THREE.MeshStandardMaterial({
       map: this.wallTex.plasterMap,
       normalMap: this.wallTex.plasterNormalMap,
-      normalScale: new THREE.Vector2(0.9, 0.9),
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      aoMap: this.wallTex.plasterAoMap,
+      aoMapIntensity: 0.85,
       roughnessMap: this.wallTex.plasterRoughnessMap,
+      metalnessMap: this.wallTex.plasterMetalnessMap,
       color: tintHex,
       roughness: 1.0,
-      metalness: 0.02,
+      metalness: 1.0,
     });
   }
 
@@ -1457,18 +1511,25 @@ export class BuildingMeshManager {
     const trimMat = new THREE.MeshStandardMaterial({
       map: this.wallTex.plasterMap,
       normalMap: this.wallTex.plasterNormalMap,
-      normalScale: new THREE.Vector2(0.75, 0.75),
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      aoMap: this.wallTex.plasterAoMap,
+      aoMapIntensity: 0.85,
+      roughnessMap: this.wallTex.plasterRoughnessMap,
       color: pal.trimHex,
-      roughness: 0.92,
+      roughness: 1.0,
+      metalness: 0.0,
     });
     const roofMat = new THREE.MeshStandardMaterial({
       map: this.roofTex.map,
       normalMap: this.roofTex.normalMap,
-      normalScale: new THREE.Vector2(1.4, 1.4),
+      normalScale: new THREE.Vector2(1.45, 1.45),
+      aoMap: this.roofTex.aoMap,
+      aoMapIntensity: 0.9,
       roughnessMap: this.roofTex.roughnessMap,
+      metalnessMap: this.roofTex.metalnessMap,
       color: pal.roofHex,
       roughness: 1.0,
-      metalness: 0.04,
+      metalness: 1.0,
       side: THREE.DoubleSide,
     });
     const shutterMat = pal.shutterHex
@@ -1479,7 +1540,8 @@ export class BuildingMeshManager {
         })
       : null;
 
-    const facColor = b.fortifyFaction === 'WEST' ? 0x3b8eea : b.fortifyFaction === 'EAST' ? 0xd93e3e : 0x0;
+    // Muted matte tactical pennant colors (replaces neon MeshBasicMaterial Tron bands!)
+    const facColor = b.fortifyFaction === 'WEST' ? 0x355f8c : b.fortifyFaction === 'EAST' ? 0x8d3b32 : 0x0;
 
     const exteriorGroup = new THREE.Group();
     exteriorGroup.name = 'exterior-group';
@@ -1504,10 +1566,10 @@ export class BuildingMeshManager {
     aoMesh.userData.noAO = true;
     group.add(aoMesh);
 
-    // Cobblestone sidewalk apron + granite curb framing every village building footprint
+    // Cobblestone sidewalk apron + granite curb framing every village building footprint (2.4m real scale)
     const walkW = w + 3.0;
     const walkD = d + 3.0;
-    const sidewalk = new THREE.Mesh(makeWallBoxGeo(walkW, 0.14, walkD, 2.2), this.cobbleMat);
+    const sidewalk = new THREE.Mesh(makeWallBoxGeo(walkW, 0.14, walkD, 2.4), this.cobbleMat);
     sidewalk.position.y = 0.01;
     sidewalk.receiveShadow = true;
     sidewalk.castShadow = false;
@@ -1527,12 +1589,18 @@ export class BuildingMeshManager {
       group.add(curb);
     }
 
-    // Ground stone foundation plinth
-    const plinth = new THREE.Mesh(makeWallBoxGeo(w + 0.44, 0.36, d + 0.44, 2.8), this.stoneMat);
+    // Ground stone foundation plinth + projecting chamfered water-table cap
+    const plinth = new THREE.Mesh(makeWallBoxGeo(w + 0.44, 0.36, d + 0.44, 3.2), this.stoneMat);
     plinth.position.y = 0.18;
     plinth.receiveShadow = true;
     plinth.castShadow = true;
     group.add(plinth);
+
+    const plinthCap = new THREE.Mesh(makeWallBoxGeo(w + 0.54, 0.1, d + 0.54, 3.2), this.stoneMat);
+    plinthCap.position.y = 0.39;
+    plinthCap.receiveShadow = true;
+    plinthCap.castShadow = microShadows;
+    group.add(plinthCap);
 
     if (!b.collapsed) {
       // Enclosed full stories = 0 .. (b.floors - 2). Top floor (b.floors - 1) is attic dormer or flat parapet!
@@ -1671,14 +1739,23 @@ export class BuildingMeshManager {
           fullWalls.add(belt);
         }
 
-        // Subtle fortification faction pennant band under eaves
+        // Subtle weathered matte tactical pennant beside front corner (NO unlit neon bands!)
         if (b.fortified && b.fortifyFaction && f === 0) {
-          const strip = new THREE.Mesh(
-            new THREE.BoxGeometry(w + 0.26, 0.18, d + 0.26),
-            new THREE.MeshBasicMaterial({ color: facColor })
-          );
-          strip.position.y = FLOOR_HEIGHT - 0.16;
-          fullWalls.add(strip);
+          const pennantBracket = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.56), this.gutterMat);
+          pennantBracket.position.set(w * 0.5 - 0.52, FLOOR_HEIGHT - 0.42, d * 0.5 + 0.28);
+          fullWalls.add(pennantBracket);
+          const pennantMat = new THREE.MeshStandardMaterial({
+            color: facColor,
+            roughness: 0.9,
+            metalness: 0.04,
+            side: THREE.DoubleSide,
+          });
+          const pennant = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.88, 0.44), pennantMat);
+          pennant.position.set(w * 0.5 - 0.52, FLOOR_HEIGHT - 0.88, d * 0.5 + 0.48);
+          pennant.rotation.z = 0.04;
+          pennant.castShadow = microShadows;
+          pennant.receiveShadow = true;
+          fullWalls.add(pennant);
         }
 
         exteriorGroup.add(fullWalls);
@@ -1788,7 +1865,7 @@ export class BuildingMeshManager {
         const ang = (i / 18) * Math.PI * 2 + b.id * 0.4;
         const dist = (0.14 + (i % 3) * 0.16) * Math.min(w, d);
         const chunk = new THREE.Mesh(
-          new THREE.BoxGeometry(1.0 + (i % 3) * 0.58, 0.42 + (i % 2) * 0.42, 0.8 + ((i + 1) % 3) * 0.48),
+          makeWallBoxGeo(1.0 + (i % 3) * 0.58, 0.42 + (i % 2) * 0.42, 0.8 + ((i + 1) % 3) * 0.48, 2.4),
           i % 3 === 0 ? this.brickRubbleMat : i % 5 === 0 ? this.doorMat : this.rubbleMat
         );
         chunk.position.set(Math.cos(ang) * dist, 0.76 + (i % 3) * 0.34, Math.sin(ang) * dist);
@@ -1796,6 +1873,25 @@ export class BuildingMeshManager {
         chunk.castShadow = true;
         chunk.receiveShadow = true;
         rubbleGroup.add(chunk);
+      }
+      // Tilted roof tile slabs & splintered charred rafters resting atop rubble mound
+      for (let t = 0; t < 4; t++) {
+        const ang = (t / 4) * Math.PI * 2 + b.id * 0.7 + 0.3;
+        const slab = new THREE.Mesh(makeWallBoxGeo(2.4 + (t % 2) * 0.8, 0.14, 1.8 + (t % 2) * 0.5, 2.5), roofMat);
+        slab.position.set(Math.cos(ang) * w * 0.22, 1.15 + (t % 2) * 0.28, Math.sin(ang) * d * 0.22);
+        slab.rotation.set(0.32 * (t % 2 === 0 ? 1 : -1), ang, 0.28);
+        slab.castShadow = microShadows;
+        slab.receiveShadow = true;
+        rubbleGroup.add(slab);
+      }
+      for (let k = 0; k < 6; k++) {
+        const ang = (k / 6) * Math.PI * 2 + b.id * 0.5;
+        const rafter = new THREE.Mesh(new THREE.BoxGeometry(2.8 + (k % 3) * 0.6, 0.14, 0.14), this.sashMat);
+        rafter.position.set(Math.cos(ang) * w * 0.18, 1.25 + (k % 3) * 0.22, Math.sin(ang) * d * 0.18);
+        rafter.rotation.set(0.24 * ((k % 2) * 2 - 1), ang + 0.4, -0.3 + (k % 3) * 0.18);
+        rafter.castShadow = microShadows;
+        rafter.receiveShadow = true;
+        rubbleGroup.add(rafter);
       }
       mergeStaticGroupByMaterial(rubbleGroup);
       group.add(rubbleGroup);
@@ -1847,17 +1943,7 @@ export class BuildingMeshManager {
   }
 
   private disposeGroup(g: THREE.Group): void {
-    const disposedMats = new Set<THREE.Material>();
-    g.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        const m = obj.material;
-        if (m instanceof THREE.Material && !this.sharedMats.has(m) && !disposedMats.has(m)) {
-          disposedMats.add(m);
-          m.dispose();
-        }
-      }
-    });
+    disposeObject3D(g, this.sharedAssets);
   }
 
   public dispose(): void {

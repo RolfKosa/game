@@ -31,7 +31,7 @@ import {
 } from './ui/menuAndModals';
 import { TacticalPinsController } from './ui/tacticalPins';
 import { TutorialController } from './ui/tutorial';
-import type { QualityPreset } from './view/api';
+import type { QualityPreset, RenderStats } from './view/api';
 import { parseQualityPreset, QUALITY_STORAGE_KEY } from './view/postProcessing';
 import { createWorldRenderer } from './view/scene';
 
@@ -141,7 +141,23 @@ function createInitialConfig(
   };
 }
 
-function bootstrap(): void {
+function showFatalInitBanner(canvas: HTMLCanvasElement, err: unknown): void {
+  const parent = canvas.parentElement ?? document.body;
+  const existing = document.getElementById('scarpline-init-error');
+  if (existing) existing.remove();
+  const banner = document.createElement('div');
+  banner.id = 'scarpline-init-error';
+  banner.setAttribute('role', 'alert');
+  banner.style.cssText =
+    'position:fixed;inset:24px auto auto 50%;transform:translateX(-50%);z-index:9999;max-width:560px;' +
+    'padding:14px 18px;border:1px solid rgba(255,140,80,0.6);border-radius:8px;' +
+    'background:rgba(16,18,22,0.92);color:#f3e8d8;font:13px/1.45 system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,0.5);';
+  const msg = err instanceof Error ? err.message : String(err);
+  banner.textContent = `Renderer initialization error: ${msg}`;
+  parent.appendChild(banner);
+}
+
+async function bootstrap(): Promise<void> {
   const canvas = getEl<HTMLCanvasElement>('game-canvas');
   const tacticalPinsLayer = getEl<HTMLDivElement>('tactical-pins-layer');
   const selBoxEl = getEl<HTMLDivElement>('selection-box');
@@ -187,6 +203,13 @@ function bootstrap(): void {
 
   const sim = createSimulation(createInitialConfig(menuMode, menuDifficulty, menuPersonality));
   const renderer = createWorldRenderer(canvas);
+  try {
+    await renderer.init();
+  } catch (err) {
+    console.error('[bootstrap] Failed to initialize WorldRenderer:', err);
+    showFatalInitBanner(canvas, err);
+    return;
+  }
   const tacticalPins = new TacticalPinsController(tacticalPinsLayer);
   const audio = createAudioEngine();
 
@@ -337,7 +360,7 @@ function bootstrap(): void {
   const isCoverLensActive = (): boolean => coverLensPinned || coverLensHeld;
 
   const refreshCoverOverlay = (force = false): void => {
-    const inFpv = sim.getSnapshot().activeFpvDroneId !== null;
+    const inFpv = sim.getActiveFpvDroneId() !== null;
     const active = isCoverLensActive() && activeModal === 'NONE' && !inFpv;
     if (!active) {
       if (lastCoverLensActive) {
@@ -1039,8 +1062,7 @@ function bootstrap(): void {
     (e: WheelEvent) => {
       e.preventDefault();
       if (activeModal !== 'NONE') return;
-      const snap = sim.getSnapshot();
-      if (snap.activeFpvDroneId !== null) return;
+      if (sim.getActiveFpvDroneId() !== null) return;
 
       if (e.ctrlKey || e.altKey) {
         // Trackpad Pinch-to-Zoom (ctrlKey=true on macOS Safari/Chrome) or Option+Wheel
@@ -1072,8 +1094,8 @@ function bootstrap(): void {
   canvas.addEventListener('pointerdown', (e: PointerEvent) => {
     audio.unlock();
     if (activeModal !== 'NONE') return;
+    if (sim.getActiveFpvDroneId() !== null) return;
     const snap = sim.getSnapshot();
-    if (snap.activeFpvDroneId !== null) return;
 
     // RMB or macOS Ctrl+Click
     if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
@@ -1375,8 +1397,7 @@ function bootstrap(): void {
 
     pressedKeys.add(code);
 
-    const snap = sim.getSnapshot();
-    const inFpv = snap.activeFpvDroneId !== null;
+    const inFpv = sim.getActiveFpvDroneId() !== null;
 
     if (code === 'Space') {
       e.preventDefault();
@@ -1472,8 +1493,7 @@ function bootstrap(): void {
       toastText = null;
     }
 
-    const preSnap = sim.getSnapshot();
-    const fpvId = preSnap.activeFpvDroneId;
+    const fpvId = sim.getActiveFpvDroneId();
 
     // Continuous camera / FPV keyboard controls
     if (activeModal === 'NONE') {
@@ -1520,6 +1540,8 @@ function bootstrap(): void {
     sim.step(dtSec);
 
     const snapshot = sim.getSnapshot();
+    const dirtyChunks = sim.consumeDirtyChunks();
+    const impactDecals = sim.drainImpactDecals();
     applySelectionToSnapshot(snapshot);
 
     // Sync FPV camera transition
@@ -1551,7 +1573,9 @@ function bootstrap(): void {
     }
 
     // Render 3D scene
-    renderer.update(snapshot, dtSec);
+    renderer.update(snapshot, dtSec, dirtyChunks, impactDecals);
+    const renderStats = renderer.getRenderStats();
+    const cameraYaw = renderer.getCameraYaw();
 
     // Audio propagation, radio chatter, ambience & FPV drone hum
     const camTarget = renderer.getCameraTarget();
@@ -1601,12 +1625,17 @@ function bootstrap(): void {
       getHeightAt: (x, z) => sim.getWorldHeightAt(x, z),
     });
 
-    // Update Tactical HUD
+    // Update Tactical HUD & live telemetry drawer
+    (
+      hud as unknown as {
+        setTelemetry?: (stats: RenderStats, yaw: number, terrainDirty?: boolean) => void;
+      }
+    ).setTelemetry?.(renderStats, cameraYaw, dirtyChunks.length > 0);
     hud.update(snapshot, {
       visible: hudVisible,
       lang,
       muted: audio.isMuted(),
-      fps: smoothedFps,
+      fps: renderStats.fps > 0 ? renderStats.fps : smoothedFps,
       coverLensActive: isCoverLensActive(),
       floorViewActive,
       paletteTab,
@@ -1700,12 +1729,7 @@ function bootstrap(): void {
       const r = renderer as unknown as { getTexturedPropModelsCount?: () => number };
       return typeof r.getTexturedPropModelsCount === 'function' ? r.getTexturedPropModelsCount() : 0;
     },
-    getRenderStats: () => {
-      const r = renderer as unknown as {
-        getDebugStats?: () => { webglActive: boolean; drawCalls: number; triangles: number; fpvActive: boolean };
-      };
-      return typeof r.getDebugStats === 'function' ? r.getDebugStats() : null;
-    },
+    getRenderStats: () => renderer.getDebugStats(),
     getAudioLoadedCount: () => {
       const a = audio as unknown as { getLoadedBufferCount?: () => number };
       return typeof a.getLoadedBufferCount === 'function' ? a.getLoadedBufferCount() : 0;
@@ -1811,4 +1835,10 @@ function bootstrap(): void {
   rafId = requestAnimationFrame(frame);
 }
 
-bootstrap();
+void bootstrap().catch((err) => {
+  console.error('[bootstrap] Unhandled startup error:', err);
+  const canvas = document.getElementById('game-canvas');
+  if (canvas instanceof HTMLCanvasElement) {
+    showFatalInitBanner(canvas, err);
+  }
+});

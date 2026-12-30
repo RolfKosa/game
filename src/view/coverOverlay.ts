@@ -1,7 +1,24 @@
 import * as THREE from 'three';
+import { MeshBasicNodeMaterial } from 'three/webgpu';
+import {
+  abs,
+  clamp,
+  float,
+  fract,
+  max,
+  mix,
+  positionLocal,
+  positionWorld,
+  sin,
+  smoothstep,
+  uniform,
+  uv,
+  vec2,
+} from 'three/tsl';
 import { BUILDING_SPECS, FORTIFICATION_SPECS } from '../sim/constants';
 import type { CoverLensData, RenderSnapshot, TrenchShape, TrenchType, Vec2 } from '../sim/types';
 import type { OrderPingKind, PlacementGhost, TutorialBeacon } from './api';
+import { disposeObject3D } from './dispose';
 
 const MAX_ORDER_LINE_SEGS = 2048;
 const MAX_ORDER_RINGS = 64;
@@ -73,28 +90,17 @@ export class CoverOverlay {
 
   private readonly trenchPreviewGroup = new THREE.Group();
   private readonly trenchLineMat = new THREE.LineBasicMaterial({ color: 0xf4c542 });
-  private readonly trenchRibbonMat = new THREE.MeshBasicMaterial({
-    color: 0xf0be3a,
-    transparent: true,
-    opacity: 0.42,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
+  private readonly trenchRibbonMat: MeshBasicNodeMaterial;
+  private readonly trenchColorUniform = uniform(new THREE.Color(0xf0be3a));
 
   private readonly ghostGroup = new THREE.Group();
-  private readonly ghostBodyMat = new THREE.MeshBasicMaterial({
-    color: 0x39e58c,
-    transparent: true,
-    opacity: 0.38,
-    depthWrite: false,
-  });
-  private readonly ghostRingMat = new THREE.MeshBasicMaterial({
-    color: 0x39e58c,
-    transparent: true,
-    opacity: 0.72,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
+  private readonly ghostColorUniform = uniform(new THREE.Color(0x39e58c));
+  private readonly ghostTimeUniform = uniform(0);
+  private readonly ghostHeightUniform = uniform(3.2);
+  private readonly ghostBodyMat: MeshBasicNodeMaterial;
+  private readonly ghostEdgeMat: THREE.LineBasicMaterial;
+  private readonly ghostRingMat: MeshBasicNodeMaterial;
+  private readonly ghostPadMat: MeshBasicNodeMaterial;
   private ghostKey = '';
 
   // Live animated 3D order lines & waypoint rings
@@ -110,14 +116,14 @@ export class CoverOverlay {
   private readonly pingInnerInst: THREE.InstancedMesh;
   private readonly pingCrossInst: THREE.InstancedMesh;
 
-  // Artillery strike warning zones (outer pulsing ring, translucent fill disc, shrinking countdown ring, center crosshair)
+  // Artillery strike warning zones
   private readonly strikeOuterInst: THREE.InstancedMesh;
   private readonly strikeFillInst: THREE.InstancedMesh;
   private readonly strikeCountdownInst: THREE.InstancedMesh;
   private readonly strikeCrossInst: THREE.InstancedMesh;
   private readonly strikeMaxEta = new Map<number, number>();
 
-  // Tutorial beacon (pulsing gold ground ring + vertical light beam + chevron)
+  // Tutorial beacon
   private readonly beaconGroup = new THREE.Group();
   private readonly beaconBeamTex: THREE.CanvasTexture;
   private readonly beaconRingOuter: THREE.Mesh;
@@ -128,6 +134,7 @@ export class CoverOverlay {
 
   private readonly dummy = new THREE.Object3D();
   private readonly tempColor = new THREE.Color();
+  private readonly sharedAssets = new Set<unknown>();
   private animTime = 0;
 
   constructor(private readonly getHeightAt: (x: number, z: number) => number) {
@@ -138,10 +145,98 @@ export class CoverOverlay {
     this.beaconGroup.userData.noAO = true;
     this.group.add(this.trenchPreviewGroup, this.ghostGroup);
 
+    // Tactical TSL trench preview ribbon (subtle animated chevron pulse, WebGPU-safe)
+    this.trenchRibbonMat = new MeshBasicNodeMaterial({
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const trenchEdgeFade = smoothstep(0.0, 0.16, uv().x).mul(smoothstep(1.0, 0.84, uv().x));
+    const trenchBand = smoothstep(0.18, 0.3, abs(fract(positionWorld.x.add(positionWorld.z).mul(0.32).sub(this.ghostTimeUniform.mul(0.75))).sub(0.5)));
+    this.trenchRibbonMat.colorNode = this.trenchColorUniform.mul(mix(float(0.88), float(1.18), trenchBand));
+    this.trenchRibbonMat.opacityNode = trenchEdgeFade.mul(mix(float(0.28), float(0.46), trenchBand));
+    this.trenchRibbonMat.fog = false;
+
+    // Sleek translucent tactical placement ghost materials (WebGPU TSL, replaces harsh solid green boxes!)
+    this.ghostBodyMat = new MeshBasicNodeMaterial({
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const hNorm = clamp(positionLocal.y.div(max(0.5, this.ghostHeightUniform)), 0.0, 1.0);
+    const vFade = float(1.0).sub(smoothstep(0.05, 1.0, hNorm));
+    const gx = abs(fract(positionWorld.x.mul(1.0)).sub(0.5));
+    const gz = abs(fract(positionWorld.z.mul(1.0)).sub(0.5));
+    const gy = abs(fract(positionWorld.y.mul(1.25).sub(this.ghostTimeUniform.mul(0.45))).sub(0.5));
+    const gridLine = max(
+      smoothstep(0.44, 0.49, max(gx, gz)),
+      smoothstep(0.44, 0.49, gy).mul(0.65)
+    );
+    const rimGlow = smoothstep(0.88, 0.99, hNorm).mul(0.16).add(smoothstep(0.12, 0.0, hNorm).mul(0.42));
+    this.ghostBodyMat.colorNode = this.ghostColorUniform.mul(mix(float(0.95), float(1.32), gridLine));
+    this.ghostBodyMat.opacityNode = clamp(
+      vFade.mul(0.18).add(gridLine.mul(0.24)).add(rimGlow),
+      0.0,
+      0.46
+    );
+    this.ghostBodyMat.fog = false;
+
+    this.ghostEdgeMat = new THREE.LineBasicMaterial({
+      color: 0x39e58c,
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+    });
+
+    // Ground tactical footprint grid pad
+    this.ghostPadMat = new MeshBasicNodeMaterial({
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
+    });
+    const padDist = uv().sub(vec2(0.5, 0.5)).length().mul(2.0);
+    const padGrid = max(
+      smoothstep(0.42, 0.49, abs(fract(positionWorld.x.mul(0.9)).sub(0.5))),
+      smoothstep(0.42, 0.49, abs(fract(positionWorld.z.mul(0.9)).sub(0.5)))
+    );
+    const padMask = smoothstep(1.0, 0.88, padDist);
+    this.ghostPadMat.colorNode = this.ghostColorUniform.mul(mix(float(0.9), float(1.2), padGrid));
+    this.ghostPadMat.opacityNode = padMask.mul(mix(float(0.08), float(0.26), padGrid));
+    this.ghostPadMat.fog = false;
+
+    // Animated segmented tactical perimeter ring
+    this.ghostRingMat = new MeshBasicNodeMaterial({
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
+    });
+    const ringAngle = uv().x.mul(Math.PI * 16.0).add(this.ghostTimeUniform.mul(2.4));
+    const ringDash = smoothstep(-0.25, 0.1, sin(ringAngle));
+    const ringEdge = smoothstep(0.0, 0.18, uv().y).mul(smoothstep(1.0, 0.82, uv().y));
+    this.ghostRingMat.colorNode = this.ghostColorUniform.mul(1.18);
+    this.ghostRingMat.opacityNode = mix(float(0.28), float(0.88), ringDash).mul(mix(float(0.55), float(1.0), ringEdge));
+    this.ghostRingMat.fog = false;
+
+    this.sharedAssets.add(this.trenchLineMat);
+    this.sharedAssets.add(this.trenchRibbonMat);
+    this.sharedAssets.add(this.ghostBodyMat);
+    this.sharedAssets.add(this.ghostEdgeMat);
+    this.sharedAssets.add(this.ghostPadMat);
+    this.sharedAssets.add(this.ghostRingMat);
+
     // Order lines (vertex-colored dashed animated segments)
     this.orderLineGeo = new THREE.BufferGeometry();
     this.orderLineGeo.setAttribute('position', new THREE.BufferAttribute(this.orderLinePos, 3));
     this.orderLineGeo.setAttribute('color', new THREE.BufferAttribute(this.orderLineCol, 3));
+    const orderLineNormals = new Float32Array(MAX_ORDER_LINE_SEGS * 6);
+    for (let i = 1; i < orderLineNormals.length; i += 3) orderLineNormals[i] = 1;
+    this.orderLineGeo.setAttribute('normal', new THREE.BufferAttribute(orderLineNormals, 3));
     this.orderLineGeo.setDrawRange(0, 0);
     this.orderLines = new THREE.LineSegments(
       this.orderLineGeo,
@@ -162,7 +257,7 @@ export class CoverOverlay {
     wpGeo.rotateX(-Math.PI / 2);
     this.orderRingInst = new THREE.InstancedMesh(
       wpGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffffff,
         transparent: true,
         opacity: 0.85,
@@ -177,12 +272,12 @@ export class CoverOverlay {
     this.orderRingInst.frustumCulled = false;
     this.group.add(this.orderRingInst);
 
-    // Expanding order ping rings (outer & inner concentric ripples)
+    // Expanding order ping rings
     const pOuterGeo = new THREE.RingGeometry(0.76, 1.0, 28);
     pOuterGeo.rotateX(-Math.PI / 2);
     this.pingOuterInst = new THREE.InstancedMesh(
       pOuterGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffffff,
         transparent: true,
         opacity: 0.9,
@@ -200,7 +295,7 @@ export class CoverOverlay {
     pInnerGeo.rotateX(-Math.PI / 2);
     this.pingInnerInst = new THREE.InstancedMesh(
       pInnerGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffffff,
         transparent: true,
         opacity: 0.72,
@@ -219,7 +314,7 @@ export class CoverOverlay {
     crossBarGeo.rotateX(-Math.PI / 2);
     this.pingCrossInst = new THREE.InstancedMesh(
       crossBarGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffffff,
         transparent: true,
         opacity: 0.95,
@@ -234,12 +329,12 @@ export class CoverOverlay {
     this.pingCrossInst.frustumCulled = false;
     this.group.add(this.pingOuterInst, this.pingInnerInst, this.pingCrossInst);
 
-    // Artillery strike warning zones (STRICTLY unshadowed!)
+    // Artillery strike warning zones
     const sOuterGeo = new THREE.RingGeometry(0.92, 1.0, 48);
     sOuterGeo.rotateX(-Math.PI / 2);
     this.strikeOuterInst = new THREE.InstancedMesh(
       sOuterGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: COLOR_ARTILLERY,
         transparent: true,
         opacity: 0.92,
@@ -257,7 +352,7 @@ export class CoverOverlay {
     sFillGeo.rotateX(-Math.PI / 2);
     this.strikeFillInst = new THREE.InstancedMesh(
       sFillGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xff5e1a,
         transparent: true,
         opacity: 0.16,
@@ -275,7 +370,7 @@ export class CoverOverlay {
     sCountGeo.rotateX(-Math.PI / 2);
     this.strikeCountdownInst = new THREE.InstancedMesh(
       sCountGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffd25a,
         transparent: true,
         opacity: 0.88,
@@ -293,7 +388,7 @@ export class CoverOverlay {
     sCrossGeo.rotateX(-Math.PI / 2);
     this.strikeCrossInst = new THREE.InstancedMesh(
       sCrossGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffb347,
         transparent: true,
         opacity: 0.86,
@@ -314,7 +409,7 @@ export class CoverOverlay {
     outerGeo.rotateX(-Math.PI / 2);
     this.beaconRingOuter = new THREE.Mesh(
       outerGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: COLOR_BEACON,
         transparent: true,
         opacity: 0.9,
@@ -329,7 +424,7 @@ export class CoverOverlay {
     innerGeo.rotateX(-Math.PI / 2);
     this.beaconRingInner = new THREE.Mesh(
       innerGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffe48a,
         transparent: true,
         opacity: 0.72,
@@ -345,7 +440,7 @@ export class CoverOverlay {
     beamGeo.translate(0, 8, 0);
     this.beaconBeam = new THREE.Mesh(
       beamGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         map: this.beaconBeamTex,
         color: COLOR_BEACON,
         transparent: true,
@@ -359,10 +454,10 @@ export class CoverOverlay {
     this.beaconBeam.renderOrder = 8;
 
     const chevGeo = new THREE.ConeGeometry(0.85, 1.9, 4);
-    chevGeo.rotateX(Math.PI); // point straight down
+    chevGeo.rotateX(Math.PI);
     this.beaconChevron = new THREE.Mesh(
       chevGeo,
-      new THREE.MeshBasicMaterial({
+      new MeshBasicNodeMaterial({
         color: 0xffe37d,
         transparent: true,
         opacity: 0.92,
@@ -400,6 +495,7 @@ export class CoverOverlay {
 
   public update(snapshot: RenderSnapshot, dtSec: number): void {
     this.animTime += dtSec;
+    this.ghostTimeUniform.value = this.animTime;
 
     this.updateOrderLines(snapshot);
     this.updatePings(dtSec);
@@ -427,7 +523,6 @@ export class CoverOverlay {
 
     const dashPeriod = 3.2;
     const dashLen = 1.65;
-    // Animate dashes marching forward from origin toward target
     const phase = (this.animTime * 4.8) % dashPeriod;
 
     let d = -dashPeriod + phase;
@@ -475,7 +570,6 @@ export class CoverOverlay {
       wbMap.set(wb.id, wb);
     }
 
-    // Selected player squads
     for (const sq of snapshot.squads) {
       if (!sq.selected || sq.faction !== snapshot.playerFaction) continue;
       if (sq.aliveCount <= 0 && sq.downedCount <= 0) continue;
@@ -537,7 +631,6 @@ export class CoverOverlay {
       }
     }
 
-    // Selected player vehicles
     for (const v of snapshot.vehicles) {
       if (!v.selected || v.faction !== snapshot.playerFaction || !v.alive || !v.targetPos) continue;
       let col = COLOR_MOVE;
@@ -571,8 +664,10 @@ export class CoverOverlay {
     }
 
     this.orderRingInst.count = ringCount;
-    this.orderRingInst.instanceMatrix.needsUpdate = true;
-    if (this.orderRingInst.instanceColor) this.orderRingInst.instanceColor.needsUpdate = true;
+    if (ringCount > 0) {
+      this.orderRingInst.instanceMatrix.needsUpdate = true;
+      if (this.orderRingInst.instanceColor) this.orderRingInst.instanceColor.needsUpdate = true;
+    }
   }
 
   private updatePings(dtSec: number): void {
@@ -593,7 +688,6 @@ export class CoverOverlay {
       const innerScale = isCrosshair ? 0.85 + (1 - easeOut) * 1.15 : 0.4 + easeOut * 2.2;
       const fade = 1 - t;
 
-      // Multiply instance color by fade so older rings dim smoothly while preserving per-order hue
       this.tempColor.setHex(p.color).multiplyScalar(Math.max(0.08, fade));
 
       this.dummy.position.set(p.x, p.y + 0.34, p.z);
@@ -633,12 +727,16 @@ export class CoverOverlay {
     this.pingOuterInst.count = n;
     this.pingInnerInst.count = n;
     this.pingCrossInst.count = crossN;
-    this.pingOuterInst.instanceMatrix.needsUpdate = true;
-    this.pingInnerInst.instanceMatrix.needsUpdate = true;
-    this.pingCrossInst.instanceMatrix.needsUpdate = true;
-    if (this.pingOuterInst.instanceColor) this.pingOuterInst.instanceColor.needsUpdate = true;
-    if (this.pingInnerInst.instanceColor) this.pingInnerInst.instanceColor.needsUpdate = true;
-    if (this.pingCrossInst.instanceColor) this.pingCrossInst.instanceColor.needsUpdate = true;
+    if (n > 0) {
+      this.pingOuterInst.instanceMatrix.needsUpdate = true;
+      this.pingInnerInst.instanceMatrix.needsUpdate = true;
+      if (this.pingOuterInst.instanceColor) this.pingOuterInst.instanceColor.needsUpdate = true;
+      if (this.pingInnerInst.instanceColor) this.pingInnerInst.instanceColor.needsUpdate = true;
+    }
+    if (crossN > 0) {
+      this.pingCrossInst.instanceMatrix.needsUpdate = true;
+      if (this.pingCrossInst.instanceColor) this.pingCrossInst.instanceColor.needsUpdate = true;
+    }
   }
 
   private updateArtilleryZones(strikes: RenderSnapshot['artilleryStrikes']): void {
@@ -657,20 +755,21 @@ export class CoverOverlay {
       const y = this.getHeightAt(st.x, st.z) + 0.36;
       const r = Math.max(4, st.radius);
 
-      // Pulsing translucent orange hazard zone disc
       this.dummy.position.set(st.x, y - 0.04, st.z);
       this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(r * (0.98 + Math.sin(this.animTime * 6.0 + st.id) * 0.02), 1, r * (0.98 + Math.sin(this.animTime * 6.0 + st.id) * 0.02));
+      this.dummy.scale.set(
+        r * (0.98 + Math.sin(this.animTime * 6.0 + st.id) * 0.02),
+        1,
+        r * (0.98 + Math.sin(this.animTime * 6.0 + st.id) * 0.02)
+      );
       this.dummy.updateMatrix();
       this.strikeFillInst.setMatrixAt(n, this.dummy.matrix);
 
-      // Outer pulsing orange warning perimeter ring
       this.dummy.position.set(st.x, y + 0.02, st.z);
       this.dummy.scale.set(r * pulse, 1, r * pulse);
       this.dummy.updateMatrix();
       this.strikeOuterInst.setMatrixAt(n, this.dummy.matrix);
 
-      // Live shrinking countdown ring approaching center as etaSec -> 0
       const frac =
         st.etaSec > 0.05
           ? Math.max(0.08, Math.min(1.0, st.etaSec / maxEta))
@@ -680,7 +779,6 @@ export class CoverOverlay {
       this.dummy.updateMatrix();
       this.strikeCountdownInst.setMatrixAt(n, this.dummy.matrix);
 
-      // Center impact target crosshairs (+)
       for (let a = 0; a < 2 && crossN < MAX_STRIKE_ZONES * 2; a++) {
         this.dummy.position.set(st.x, y + 0.08, st.z);
         this.dummy.rotation.set(0, a * (Math.PI / 2) + this.animTime * 0.35, 0);
@@ -699,10 +797,12 @@ export class CoverOverlay {
     this.strikeOuterInst.count = n;
     this.strikeCountdownInst.count = n;
     this.strikeCrossInst.count = crossN;
-    this.strikeFillInst.instanceMatrix.needsUpdate = true;
-    this.strikeOuterInst.instanceMatrix.needsUpdate = true;
-    this.strikeCountdownInst.instanceMatrix.needsUpdate = true;
-    this.strikeCrossInst.instanceMatrix.needsUpdate = true;
+    if (n > 0) {
+      this.strikeFillInst.instanceMatrix.needsUpdate = true;
+      this.strikeOuterInst.instanceMatrix.needsUpdate = true;
+      this.strikeCountdownInst.instanceMatrix.needsUpdate = true;
+      this.strikeCrossInst.instanceMatrix.needsUpdate = true;
+    }
   }
 
   private updateBeacon(): void {
@@ -721,11 +821,11 @@ export class CoverOverlay {
     this.beaconGroup.position.set(b.x, by, b.z);
 
     this.beaconRingOuter.scale.set(r * pulse, 1, r * pulse);
-    (this.beaconRingOuter.material as THREE.MeshBasicMaterial).opacity = 0.65 + Math.sin(this.animTime * 4.2) * 0.25;
+    (this.beaconRingOuter.material as MeshBasicNodeMaterial).opacity = 0.65 + Math.sin(this.animTime * 4.2) * 0.25;
 
     this.beaconRingInner.scale.set(r * innerPulse, 1, r * innerPulse);
     this.beaconBeam.scale.set(r * 0.72, 1, r * 0.72);
-    (this.beaconBeam.material as THREE.MeshBasicMaterial).opacity = 0.55 + Math.sin(this.animTime * 3.0) * 0.2;
+    (this.beaconBeam.material as MeshBasicNodeMaterial).opacity = 0.55 + Math.sin(this.animTime * 3.0) * 0.2;
 
     this.beaconChevron.position.y = 9.5 + Math.sin(this.animTime * 3.6) * 1.4;
     this.beaconChevron.rotation.y = this.animTime * 1.6;
@@ -751,7 +851,7 @@ export class CoverOverlay {
 
       const geo = new THREE.PlaneGeometry(1, 1, Math.min(48, res - 1), Math.min(48, res - 1));
       geo.rotateX(-Math.PI / 2);
-      const mat = new THREE.MeshBasicMaterial({
+      const mat = new MeshBasicNodeMaterial({
         map: this.lensTex,
         transparent: true,
         depthWrite: false,
@@ -768,6 +868,10 @@ export class CoverOverlay {
 
       const borderGeo = new THREE.BufferGeometry();
       borderGeo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(4 * 3), 3));
+      borderGeo.setAttribute(
+        'normal',
+        new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], 3)
+      );
       this.lensBorder = new THREE.LineLoop(
         borderGeo,
         new THREE.LineBasicMaterial({ color: 0x5ab2ff, transparent: true, opacity: 0.72 })
@@ -777,8 +881,6 @@ export class CoverOverlay {
       this.group.add(this.lensBorder);
     }
 
-    // Write RGBA pixels from cell classes:
-    // 0 = transparent, 1 = blue (FULL_COVER), 2 = orange (single LOS), 3 = red (crossfire)
     const buf = this.lensDataBuf!;
     const cells = lens.cells;
     const len = Math.min(res * res, cells.length);
@@ -809,7 +911,6 @@ export class CoverOverlay {
     }
     this.lensTex!.needsUpdate = true;
 
-    // Conform mesh vertices to terrain height
     const segs = Math.min(48, res - 1);
     const pos = this.lensMesh!.geometry.attributes.position as THREE.BufferAttribute;
     const half = lens.size * 0.5;
@@ -847,7 +948,7 @@ export class CoverOverlay {
 
     const width = type === 'FIRE' ? 2.6 : 2.0;
     const isFire = type === 'FIRE';
-    this.trenchRibbonMat.color.setHex(isFire ? 0xe5b842 : 0x57c4dc);
+    this.trenchColorUniform.value.setHex(isFire ? 0xe5b842 : 0x57c4dc);
     this.trenchLineMat.color.setHex(isFire ? 0xffe484 : 0x8de6fa);
 
     const path: Vec2[] = [];
@@ -891,9 +992,11 @@ export class CoverOverlay {
     if (path.length < 2) return;
 
     const rPos: number[] = [];
+    const rUv: number[] = [];
     const rIdx: number[] = [];
     const lPos: number[] = [];
     const half = width * 0.5;
+    let cumLen = 0;
     for (let i = 0; i < path.length - 1; i++) {
       const a = path[i];
       const b = path[i + 1];
@@ -912,14 +1015,18 @@ export class CoverOverlay {
         b.x + nx * half, yb, b.z + nz * half,
         b.x - nx * half, yb, b.z - nz * half
       );
+      rUv.push(0, cumLen, 1, cumLen, 0, cumLen + len, 1, cumLen + len);
       rIdx.push(baseV, baseV + 2, baseV + 1, baseV + 1, baseV + 2, baseV + 3);
       lPos.push(a.x, ya + 0.08, a.z, b.x, yb + 0.08, b.z);
+      cumLen += len;
     }
 
     if (rPos.length > 0) {
       const rg = new THREE.BufferGeometry();
       rg.setAttribute('position', new THREE.Float32BufferAttribute(rPos, 3));
+      rg.setAttribute('uv', new THREE.Float32BufferAttribute(rUv, 2));
       rg.setIndex(rIdx);
+      rg.computeVertexNormals();
       const rm = new THREE.Mesh(rg, this.trenchRibbonMat);
       rm.userData.noAO = true;
       rm.renderOrder = 5;
@@ -928,6 +1035,9 @@ export class CoverOverlay {
     if (lPos.length > 0) {
       const lg = new THREE.BufferGeometry();
       lg.setAttribute('position', new THREE.Float32BufferAttribute(lPos, 3));
+      const ln = new Float32Array(lPos.length);
+      for (let i = 1; i < ln.length; i += 3) ln[i] = 1;
+      lg.setAttribute('normal', new THREE.BufferAttribute(ln, 3));
       const lm = new THREE.LineSegments(lg, this.trenchLineMat);
       lm.userData.noAO = true;
       lm.renderOrder = 6;
@@ -943,8 +1053,8 @@ export class CoverOverlay {
     }
 
     const col = ghost.valid ? 0x39e58c : 0xff4b4b;
-    this.ghostBodyMat.color.setHex(col);
-    this.ghostRingMat.color.setHex(col);
+    this.ghostColorUniform.value.setHex(col);
+    this.ghostEdgeMat.color.setHex(col);
 
     const key = `${ghost.kind}:${ghost.buildingKind ?? ''}:${ghost.fortificationKind ?? ''}`;
     if (key !== this.ghostKey) {
@@ -969,16 +1079,40 @@ export class CoverOverlay {
         boxH = ghost.fortificationKind === 'ANTI_FPV_NET' ? 3.5 : ghost.fortificationKind === 'BUNKER' ? 2.4 : 1.1;
       }
 
-      const body = new THREE.Mesh(new THREE.BoxGeometry(boxW, boxH, boxD), this.ghostBodyMat);
-      body.position.y = boxH * 0.5 + 0.1;
+      this.ghostHeightUniform.value = boxH;
+
+      // Grounded tactical footprint grid pad
+      const padGeo = new THREE.CircleGeometry(radius - 0.15, 36);
+      padGeo.rotateX(-Math.PI / 2);
+      const pad = new THREE.Mesh(padGeo, this.ghostPadMat);
+      pad.position.y = 0.18;
+      pad.userData.noAO = true;
+      pad.renderOrder = 5;
+      this.ghostGroup.add(pad);
+
+      // Translucent holographic grid volume shell (open wireframe edges + fading walls)
+      const bodyGeo = new THREE.BoxGeometry(boxW, boxH, boxD);
+      bodyGeo.translate(0, boxH * 0.5, 0);
+      const body = new THREE.Mesh(bodyGeo, this.ghostBodyMat);
+      body.position.y = 0.12;
       body.userData.noAO = true;
       body.renderOrder = 6;
       this.ghostGroup.add(body);
 
-      const ringGeo = new THREE.RingGeometry(radius - 0.3, radius, 32);
-      ringGeo.rotateX(-Math.PI / 2);
+      const edgesGeo = new THREE.EdgesGeometry(bodyGeo);
+      const en = new Float32Array(edgesGeo.attributes.position.count * 3);
+      for (let i = 1; i < en.length; i += 3) en[i] = 1;
+      edgesGeo.setAttribute('normal', new THREE.BufferAttribute(en, 3));
+      const edges = new THREE.LineSegments(edgesGeo, this.ghostEdgeMat);
+      edges.position.y = 0.12;
+      edges.userData.noAO = true;
+      edges.renderOrder = 7;
+      this.ghostGroup.add(edges);
+
+      // Animated dashed tactical perimeter ring with clean radial UVs
+      const ringGeo = this.buildUvRingGeo(radius - 0.34, radius, 48);
       const ring = new THREE.Mesh(ringGeo, this.ghostRingMat);
-      ring.position.y = 0.25;
+      ring.position.y = 0.24;
       ring.userData.noAO = true;
       ring.renderOrder = 6;
       this.ghostGroup.add(ring);
@@ -989,27 +1123,62 @@ export class CoverOverlay {
     this.ghostGroup.visible = true;
   }
 
+  private buildUvRingGeo(innerR: number, outerR: number, segs: number): THREE.BufferGeometry {
+    const pos = new Float32Array((segs + 1) * 2 * 3);
+    const uvs = new Float32Array((segs + 1) * 2 * 2);
+    const idx: number[] = [];
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      const ang = u * Math.PI * 2;
+      const c = Math.cos(ang);
+      const s = Math.sin(ang);
+      const p0 = i * 6;
+      pos[p0] = c * innerR;
+      pos[p0 + 1] = 0;
+      pos[p0 + 2] = s * innerR;
+      pos[p0 + 3] = c * outerR;
+      pos[p0 + 4] = 0;
+      pos[p0 + 5] = s * outerR;
+
+      const u0 = i * 4;
+      uvs[u0] = u;
+      uvs[u0 + 1] = 0;
+      uvs[u0 + 2] = u;
+      uvs[u0 + 3] = 1;
+
+      if (i < segs) {
+        const a = i * 2;
+        const b = a + 1;
+        const d = a + 2;
+        const e = a + 3;
+        idx.push(a, d, b, b, d, e);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
   private clearGroup(g: THREE.Group): void {
     while (g.children.length > 0) {
       const child = g.children[0];
       g.remove(child);
-      if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments || child instanceof THREE.LineLoop) {
-        child.geometry.dispose();
-      }
+      disposeObject3D(child, this.sharedAssets);
     }
   }
 
   private disposeLens(): void {
     if (this.lensMesh) {
       this.group.remove(this.lensMesh);
-      this.lensMesh.geometry.dispose();
-      (this.lensMesh.material as THREE.Material).dispose();
+      disposeObject3D(this.lensMesh, this.sharedAssets);
       this.lensMesh = null;
     }
     if (this.lensBorder) {
       this.group.remove(this.lensBorder);
-      this.lensBorder.geometry.dispose();
-      (this.lensBorder.material as THREE.Material).dispose();
+      disposeObject3D(this.lensBorder, this.sharedAssets);
       this.lensBorder = null;
     }
     this.lensTex?.dispose();
@@ -1024,33 +1193,19 @@ export class CoverOverlay {
     this.trenchLineMat.dispose();
     this.trenchRibbonMat.dispose();
     this.ghostBodyMat.dispose();
+    this.ghostEdgeMat.dispose();
+    this.ghostPadMat.dispose();
     this.ghostRingMat.dispose();
-    this.orderLineGeo.dispose();
-    (this.orderLines.material as THREE.Material).dispose();
-    this.orderRingInst.geometry.dispose();
-    (this.orderRingInst.material as THREE.Material).dispose();
-    this.pingOuterInst.geometry.dispose();
-    (this.pingOuterInst.material as THREE.Material).dispose();
-    this.pingInnerInst.geometry.dispose();
-    (this.pingInnerInst.material as THREE.Material).dispose();
-    this.pingCrossInst.geometry.dispose();
-    (this.pingCrossInst.material as THREE.Material).dispose();
-    this.strikeOuterInst.geometry.dispose();
-    (this.strikeOuterInst.material as THREE.Material).dispose();
-    this.strikeFillInst.geometry.dispose();
-    (this.strikeFillInst.material as THREE.Material).dispose();
-    this.strikeCountdownInst.geometry.dispose();
-    (this.strikeCountdownInst.material as THREE.Material).dispose();
-    this.strikeCrossInst.geometry.dispose();
-    (this.strikeCrossInst.material as THREE.Material).dispose();
-    this.beaconRingOuter.geometry.dispose();
-    (this.beaconRingOuter.material as THREE.Material).dispose();
-    this.beaconRingInner.geometry.dispose();
-    (this.beaconRingInner.material as THREE.Material).dispose();
-    this.beaconBeam.geometry.dispose();
-    (this.beaconBeam.material as THREE.Material).dispose();
-    this.beaconChevron.geometry.dispose();
-    (this.beaconChevron.material as THREE.Material).dispose();
+    disposeObject3D(this.orderLines);
+    disposeObject3D(this.orderRingInst);
+    disposeObject3D(this.pingOuterInst);
+    disposeObject3D(this.pingInnerInst);
+    disposeObject3D(this.pingCrossInst);
+    disposeObject3D(this.strikeOuterInst);
+    disposeObject3D(this.strikeFillInst);
+    disposeObject3D(this.strikeCountdownInst);
+    disposeObject3D(this.strikeCrossInst);
+    disposeObject3D(this.beaconGroup);
     this.beaconBeamTex.dispose();
   }
 }

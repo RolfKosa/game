@@ -2,12 +2,25 @@ import type {
   BuildingKind,
   CoverLensData,
   FortificationKind,
+  ImpactDecalEvent,
   RenderSnapshot,
   TrenchShape,
   TrenchType,
   Vec2,
   Vec3,
 } from '../sim/types';
+
+export interface RenderStats {
+  backend: 'webgpu' | 'webgl2';
+  fps: number;
+  frameMs: number;
+  drawCalls: number;
+  triangles: number;
+  renderWidth: number;
+  renderHeight: number;
+  webglActive: boolean;
+  rendererActive: boolean;
+}
 
 export interface PickingResult {
   worldPoint: Vec3 | null;
@@ -39,9 +52,15 @@ export interface TutorialBeacon {
 }
 
 export interface IWorldRenderer {
+  init(): Promise<void>;
   getCanvas(): HTMLCanvasElement;
   resize(width: number, height: number): void;
-  update(snapshot: RenderSnapshot, dtSec: number): void;
+  update(
+    snapshot: RenderSnapshot,
+    dtSec: number,
+    dirtyChunks?: number[],
+    impactDecals?: ImpactDecalEvent[]
+  ): void;
   setRawTerrain(heights: Float32Array, surface: Uint8Array): void;
   screenToWorld(clientX: number, clientY: number): Vec3 | null;
   projectWorldToScreen(x: number, y: number, z: number): { x: number; y: number; inView: boolean } | null;
@@ -62,10 +81,12 @@ export interface IWorldRenderer {
   focusCamera(x: number, z: number): void;
   getCameraTarget(): Vec2;
   getCameraZoom(): number;
+  getCameraYaw(): number;
 
   // Quality presets (AAA / STANDARD / KOMPAKT)
   setQualityPreset(preset: QualityPreset): void;
   getQualityPreset(): QualityPreset;
+  getRenderStats(): RenderStats;
 
   // Tactical cover overlays, order feedback, tutorial beacons & FloorView
   setCoverLens(lens: CoverLensData | null): void;

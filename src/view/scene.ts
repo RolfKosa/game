@@ -1,18 +1,44 @@
 import * as THREE from 'three';
-import { Sky } from 'three/examples/jsm/objects/Sky.js';
+import { CSMShadowNode } from 'three/examples/jsm/csm/CSMShadowNode.js';
+import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
+import { dot, float, max, mix, positionLocal, pow, smoothstep, uniform, uv, vec2, vec3, vec4, normalize } from 'three/tsl';
+import { MeshBasicNodeMaterial, PMREMGenerator, WebGPURenderer } from 'three/webgpu';
+import { CLOUD_SHADOW_URL, loadBinaryAsset, PBR_TEXTURE_ASSETS, SKY_HDRI_URL } from '../assets/manifest';
 import { MAP_SIZE } from '../sim/constants';
-import type { CoverLensData, RenderSnapshot, TrenchShape, TrenchType, Vec2, Vec3 } from '../sim/types';
-import type { IWorldRenderer, OrderPingKind, PickingResult, PlacementGhost, QualityPreset, TutorialBeacon } from './api';
+import type {
+  CoverLensData,
+  ImpactDecalEvent,
+  RenderSnapshot,
+  TrenchShape,
+  TrenchType,
+  Vec2,
+  Vec3,
+} from '../sim/types';
+import type {
+  IWorldRenderer,
+  OrderPingKind,
+  PickingResult,
+  PlacementGhost,
+  QualityPreset,
+  RenderStats,
+  TutorialBeacon,
+} from './api';
 import { BuildingMeshManager } from './buildingMesh';
 import { CoverOverlay } from './coverOverlay';
-import { detectDefaultQualityPreset, PostProcessingPipeline } from './postProcessing';
+import { disposeObject3D } from './dispose';
+import {
+  detectDefaultQualityPreset,
+  HAZE_COLOR_HEX,
+  HAZE_FOG_FAR,
+  HAZE_FOG_NEAR,
+  PostProcessingPipeline,
+} from './postProcessing';
 import { TerrainMeshManager } from './terrainMesh';
-import { createFieldTextures } from './textures';
 import { UnitRenderer } from './unitRenderer';
 
 const TACTICAL_FOV_DEG = 28;
 const TACTICAL_NEAR = 1.5;
-const TACTICAL_FAR = 950;
+const TACTICAL_FAR = 1350;
 const DOLLY_BASE_DIST = 186;
 const MIN_ZOOM = 0.55;
 const MAX_ZOOM = 3.6;
@@ -22,11 +48,13 @@ const PITCH_CLOSEUP_RAD = 0.45; // ~25.8 deg cinematic close-up
 const SUN_ELEVATION_DEG = 26;
 const SUN_AZIMUTH_RAD = Math.atan2(150, 96);
 const SUN_LIGHT_DISTANCE = 210;
-const SKY_HORIZON_COLOR = new THREE.Color(0x96a8b6);
+const SKY_HORIZON_COLOR = new THREE.Color(HAZE_COLOR_HEX);
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
-const FLASH_POOL_SIZE = 4;
-const DUST_PARTICLE_COUNT = 220;
+const FLASH_POOL_SIZE = 2;
+const DUST_PARTICLE_COUNT = 160;
+const DUST_BOX_W = 160;
+const DUST_BOX_H = 22;
 
 interface ActiveFlashLight {
   light: THREE.PointLight;
@@ -35,11 +63,51 @@ interface ActiveFlashLight {
   peakIntensity: number;
 }
 
-interface Phase2SubRendererHooks {
+interface SubRendererHooks {
   getVisualSurfaceHeightAt?: (x: number, z: number) => number;
   setQualityPreset?: (preset: QualityPreset) => void;
   setMaxAnisotropy?: (anisotropy: number) => void;
   getLoadedSoldierModelsCount?: () => number;
+  setCloudShadow?: (tex: THREE.Texture | null, offsetUniform: { value: THREE.Vector2 }) => void;
+  applyDirtyChunks?: (chunks: number[]) => void;
+  applyImpactDecals?: (decals: ImpactDecalEvent[]) => void;
+  getRoadMaskAt?: (x: number, z: number) => boolean;
+  stampTrackDecal?: (
+    x: number,
+    z: number,
+    yaw: number,
+    pitch: number,
+    roll: number,
+    kind: 'TRACK' | 'WHEEL' | 'SCORCH' | 'CRATER',
+    scale?: number
+  ) => void;
+  setTerrainHooks?: (hooks: {
+    stampTrackDecal?: (
+      x: number,
+      z: number,
+      yaw: number,
+      pitch: number,
+      roll: number,
+      kind: 'TRACK' | 'WHEEL' | 'SCORCH' | 'CRATER',
+      scale?: number
+    ) => void;
+    getRoadMaskAt?: (x: number, z: number) => boolean;
+  }) => void;
+}
+
+interface DustSeedData {
+  baseX: Float32Array;
+  baseY: Float32Array;
+  baseZ: Float32Array;
+  phase: Float32Array;
+  scale: Float32Array;
+}
+
+interface AtmosphericDustSystem {
+  mesh: THREE.InstancedMesh;
+  geometry: THREE.PlaneGeometry;
+  material: MeshBasicNodeMaterial;
+  seeds: DustSeedData;
 }
 
 function computeSunDirection(): THREE.Vector3 {
@@ -47,51 +115,152 @@ function computeSunDirection(): THREE.Vector3 {
   return new THREE.Vector3().setFromSphericalCoords(1, phi, SUN_AZIMUTH_RAD).normalize();
 }
 
-function createPhysicalSky(sunDir: THREE.Vector3, scale: number): Sky {
-  const sky = new Sky();
-  sky.scale.setScalar(scale);
-  const uniforms = sky.material.uniforms;
-  uniforms['turbidity'].value = 3.8;
-  uniforms['rayleigh'].value = 1.4;
-  uniforms['mieCoefficient'].value = 0.004;
-  uniforms['mieDirectionalG'].value = 0.82;
-  (uniforms['sunPosition'].value as THREE.Vector3).copy(sunDir);
-  return sky;
+/**
+ * Pure TSL procedural late-afternoon sky dome shown immediately on frame 1
+ * before `sky_afternoon.hdr` finishes loading (and reused if HDRI load fails).
+ */
+function createFallbackGradientSkyDome(sunDir: THREE.Vector3): THREE.Mesh {
+  const geo = new THREE.SphereGeometry(960, 32, 16);
+  const uSun = uniform(sunDir.clone().normalize());
+  const uHorizon = uniform(new THREE.Color(0xcab69c));
+  const uZenith = uniform(new THREE.Color(0x527394));
+  const uGround = uniform(new THREE.Color(0x474f3d));
+  const uSunColor = uniform(new THREE.Color(0xffe2b8));
+
+  const dir = normalize(positionLocal);
+  const elev = dir.y;
+  const skyT = smoothstep(float(-0.04), float(0.62), elev);
+  const skyCol = mix(uHorizon, uZenith, skyT);
+  const groundT = smoothstep(float(0.02), float(-0.18), elev);
+  const baseCol = mix(skyCol, uGround, groundT);
+  const sunDot = max(dot(dir, uSun), float(0.0));
+  const halo = pow(sunDot, float(10.0)).mul(float(0.32));
+  const disk = pow(sunDot, float(160.0)).mul(float(1.2));
+  const finalCol = baseCol.add(uSunColor.mul(halo.add(disk)));
+
+  const mat = new MeshBasicNodeMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+  });
+  mat.colorNode = vec4(finalCol, float(1.0));
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'fallback-gradient-sky';
+  mesh.userData.noAO = true;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -10;
+  return mesh;
 }
 
 /**
- * Generates a true linear-HDR PMREM environment map from Three.js's physical Preetham `Sky`
- * paired with a dark olive-earth ground bounce hemisphere (zero external HDRI bytes).
+ * Builds a sculpted rolling-hill vista ring extending from the 384m map border out to ~960m.
+ * Interior playable-area quads are omitted so there is zero overdraw or z-fighting with trenches.
  */
-function createBattlefieldEnvMap(renderer: THREE.WebGLRenderer, sunDir: THREE.Vector3): THREE.WebGLRenderTarget {
-  const envScene = new THREE.Scene();
+function createVistaSkirtGeometry(): THREE.BufferGeometry {
+  const halfMap = MAP_SIZE * 0.5; // 192m
+  const innerCut = halfMap - 6; // tucked 6m under playable edge
+  const outerExtent = 960;
+  const gridN = 84;
+  const vertsPerSide = gridN + 1;
 
-  const envSky = createPhysicalSky(sunDir, 120);
-  envScene.add(envSky);
+  const positions = new Float32Array(vertsPerSide * vertsPerSide * 3);
+  const colors = new Float32Array(vertsPerSide * vertsPerSide * 3);
+  const uvs = new Float32Array(vertsPerSide * vertsPerSide * 2);
+  const localXZ = new Float32Array(vertsPerSide * vertsPerSide * 2);
 
-  // Dark olive-earth lower bounce hemisphere so vehicle undersides & eaves receive realistic ground fill
-  const groundGeo = new THREE.SphereGeometry(55, 24, 12, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5);
-  const groundMat = new THREE.MeshBasicMaterial({ color: 0x262b1f, side: THREE.BackSide });
-  const groundMesh = new THREE.Mesh(groundGeo, groundMat);
-  envScene.add(groundMesh);
+  const nearCol = new THREE.Color(0x5b6248); // muted European olive border field
+  const midCol = new THREE.Color(0x4a5543); // rolling pasture / hedgerow hills
+  const farRidgeCol = new THREE.Color(0x45524f); // cool distant wooded slate ridges
+  const tmpCol = new THREE.Color();
 
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
-  const rt = pmrem.fromScene(envScene, 0, 0.1, 250);
+  for (let iz = 0; iz <= gridN; iz++) {
+    const vz = (iz / gridN) * 2 - 1;
+    const dz = Math.sign(vz) * Math.pow(Math.abs(vz), 1.35) * outerExtent;
 
-  envSky.geometry.dispose();
-  envSky.material.dispose();
-  groundGeo.dispose();
-  groundMat.dispose();
-  pmrem.dispose();
-  return rt;
+    for (let ix = 0; ix <= gridN; ix++) {
+      const vx = (ix / gridN) * 2 - 1;
+      const dx = Math.sign(vx) * Math.pow(Math.abs(vx), 1.35) * outerExtent;
+
+      const idx = iz * vertsPerSide + ix;
+      localXZ[idx * 2] = dx;
+      localXZ[idx * 2 + 1] = dz;
+
+      const edgeDist = Math.max(0, Math.max(Math.abs(dx), Math.abs(dz)) - halfMap);
+      const riseT = Math.min(1, edgeDist / 165);
+      const smoothRise = riseT * riseT * (3 - 2 * riseT);
+
+      const wx = dx + halfMap;
+      const wz = dz + halfMap;
+      const h1 = Math.sin(wx * 0.0062 + 0.7) * Math.cos(wz * 0.0054 - 0.3) * 22;
+      const h2 = Math.sin(wx * 0.0135 - wz * 0.0098 + 1.4) * 11;
+      const h3 = Math.cos(wx * 0.024 + wz * 0.019) * 4.2;
+      const ridgeLift = 9 + Math.min(1, edgeDist / 500) * 34;
+
+      // Subtle dip directly beneath the playable seam so terrain edges always win depth test
+      const y = edgeDist <= 0 ? -0.58 : -0.58 + smoothRise * Math.max(1.5, ridgeLift + h1 + h2 + h3);
+
+      positions[idx * 3] = dx;
+      positions[idx * 3 + 1] = y;
+      positions[idx * 3 + 2] = dz;
+
+      uvs[idx * 2] = wx / 54;
+      uvs[idx * 2 + 1] = wz / 54;
+
+      const farT = Math.min(1, edgeDist / 600);
+      const slopePatch = Math.max(0, Math.min(1, 0.5 + h2 / 24));
+      tmpCol.copy(nearCol).lerp(midCol, Math.min(1, smoothRise * 0.65 + slopePatch * 0.35));
+      tmpCol.lerp(farRidgeCol, farT * 0.72);
+      colors[idx * 3] = tmpCol.r;
+      colors[idx * 3 + 1] = tmpCol.g;
+      colors[idx * 3 + 2] = tmpCol.b;
+    }
+  }
+
+  const indices: number[] = [];
+  for (let iz = 0; iz < gridN; iz++) {
+    for (let ix = 0; ix < gridN; ix++) {
+      const a = iz * vertsPerSide + ix;
+      const b = a + 1;
+      const c = a + vertsPerSide;
+      const d = c + 1;
+
+      const allInside =
+        Math.abs(localXZ[a * 2]) < innerCut &&
+        Math.abs(localXZ[a * 2 + 1]) < innerCut &&
+        Math.abs(localXZ[b * 2]) < innerCut &&
+        Math.abs(localXZ[b * 2 + 1]) < innerCut &&
+        Math.abs(localXZ[c * 2]) < innerCut &&
+        Math.abs(localXZ[c * 2 + 1]) < innerCut &&
+        Math.abs(localXZ[d * 2]) < innerCut &&
+        Math.abs(localXZ[d * 2 + 1]) < innerCut;
+
+      if (allInside) continue;
+
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
 }
 
-function createAtmosphericDustPoints(): { points: THREE.Points; material: THREE.ShaderMaterial; geometry: THREE.BufferGeometry } {
-  const positions = new Float32Array(DUST_PARTICLE_COUNT * 3);
-  const seeds = new Float32Array(DUST_PARTICLE_COUNT * 3);
+/**
+ * Single-draw-call WebGPU/WebGL2-safe drifting sunlit dust motes using TSL radial-disc billboards.
+ * Avoids raw `Points` primitives which WebGPU clamps to 1.0px.
+ */
+function createAtmosphericDustSystem(): AtmosphericDustSystem {
+  const baseX = new Float32Array(DUST_PARTICLE_COUNT);
+  const baseY = new Float32Array(DUST_PARTICLE_COUNT);
+  const baseZ = new Float32Array(DUST_PARTICLE_COUNT);
+  const phase = new Float32Array(DUST_PARTICLE_COUNT);
+  const scale = new Float32Array(DUST_PARTICLE_COUNT);
 
-  // Deterministic LCG for crisp repeatable particle distribution
   let rng = 20261229;
   const nextRand = (): number => {
     rng = (rng * 1664525 + 1013904223) >>> 0;
@@ -99,79 +268,44 @@ function createAtmosphericDustPoints(): { points: THREE.Points; material: THREE.
   };
 
   for (let i = 0; i < DUST_PARTICLE_COUNT; i++) {
-    positions[i * 3] = nextRand() * 160;
-    positions[i * 3 + 1] = nextRand() * 22;
-    positions[i * 3 + 2] = nextRand() * 160;
-
-    seeds[i * 3] = nextRand(); // phase
-    seeds[i * 3 + 1] = 0.65 + nextRand() * 0.85; // size weight
-    seeds[i * 3 + 2] = 0.5 + nextRand() * 0.5; // brightness/opacity weight
+    baseX[i] = nextRand() * DUST_BOX_W;
+    baseY[i] = nextRand() * DUST_BOX_H;
+    baseZ[i] = nextRand() * DUST_BOX_W;
+    phase[i] = nextRand() * Math.PI * 2;
+    scale[i] = 0.14 + nextRand() * 0.2;
   }
 
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
-
-  const material = new THREE.ShaderMaterial({
-    uniforms: {
-      uTime: { value: 0 },
-      uAnchor: { value: new THREE.Vector3(MAP_SIZE * 0.5, 2, MAP_SIZE * 0.5) },
-      uPixelRatio: { value: 1 },
-      uColor: { value: new THREE.Color(0xe6decb) },
-    },
-    vertexShader: /* glsl */ `
-      attribute vec3 aSeed;
-      uniform float uTime;
-      uniform vec3 uAnchor;
-      uniform float uPixelRatio;
-      varying float vAlpha;
-
-      void main() {
-        vec3 box = vec3(160.0, 22.0, 160.0);
-        vec3 drift = vec3(uTime * (1.3 + aSeed.x * 0.9), sin(uTime * 0.55 + aSeed.x * 6.2831) * 1.1, uTime * 0.45);
-        vec3 rel = mod(position + drift - uAnchor + box * 0.5, box) - box * 0.5;
-        vec3 worldPos = vec3(uAnchor.x + rel.x, max(0.35, uAnchor.y + rel.y + 8.5), uAnchor.z + rel.z);
-
-        vec4 mvPos = viewMatrix * vec4(worldPos, 1.0);
-        gl_Position = projectionMatrix * mvPos;
-
-        float dist = max(12.0, -mvPos.z);
-        gl_PointSize = clamp((135.0 / dist) * aSeed.y * uPixelRatio, 1.5, 4.8);
-
-        float edgeFade = 1.0 - smoothstep(55.0, 78.0, length(rel.xz));
-        float distFade = smoothstep(260.0, 55.0, dist);
-        vAlpha = edgeFade * distFade * aSeed.z * 0.24;
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uColor;
-      varying float vAlpha;
-
-      void main() {
-        vec2 d = gl_PointCoord - vec2(0.5);
-        float r2 = dot(d, d);
-        if (r2 > 0.25) discard;
-        float soft = smoothstep(0.25, 0.02, r2);
-        gl_FragColor = vec4(uColor, soft * vAlpha);
-      }
-    `,
+  const geometry = new THREE.PlaneGeometry(1, 1);
+  const material = new MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
-    blending: THREE.NormalBlending,
+    fog: true,
+    side: THREE.FrontSide,
   });
 
-  const points = new THREE.Points(geometry, material);
-  points.name = 'atmospheric-dust-motes';
-  points.userData.noAO = true;
-  points.frustumCulled = false;
-  points.renderOrder = 8;
-  return { points, material, geometry };
+  const centered = uv().sub(vec2(0.5));
+  const r2 = dot(centered, centered);
+  const softDisc = smoothstep(float(0.25), float(0.015), r2);
+  material.colorNode = vec3(0.91, 0.87, 0.78);
+  material.opacityNode = softDisc.mul(float(0.21));
+
+  const mesh = new THREE.InstancedMesh(geometry, material, DUST_PARTICLE_COUNT);
+  mesh.name = 'atmospheric-dust-motes';
+  mesh.userData.noAO = true;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 8;
+
+  return {
+    mesh,
+    geometry,
+    material,
+    seeds: { baseX, baseY, baseZ, phase, scale },
+  };
 }
 
-function shadowMapSizeForPreset(preset: QualityPreset): number {
-  if (preset === 'AAA') return 4096;
-  if (preset === 'STANDARD') return 2048;
-  return 1024;
+function wrapCoord(v: number, span: number): number {
+  const half = span * 0.5;
+  return ((((v + half) % span) + span) % span) - half;
 }
 
 function activeFlashLimitForPreset(preset: QualityPreset): number {
@@ -182,9 +316,21 @@ function activeFlashLimitForPreset(preset: QualityPreset): number {
 
 export class WorldRenderer implements IWorldRenderer {
   private readonly canvas: HTMLCanvasElement;
-  private renderer: THREE.WebGLRenderer | null = null;
+  private renderer: WebGPURenderer | null = null;
+  private pmrem: PMREMGenerator | null = null;
   private postProcessing: PostProcessingPipeline | null = null;
-  private envRT: THREE.WebGLRenderTarget | null = null;
+  private envRT: THREE.RenderTarget | null = null;
+  private skyHdrTex: THREE.DataTexture | null = null;
+  private cloudShadowTex: THREE.Texture | null = null;
+  private vistaMap: THREE.Texture | null = null;
+  private readonly cloudOffsetUniform = { value: new THREE.Vector2(0, 0) };
+  private readonly deferredDisposals: Array<{
+    fn: () => void;
+    framesLeft: number;
+    timeoutId: ReturnType<typeof setTimeout>;
+    done: boolean;
+  }> = [];
+
   private readonly scene = new THREE.Scene();
 
   private readonly tacticalCamera: THREE.PerspectiveCamera;
@@ -196,20 +342,28 @@ export class WorldRenderer implements IWorldRenderer {
   private readonly lightUp = new THREE.Vector3();
   private readonly snappedTarget = new THREE.Vector3();
 
-  private readonly skyDome: Sky;
+  private fallbackSkyDome: THREE.Mesh | null = null;
   private readonly sunLight: THREE.DirectionalLight;
+  private csmShadowNode: CSMShadowNode | null = null;
+  private csmDisabled = false;
   private readonly flashPool: ActiveFlashLight[] = [];
-  private readonly dustPoints: THREE.Points;
-  private readonly dustMat: THREE.ShaderMaterial;
-  private readonly dustGeo: THREE.BufferGeometry;
 
-  private readonly apronMap: THREE.Texture;
-  private readonly apronBumpMap: THREE.Texture;
-  private readonly apronMesh: THREE.Mesh;
+  private readonly dustSystem: AtmosphericDustSystem;
+  private readonly dustPos = new THREE.Vector3();
+  private readonly dustScale = new THREE.Vector3();
+  private readonly dustMatrix = new THREE.Matrix4();
+
+  private readonly vistaMat: THREE.MeshStandardMaterial;
+  private readonly vistaMesh: THREE.Mesh;
 
   private qualityPreset: QualityPreset = 'AAA';
   private shadowMapResolution = 2048;
   private lastShadowHalfExtent = 92;
+  private backend: 'webgpu' | 'webgl2' = 'webgl2';
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private rendererFailed = false;
+  private disposed = false;
 
   private readonly terrain: TerrainMeshManager;
   private readonly buildings: BuildingMeshManager;
@@ -235,8 +389,9 @@ export class WorldRenderer implements IWorldRenderer {
   private width = 1280;
   private height = 720;
   private elapsedSec = 0;
-  private lastSnapshot: RenderSnapshot | null = null;
-  private webglFailed = false;
+  private smoothedFps = 60;
+  private smoothedFrameMs = 16.6;
+  private lastStatsTimeMs = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -248,137 +403,196 @@ export class WorldRenderer implements IWorldRenderer {
     this.lightRight.crossVectors(WORLD_UP, this.sunDir).normalize();
     this.lightUp.crossVectors(this.sunDir, this.lightRight).normalize();
 
-    // Clean sky backdrop (uniform FogExp2 grey veil removed; physical aerial haze handled in post-processing)
+    // Linear far aerial haze keeps the entire 384m battlefield razor-sharp while vista ridges fade into mist
     this.scene.background = SKY_HORIZON_COLOR.clone();
-    this.scene.fog = null;
+    this.scene.fog = new THREE.Fog(HAZE_COLOR_HEX, HAZE_FOG_NEAR, HAZE_FOG_FAR);
 
-    // Visible physical Preetham sky dome for low-pitch horizon views & FPV flights
-    this.skyDome = createPhysicalSky(this.sunDir, 900);
-    this.skyDome.userData.noAO = true;
-    this.skyDome.frustumCulled = false;
-    this.skyDome.renderOrder = -10;
-    this.skyDome.material.depthWrite = false;
-    this.scene.add(this.skyDome);
+    // Immediate frame-1 TSL gradient sky dome until `sky_afternoon.hdr` finishes loading
+    this.fallbackSkyDome = createFallbackGradientSkyDome(this.sunDir);
+    this.scene.add(this.fallbackSkyDome);
 
     // Tactical low-FOV Perspective Camera (CoH3 / WARNO parallax + crisp foreground)
     const aspect = this.width / this.height;
     this.tacticalCamera = new THREE.PerspectiveCamera(TACTICAL_FOV_DEG, aspect, TACTICAL_NEAR, TACTICAL_FAR);
 
     // First-Person FPV Drone Perspective Camera
-    this.fpvCamera = new THREE.PerspectiveCamera(84, aspect, 0.22, 560);
+    this.fpvCamera = new THREE.PerspectiveCamera(84, aspect, 0.22, 640);
 
-    // Balanced daylight lighting: restrained cool sky / dark olive-earth bounce + punchy grazing sun key
-    const hemi = new THREE.HemisphereLight(0x9cb8d4, 0x353a2a, 0.46);
+    // Calibrated golden CoH3 late-afternoon contrast: rich shadows without bleached highlights
+    const hemi = new THREE.HemisphereLight(0xb8d0ec, 0x484e38, 0.62);
     this.scene.add(hemi);
 
-    // Warm grazing amber sun directional key light
-    this.sunLight = new THREE.DirectionalLight(0xffe0b2, 3.55);
+    // Warm golden late-afternoon sun directional key light (~26 deg elevation)
+    this.sunLight = new THREE.DirectionalLight(0xffd9a0, 2.85);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(this.shadowMapResolution, this.shadowMapResolution);
-    this.sunLight.shadow.camera.near = 20;
-    this.sunLight.shadow.camera.far = 520;
+    this.sunLight.shadow.camera.near = 10;
+    this.sunLight.shadow.camera.far = 360;
     const s = 92;
     this.lastShadowHalfExtent = s;
     this.sunLight.shadow.camera.left = -s;
     this.sunLight.shadow.camera.right = s;
     this.sunLight.shadow.camera.top = s;
     this.sunLight.shadow.camera.bottom = -s;
-    this.sunLight.shadow.bias = -0.00022;
-    this.sunLight.shadow.normalBias = 0.024;
+    this.sunLight.shadow.bias = -0.0003;
+    this.sunLight.shadow.normalBias = 0.03;
     this.scene.add(this.sunLight, this.sunLight.target);
 
-    // Subtle cool sky rim fill from opposite horizon so shadow sides stay readable without flattening contrast
-    const rimLight = new THREE.DirectionalLight(0x7ba0c4, 0.18);
+    // Cool sky rim fill from opposite horizon so shadow sides stay readable
+    const rimLight = new THREE.DirectionalLight(0x82a9d2, 0.24);
     rimLight.position.set(-145, 78, -115);
     this.scene.add(rimLight);
 
-    // 4 pooled dynamic combat flash PointLights (muzzle / explosions / wreck blasts)
+    // 2 pooled dynamic muzzle/explosion flash PointLights (hidden when idle)
     for (let i = 0; i < FLASH_POOL_SIZE; i++) {
       const flashLight = new THREE.PointLight(0xff9a38, 0, 32, 1.7);
       flashLight.castShadow = false;
+      flashLight.visible = false;
       this.scene.add(flashLight);
       this.flashPool.push({ light: flashLight, age: 1, life: 1, peakIntensity: 0 });
     }
 
-    // Earthy olive ground apron beyond 384m edge — clone shared fieldTex so terrain singleton is never mutated!
-    const fieldTex = createFieldTextures();
-    this.apronMap = fieldTex.map.clone();
-    this.apronMap.repeat.set(36, 36);
-    this.apronMap.needsUpdate = true;
-    this.apronBumpMap = fieldTex.bumpMap.clone();
-    this.apronBumpMap.repeat.set(36, 36);
-    this.apronBumpMap.needsUpdate = true;
-    this.apronMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(1800, 1800),
-      new THREE.MeshStandardMaterial({
-        color: 0x62674d,
-        map: this.apronMap,
-        bumpMap: this.apronBumpMap,
-        bumpScale: 0.32,
-        roughness: 0.96,
-      })
-    );
-    this.apronMesh.rotation.x = -Math.PI / 2;
-    this.apronMesh.position.set(MAP_SIZE * 0.5, -0.35, MAP_SIZE * 0.5);
-    this.apronMesh.receiveShadow = false;
-    this.apronMesh.castShadow = false;
-    this.scene.add(this.apronMesh);
+    // Sculpted rolling hill vista skirt (384m -> 960m); texture binds freshly once loaded (no 2x2 overflow)
+    this.vistaMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.96,
+      metalness: 0.0,
+    });
+    this.vistaMesh = new THREE.Mesh(createVistaSkirtGeometry(), this.vistaMat);
+    this.vistaMesh.name = 'outer-vista-hills';
+    this.vistaMesh.position.set(MAP_SIZE * 0.5, 0, MAP_SIZE * 0.5);
+    this.vistaMesh.receiveShadow = false;
+    this.vistaMesh.castShadow = false;
+    this.scene.add(this.vistaMesh);
 
-    // Subtle drifting sunlit battlefield dust / ash motes (tagged noAO = true)
-    const dust = createAtmosphericDustPoints();
-    this.dustPoints = dust.points;
-    this.dustMat = dust.material;
-    this.dustGeo = dust.geometry;
-    this.scene.add(this.dustPoints);
+    // Single-draw-call TSL billboarded sunlit dust motes
+    this.dustSystem = createAtmosphericDustSystem();
+    this.scene.add(this.dustSystem.mesh);
 
-    // World sub-renderers
+    // World sub-renderers (constructor signatures preserved for parallel Wave 2 compatibility)
     this.terrain = new TerrainMeshManager();
     this.buildings = new BuildingMeshManager();
     const heightSampler = (x: number, z: number): number => this.sampleSurfaceHeight(x, z);
     this.units = new UnitRenderer(heightSampler);
     this.overlay = new CoverOverlay(heightSampler);
 
+    const terrainHooks = this.terrain as unknown as SubRendererHooks;
+    const unitHooks = this.units as unknown as SubRendererHooks;
+    unitHooks.setTerrainHooks?.({
+      stampTrackDecal: (x, z, yaw, pitch, roll, kind, scale) => {
+        terrainHooks.stampTrackDecal?.(x, z, yaw, pitch, roll, kind, scale);
+      },
+      getRoadMaskAt: (x, z) =>
+        typeof terrainHooks.getRoadMaskAt === 'function' ? terrainHooks.getRoadMaskAt(x, z) : false,
+    });
+
     this.scene.add(this.terrain.group, this.buildings.group, this.units.group, this.overlay.group);
 
-    this.initWebGL();
     this.applyCameraTransform(0, 0);
+
+    // Expose lightweight live stats hook for telemetry & E2E verification
+    (window as unknown as { __scarplineStats?: () => RenderStats }).__scarplineStats = () =>
+      this.getRenderStats();
   }
 
-  private sampleSurfaceHeight(x: number, z: number): number {
-    const t = this.terrain as unknown as Phase2SubRendererHooks;
-    if (typeof t.getVisualSurfaceHeightAt === 'function') {
-      return t.getVisualSurfaceHeightAt(x, z);
+  public async init(): Promise<void> {
+    if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.initAsync();
+    return this.initPromise;
+  }
+
+  private deferDispose(fn: () => void, frames = 10, delayMs = 2000): void {
+    if (this.disposed) {
+      try { fn(); } catch { /* ignore */ }
+      return;
     }
-    return this.terrain.getHeightAt(x, z);
+    const entry = {
+      fn,
+      framesLeft: frames,
+      done: false,
+      timeoutId: setTimeout(() => {
+        if (entry.done) return;
+        entry.done = true;
+        const idx = this.deferredDisposals.indexOf(entry);
+        if (idx !== -1) this.deferredDisposals.splice(idx, 1);
+        try { entry.fn(); } catch { /* ignore */ }
+      }, delayMs),
+    };
+    this.deferredDisposals.push(entry);
   }
 
-  private initWebGL(): void {
+  private tickDeferredDisposals(): void {
+    for (let i = this.deferredDisposals.length - 1; i >= 0; i--) {
+      const entry = this.deferredDisposals[i];
+      entry.framesLeft -= 1;
+      if (entry.framesLeft <= 0) {
+        this.deferredDisposals.splice(i, 1);
+        if (!entry.done) {
+          entry.done = true;
+          clearTimeout(entry.timeoutId);
+          try { entry.fn(); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  private flushDeferredDisposals(): void {
+    while (this.deferredDisposals.length > 0) {
+      const entry = this.deferredDisposals.pop()!;
+      if (!entry.done) {
+        entry.done = true;
+        clearTimeout(entry.timeoutId);
+        try { entry.fn(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private async initAsync(): Promise<void> {
     try {
-      this.renderer = new THREE.WebGLRenderer({
+      const renderer = new WebGPURenderer({
         canvas: this.canvas,
-        antialias: true,
+        antialias: false,
         powerPreference: 'high-performance',
         alpha: false,
       });
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-      this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = 1.06;
-      this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+      await renderer.init();
 
-      const gl = this.renderer.getContext();
-      this.qualityPreset = detectDefaultQualityPreset(gl);
+      if (this.disposed) {
+        renderer.dispose();
+        return;
+      }
 
-      // True linear-HDR physical Sky PMREM environment lighting globally on scene.environment
-      this.envRT = createBattlefieldEnvMap(this.renderer, this.sunDir);
-      this.scene.environment = this.envRT.texture;
-      this.scene.environmentIntensity = 0.72;
-      this.units.setEnvMap(this.envRT.texture);
-      this.buildings.setEnvMap(this.envRT.texture);
-      this.terrain.setEnvMap(this.envRT.texture);
+      this.renderer = renderer;
+      const backendObj = renderer.backend as {
+        isWebGPUBackend?: boolean;
+        device?: { lost?: Promise<{ reason?: string; message?: string }> };
+      } | undefined;
+      this.backend = backendObj?.isWebGPUBackend === true ? 'webgpu' : 'webgl2';
+
+      if (this.backend === 'webgpu' && backendObj?.device?.lost) {
+        void backendObj.device.lost.then((info) => {
+          console.warn(
+            `[WorldRenderer] WebGPU device lost (${info?.reason ?? 'unknown'}): ${info?.message ?? ''}`
+          );
+        });
+      }
+
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.setClearColor(0x10161c, 1);
+      renderer.toneMapping = THREE.AgXToneMapping;
+      renderer.toneMappingExposure = 1.02;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+      this.qualityPreset = detectDefaultQualityPreset(renderer);
+      this.pmrem = new PMREMGenerator(renderer);
+
+      // Build immediate fallback PMREM from procedural TSL sky so frame 1 PBR looks grounded
+      await this.initFallbackEnvMap(renderer);
 
       this.postProcessing = new PostProcessingPipeline(
-        this.renderer,
+        renderer,
         this.scene,
         this.tacticalCamera,
         this.width,
@@ -388,52 +602,315 @@ export class WorldRenderer implements IWorldRenderer {
       this.postProcessing.setAtmosphere(this.sunDir, SKY_HORIZON_COLOR);
 
       this.applyQualityPresetSettings(this.qualityPreset);
+      this.initialized = true;
+
+      // Load Poly Haven 2k late-afternoon HDRI, cloud shadow mask, and outer vista albedo asynchronously
+      void this.loadSkyHdriAndEnv(renderer);
+      void this.loadCloudShadowMask();
+      void this.loadVistaTexture();
     } catch (err) {
-      this.webglFailed = true;
+      this.rendererFailed = true;
       this.renderer = null;
-      console.warn('[WorldRenderer] WebGL2 unavailable, running in headless fallback mode:', err);
+      this.initialized = true;
+      console.warn('[WorldRenderer] WebGPU/WebGL2 initialization failed, running headless fallback:', err);
     }
+  }
+
+  private async initFallbackEnvMap(renderer: WebGPURenderer): Promise<void> {
+    const envScene = new THREE.Scene();
+    const envSky = createFallbackGradientSkyDome(this.sunDir);
+    envSky.scale.setScalar(0.15);
+    envScene.add(envSky);
+
+    const groundGeo = new THREE.SphereGeometry(60, 16, 8, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5);
+    const groundMat = new THREE.MeshBasicMaterial({ color: 0x3b422f, side: THREE.BackSide });
+    envScene.add(new THREE.Mesh(groundGeo, groundMat));
+
+    const pmrem = this.pmrem ?? new PMREMGenerator(renderer);
+    this.pmrem = pmrem;
+    try {
+      const rt = await pmrem.fromSceneAsync(envScene, 0, 0.1, 250);
+      if (!this.disposed && rt?.texture?.isTexture) {
+        rt.texture.userData.sharedTexture = true;
+        this.envRT = rt;
+        this.scene.environment = rt.texture;
+        this.scene.environmentIntensity = 0.48;
+        this.units.setEnvMap(rt.texture);
+        this.buildings.setEnvMap(rt.texture);
+        this.terrain.setEnvMap(rt.texture);
+      } else if (rt) {
+        this.deferDispose(() => rt.dispose());
+      }
+    } catch (err) {
+      console.warn('[WorldRenderer] Fallback PMREM generation failed:', err);
+    } finally {
+      // Defer envScene disposal so no active BindGroup references deleted helper meshes
+      this.deferDispose(() => disposeObject3D(envScene));
+    }
+  }
+
+  private async loadSkyHdriAndEnv(renderer: WebGPURenderer): Promise<void> {
+    try {
+      const buffer = await loadBinaryAsset(SKY_HDRI_URL);
+      if (this.disposed || this.renderer !== renderer) return;
+
+      const hdrLoader = new HDRLoader();
+      hdrLoader.setDataType(THREE.HalfFloatType);
+      const texData = hdrLoader.parse(buffer) as {
+        width: number;
+        height: number;
+        data: Uint16Array | Float32Array;
+        type?: THREE.TextureDataType;
+      };
+
+      if (
+        !texData ||
+        !texData.data ||
+        !(texData.width > 0) ||
+        !(texData.height > 0) ||
+        texData.data.length < texData.width * texData.height * 4
+      ) {
+        console.warn('[WorldRenderer] Invalid HDRI texture payload; keeping gradient sky fallback.');
+        return;
+      }
+
+      const hdrTex = new THREE.DataTexture(
+        texData.data,
+        texData.width,
+        texData.height,
+        THREE.RGBAFormat,
+        texData.type ?? THREE.HalfFloatType
+      );
+      hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+      hdrTex.colorSpace = THREE.LinearSRGBColorSpace;
+      hdrTex.minFilter = THREE.LinearFilter;
+      hdrTex.magFilter = THREE.LinearFilter;
+      hdrTex.generateMipmaps = false;
+      hdrTex.flipY = true;
+      hdrTex.userData.sharedTexture = true;
+      hdrTex.needsUpdate = true;
+
+      // Reuse the singleton PMREMGenerator (disposing an intermediate instance breaks subsequent PMREM calls!)
+      const pmrem = this.pmrem ?? new PMREMGenerator(renderer);
+      this.pmrem = pmrem;
+      const pmremEquirect = pmrem as unknown as {
+        fromEquirectangularAsync?: (tex: THREE.Texture) => Promise<THREE.RenderTarget>;
+        fromEquirectangular: (tex: THREE.Texture) => THREE.RenderTarget;
+      };
+      const nextEnvRT =
+        typeof pmremEquirect.fromEquirectangularAsync === 'function'
+          ? await pmremEquirect.fromEquirectangularAsync(hdrTex)
+          : pmremEquirect.fromEquirectangular(hdrTex);
+
+      if (this.disposed || this.renderer !== renderer) {
+        this.deferDispose(() => {
+          nextEnvRT?.dispose();
+          hdrTex.dispose();
+        });
+        return;
+      }
+
+      const prevEnv = this.envRT;
+      const prevHdr = this.skyHdrTex;
+      this.skyHdrTex = hdrTex;
+      this.scene.background = hdrTex;
+      this.scene.backgroundIntensity = 0.96;
+
+      if (nextEnvRT?.texture?.isTexture) {
+        nextEnvRT.texture.userData.sharedTexture = true;
+        this.envRT = nextEnvRT;
+        this.scene.environment = nextEnvRT.texture;
+        this.scene.environmentIntensity = 0.48;
+        this.units.setEnvMap(nextEnvRT.texture);
+        this.buildings.setEnvMap(nextEnvRT.texture);
+        this.terrain.setEnvMap(nextEnvRT.texture);
+      }
+
+      // Defer removal disposal of the temporary gradient sky dome, previous envRT, and previous HDRI
+      if (this.fallbackSkyDome) {
+        const oldDome = this.fallbackSkyDome;
+        this.fallbackSkyDome = null;
+        this.scene.remove(oldDome);
+        this.deferDispose(() => disposeObject3D(oldDome));
+      }
+
+      if (prevEnv) {
+        this.deferDispose(() => prevEnv.dispose());
+      }
+      if (prevHdr) {
+        this.deferDispose(() => prevHdr.dispose());
+      }
+    } catch (err) {
+      console.warn('[WorldRenderer] Could not load sky_afternoon.hdr, keeping gradient sky fallback:', err);
+    }
+  }
+
+  private async loadCloudShadowMask(): Promise<void> {
+    try {
+      const buffer = await loadBinaryAsset(CLOUD_SHADOW_URL);
+      const blob = new Blob([buffer], { type: 'image/webp' });
+      const bitmap = await createImageBitmap(blob, { imageOrientation: 'none' });
+      if (this.disposed) {
+        bitmap.close();
+        return;
+      }
+      const tex = new THREE.Texture(bitmap);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.LinearSRGBColorSpace;
+      tex.flipY = false;
+      tex.generateMipmaps = true;
+      tex.anisotropy = 2;
+      tex.userData.sharedTexture = true;
+      tex.needsUpdate = true;
+
+      const prevCloud = this.cloudShadowTex;
+      this.cloudShadowTex = tex;
+      const terrainHooks = this.terrain as unknown as SubRendererHooks;
+      terrainHooks.setCloudShadow?.(tex, this.cloudOffsetUniform);
+      if (prevCloud) {
+        this.deferDispose(() => prevCloud.dispose());
+      }
+    } catch (err) {
+      console.warn('[WorldRenderer] Cloud shadow mask unavailable:', err);
+    }
+  }
+
+  private async loadVistaTexture(): Promise<void> {
+    try {
+      const buffer = await loadBinaryAsset(PBR_TEXTURE_ASSETS.ground_field.albedo);
+      const blob = new Blob([buffer], { type: 'image/webp' });
+      const bitmap = await createImageBitmap(blob, { imageOrientation: 'none' });
+      if (this.disposed) {
+        bitmap.close();
+        return;
+      }
+      const tex = new THREE.Texture(bitmap);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.flipY = false;
+      tex.generateMipmaps = true;
+      tex.anisotropy = this.renderer ? Math.min(8, this.renderer.getMaxAnisotropy()) : 4;
+      tex.userData.sharedTexture = true;
+      tex.needsUpdate = true;
+
+      const prevMap = this.vistaMap;
+      this.vistaMap = tex;
+      this.vistaMat.map = tex;
+      this.vistaMat.needsUpdate = true;
+      if (prevMap) {
+        this.deferDispose(() => prevMap.dispose());
+      }
+    } catch (err) {
+      console.warn('[WorldRenderer] Vista field texture unavailable, keeping vertex-colored ridges:', err);
+    }
+  }
+
+  private disposeCsmShadow(immediate = false): void {
+    if (!this.csmShadowNode) return;
+    const csm = this.csmShadowNode;
+    this.csmShadowNode = null;
+    this.sunLight.shadow.shadowNode = undefined;
+    const cleanup = (): void => {
+      try {
+        if (csm.lights.length > 0 && csm.lights[0].parent) {
+          csm.dispose();
+        } else {
+          for (const l of csm.lights) {
+            l.parent?.remove(l.target);
+            l.parent?.remove(l);
+          }
+        }
+      } catch (err) {
+        console.warn('[WorldRenderer] Non-fatal error disposing CSMShadowNode:', err);
+      }
+    };
+    if (immediate) {
+      cleanup();
+    } else {
+      this.deferDispose(cleanup);
+    }
+  }
+
+  private configureShadowsForPreset(preset: QualityPreset): void {
+    const wantsCsm = (preset === 'AAA' || preset === 'STANDARD') && !this.csmDisabled && this.renderer !== null;
+    const targetShadowRes = wantsCsm ? 2048 : preset === 'KOMPAKT' ? 1024 : 2048;
+
+    if (wantsCsm && !this.csmShadowNode) {
+      try {
+        this.sunLight.shadow.mapSize.set(targetShadowRes, targetShadowRes);
+        this.sunLight.shadow.camera.near = 10;
+        this.sunLight.shadow.camera.far = 360;
+        this.sunLight.shadow.bias = -0.0003;
+        this.sunLight.shadow.normalBias = 0.03;
+
+        const csm = new CSMShadowNode(this.sunLight, {
+          cascades: 3,
+          maxFar: 220,
+          mode: 'practical',
+          lightMargin: 40,
+        });
+        csm.fade = true;
+        this.sunLight.shadow.shadowNode = csm;
+        this.csmShadowNode = csm;
+        this.shadowMapResolution = targetShadowRes;
+        this.sunLight.shadow.needsUpdate = true;
+      } catch (err) {
+        console.warn('[WorldRenderer] CSMShadowNode unavailable, falling back to single 2048 shadow map:', err);
+        this.csmDisabled = true;
+        this.disposeCsmShadow();
+      }
+    } else if (!wantsCsm && this.csmShadowNode) {
+      this.disposeCsmShadow();
+    }
+
+    if (!this.csmShadowNode && this.shadowMapResolution !== targetShadowRes) {
+      this.shadowMapResolution = targetShadowRes;
+      this.sunLight.shadow.mapSize.set(targetShadowRes, targetShadowRes);
+      if (this.sunLight.shadow.map) {
+        const oldShadowMap = this.sunLight.shadow.map;
+        this.sunLight.shadow.map = null;
+        this.deferDispose(() => oldShadowMap.dispose());
+      }
+      this.sunLight.shadow.needsUpdate = true;
+    }
+  }
+
+  private sampleSurfaceHeight(x: number, z: number): number {
+    const t = this.terrain as unknown as SubRendererHooks;
+    if (typeof t.getVisualSurfaceHeightAt === 'function') {
+      return t.getVisualSurfaceHeightAt(x, z);
+    }
+    return this.terrain.getHeightAt(x, z);
   }
 
   private applyQualityPresetSettings(preset: QualityPreset): void {
     this.qualityPreset = preset;
 
-    // 1. Update post-processing pipeline & DPR
     this.postProcessing?.setPreset(preset);
-    const effDpr = this.postProcessing?.getEffectivePixelRatio() ?? 1;
-    this.dustMat.uniforms.uPixelRatio.value = effDpr;
-    this.dustPoints.visible = preset !== 'KOMPAKT';
+    this.dustSystem.mesh.visible = preset !== 'KOMPAKT';
 
-    // 2. Update shadow map resolution cleanly (dispose old GPU shadow RT so Three.js reallocates)
-    const targetShadowRes = shadowMapSizeForPreset(preset);
-    if (this.shadowMapResolution !== targetShadowRes) {
-      this.shadowMapResolution = targetShadowRes;
-      this.sunLight.shadow.mapSize.set(targetShadowRes, targetShadowRes);
-      if (this.sunLight.shadow.map) {
-        this.sunLight.shadow.map.dispose();
-        this.sunLight.shadow.map = null;
-      }
-      this.sunLight.shadow.needsUpdate = true;
-    }
+    this.configureShadowsForPreset(preset);
 
-    // 3. Zero out flash lights beyond preset cap
     const maxFlashes = activeFlashLimitForPreset(preset);
     for (let i = maxFlashes; i < this.flashPool.length; i++) {
       this.flashPool[i].light.intensity = 0;
+      this.flashPool[i].light.visible = false;
       this.flashPool[i].age = this.flashPool[i].life;
     }
 
-    // 4. Anisotropy & Phase 2 sub-renderer hooks (runtime-guarded)
-    const hwMaxAniso = this.renderer ? this.renderer.capabilities.getMaxAnisotropy() : 4;
+    const hwMaxAniso = this.renderer ? this.renderer.getMaxAnisotropy() : 4;
     const targetAniso =
       preset === 'AAA' ? Math.min(16, hwMaxAniso) : preset === 'STANDARD' ? Math.min(8, hwMaxAniso) : 2;
-    this.apronMap.anisotropy = targetAniso;
-    this.apronBumpMap.anisotropy = Math.min(4, targetAniso);
+    if (this.vistaMap) {
+      this.vistaMap.anisotropy = targetAniso;
+    }
 
-    const subRenderers: Phase2SubRendererHooks[] = [
-      this.terrain as unknown as Phase2SubRendererHooks,
-      this.buildings as unknown as Phase2SubRendererHooks,
-      this.units as unknown as Phase2SubRendererHooks,
+    const subRenderers: SubRendererHooks[] = [
+      this.terrain as unknown as SubRendererHooks,
+      this.buildings as unknown as SubRendererHooks,
+      this.units as unknown as SubRendererHooks,
     ];
     for (const sub of subRenderers) {
       if (typeof sub.setMaxAnisotropy === 'function') {
@@ -457,6 +934,10 @@ export class WorldRenderer implements IWorldRenderer {
     return 'PERSPECTIVE';
   }
 
+  public getCameraYaw(): number {
+    return this.yaw;
+  }
+
   /** Optional exact heightmap binding when simulation exposes raw arrays. */
   public setRawTerrain(heights: Float32Array, surface: Uint8Array): void {
     this.terrain.setRawTerrain(heights, surface);
@@ -472,7 +953,6 @@ export class WorldRenderer implements IWorldRenderer {
 
     if (this.postProcessing) {
       this.postProcessing.resize(this.width, this.height, window.devicePixelRatio || 1);
-      this.dustMat.uniforms.uPixelRatio.value = this.postProcessing.getEffectivePixelRatio();
     } else if (this.renderer) {
       this.renderer.setSize(this.width, this.height, false);
     }
@@ -487,7 +967,6 @@ export class WorldRenderer implements IWorldRenderer {
   private applyCameraTransform(shakeX: number, shakeZ: number): void {
     const groundY = this.sampleSurfaceHeight(this.targetX, this.targetZ);
 
-    // Zoom-coupled dolly distance + smooth pitch transition (overview -> cinematic close-up)
     const dist = DOLLY_BASE_DIST / Math.max(MIN_ZOOM, this.zoom);
     const rawT = Math.max(0, Math.min(1, (this.zoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM)));
     const smoothZoomT = rawT * rawT * (3 - 2 * rawT);
@@ -507,10 +986,19 @@ export class WorldRenderer implements IWorldRenderer {
     this.tacticalCamera.lookAt(this.targetX + shakeX, groundY, this.targetZ + shakeZ);
     this.tacticalCamera.updateMatrixWorld();
 
-    // Keep physical sky dome centered on camera
-    this.skyDome.position.copy(this.tacticalCamera.position);
+    if (this.fallbackSkyDome) {
+      this.fallbackSkyDome.position.copy(this.tacticalCamera.position);
+    }
 
-    // Zoom-adaptive shadow frustum with TRUE light-space texel snapping (zero diagonal pan shimmer!)
+    if (this.csmShadowNode) {
+      // Keep directional sun vector anchored cleanly for CSM cascade orientation
+      this.sunLight.target.position.set(this.targetX, groundY, this.targetZ);
+      this.sunLight.position.copy(this.sunLight.target.position).addScaledVector(this.sunDir, SUN_LIGHT_DISTANCE);
+      this.sunLight.target.updateMatrixWorld();
+      return;
+    }
+
+    // Standard single-shadow-map fallback with light-space texel snapping
     const s = Math.max(42, Math.min(120, 128 / Math.max(MIN_ZOOM, this.zoom)));
     if (Math.abs(s - this.lastShadowHalfExtent) > 1.2) {
       this.lastShadowHalfExtent = s;
@@ -540,12 +1028,32 @@ export class WorldRenderer implements IWorldRenderer {
     this.sunLight.target.updateMatrixWorld();
   }
 
+  private updateDustSystem(anchorX: number, anchorY: number, anchorZ: number, camera: THREE.Camera): void {
+    if (!this.dustSystem.mesh.visible) return;
+    const { baseX, baseY, baseZ, phase, scale } = this.dustSystem.seeds;
+    const q = camera.quaternion;
+    const t = this.elapsedSec;
+
+    for (let i = 0; i < DUST_PARTICLE_COUNT; i++) {
+      const p = phase[i];
+      const rx = wrapCoord(baseX[i] + t * (1.25 + (p / (Math.PI * 2)) * 0.85) - anchorX, DUST_BOX_W);
+      const ry = wrapCoord(baseY[i] + Math.sin(t * 0.55 + p) * 1.15 - anchorY, DUST_BOX_H);
+      const rz = wrapCoord(baseZ[i] + t * 0.42 - anchorZ, DUST_BOX_W);
+
+      this.dustPos.set(anchorX + rx, Math.max(0.45, anchorY + ry + 8.5), anchorZ + rz);
+      const s = scale[i];
+      this.dustScale.set(s, s, 1);
+      this.dustMatrix.compose(this.dustPos, q, this.dustScale);
+      this.dustSystem.mesh.setMatrixAt(i, this.dustMatrix);
+    }
+    this.dustSystem.mesh.instanceMatrix.needsUpdate = true;
+  }
+
   private updateFlashLights(dtSec: number): void {
     const flashes = this.units.consumeFlashEvents();
     const maxActive = activeFlashLimitForPreset(this.qualityPreset);
 
     if (flashes.length > 0 && maxActive > 0) {
-      // Assign strongest combat flashes first across up to 4 pooled lights
       flashes.sort((a, b) => b.intensity - a.intensity);
       const count = Math.min(flashes.length, maxActive);
 
@@ -576,6 +1084,7 @@ export class WorldRenderer implements IWorldRenderer {
           targetSlot.peakIntensity = ev.intensity;
           targetSlot.life = ev.life;
           targetSlot.age = 0;
+          targetSlot.light.visible = true;
         }
       }
     }
@@ -584,19 +1093,64 @@ export class WorldRenderer implements IWorldRenderer {
       const slot = this.flashPool[i];
       if (i >= maxActive || slot.age >= slot.life) {
         slot.light.intensity = 0;
+        slot.light.visible = false;
       } else {
         slot.age += dtSec;
         const t = Math.max(0, 1 - slot.age / Math.max(0.01, slot.life));
-        slot.light.intensity = slot.peakIntensity * t * t;
+        const intensity = slot.peakIntensity * t * t;
+        slot.light.intensity = intensity;
+        slot.light.visible = intensity > 0.01;
       }
     }
   }
 
-  public update(snapshot: RenderSnapshot, dtSec: number): void {
+  private renderSceneWithCamera(camera: THREE.PerspectiveCamera, fpvActive: boolean): void {
+    if (!this.renderer) return;
+    try {
+      if (this.postProcessing) {
+        this.postProcessing.render(camera, fpvActive);
+      } else {
+        this.renderer.render(this.scene, camera);
+      }
+    } catch (err) {
+      if (this.csmShadowNode) {
+        console.warn('[WorldRenderer] Render failed with CSMShadowNode active; falling back to single shadow map:', err);
+        this.csmDisabled = true;
+        this.disposeCsmShadow();
+        this.configureShadowsForPreset(this.qualityPreset);
+        try {
+          this.renderer.render(this.scene, camera);
+          return;
+        } catch (innerErr) {
+          console.warn('[WorldRenderer] Secondary render fallback failed:', innerErr);
+        }
+      } else {
+        console.warn('[WorldRenderer] Frame render error:', err);
+      }
+    }
+  }
+
+  public update(
+    snapshot: RenderSnapshot,
+    dtSec: number,
+    dirtyChunks?: number[],
+    impactDecals?: ImpactDecalEvent[]
+  ): void {
+    this.tickDeferredDisposals();
+    const nowMs = performance.now();
+    if (this.lastStatsTimeMs > 0) {
+      const rawMs = Math.max(0.5, nowMs - this.lastStatsTimeMs);
+      this.smoothedFrameMs = this.smoothedFrameMs * 0.9 + rawMs * 0.1;
+      this.smoothedFps = this.smoothedFps * 0.9 + Math.min(240, 1000 / rawMs) * 0.1;
+    }
+    this.lastStatsTimeMs = nowMs;
+
     const safeDt = Math.min(0.05, Math.max(0.001, dtSec));
-    this.lastSnapshot = snapshot;
     if (!snapshot.paused) {
       this.elapsedSec += safeDt;
+      // Gentle late-afternoon westerly cloud drift
+      this.cloudOffsetUniform.value.x = (this.cloudOffsetUniform.value.x + safeDt * 0.0085) % 1;
+      this.cloudOffsetUniform.value.y = (this.cloudOffsetUniform.value.y + safeDt * 0.0038) % 1;
     }
 
     // Smooth camera damping
@@ -618,21 +1172,35 @@ export class WorldRenderer implements IWorldRenderer {
     const activeFpvId = fpvDrone ? fpvDrone.id : null;
     const fpvActive = activeFpvId !== null;
 
+    // Forward Wave 1 dirty chunk indices & impact decals without cloning on idle frames
+    const terrainHooks = this.terrain as unknown as SubRendererHooks;
+    const hasDirty = Boolean(dirtyChunks && dirtyChunks.length > 0);
+    if (hasDirty && typeof terrainHooks.applyDirtyChunks === 'function') {
+      terrainHooks.applyDirtyChunks(dirtyChunks!);
+    }
+    if (impactDecals && impactDecals.length > 0) {
+      if (typeof terrainHooks.applyImpactDecals === 'function') {
+        terrainHooks.applyImpactDecals(impactDecals);
+      } else if (typeof terrainHooks.stampTrackDecal === 'function') {
+        for (let i = 0; i < impactDecals.length; i++) {
+          const ev = impactDecals[i];
+          terrainHooks.stampTrackDecal(ev.x, ev.z, ev.rotation, 0, 0, ev.kind, ev.radius);
+        }
+      }
+    }
+
+    const terrainSnap =
+      hasDirty && typeof terrainHooks.applyDirtyChunks !== 'function'
+        ? { ...snapshot, dirtyChunkIndices: dirtyChunks! }
+        : snapshot;
+
     // Update terrain, enterable buildings, units, effects, combat flash lights
-    this.terrain.update(snapshot, safeDt, fpvActive);
+    this.terrain.update(terrainSnap, safeDt, fpvActive);
     this.buildings.update(snapshot.worldBuildings);
     this.units.update(snapshot, safeDt, activeFpvId);
     this.updateFlashLights(safeDt);
     this.overlay.update(snapshot, safeDt);
     this.overlay.group.visible = !fpvActive;
-
-    // Update drifting dust motes volume anchor & time
-    this.dustMat.uniforms.uTime.value = this.elapsedSec;
-    (this.dustMat.uniforms.uAnchor.value as THREE.Vector3).set(
-      fpvDrone ? fpvDrone.x : this.targetX,
-      fpvDrone ? fpvDrone.y : this.sampleSurfaceHeight(this.targetX, this.targetZ),
-      fpvDrone ? fpvDrone.z : this.targetZ
-    );
 
     // Subtle micro screen-shake on nearby artillery/FPV blasts
     const shakeAmp = this.units.consumeShake();
@@ -655,20 +1223,20 @@ export class WorldRenderer implements IWorldRenderer {
       const euler = new THREE.Euler(fpvDrone.pitch, fpvDrone.yaw + Math.PI, bank, 'YXZ');
       this.fpvCamera.quaternion.setFromEuler(euler);
       this.fpvCamera.updateMatrixWorld();
-      this.skyDome.position.copy(this.fpvCamera.position);
-
-      if (this.postProcessing) {
-        this.postProcessing.render(this.fpvCamera, true);
-      } else {
-        this.renderer?.render(this.scene, this.fpvCamera);
+      if (this.fallbackSkyDome) {
+        this.fallbackSkyDome.position.copy(this.fpvCamera.position);
       }
+      this.updateDustSystem(fpvDrone.x, fpvDrone.y, fpvDrone.z, this.fpvCamera);
+      this.renderSceneWithCamera(this.fpvCamera, true);
     } else {
       this.applyCameraTransform(shakeX, shakeZ);
-      if (this.postProcessing) {
-        this.postProcessing.render(this.tacticalCamera, false);
-      } else {
-        this.renderer?.render(this.scene, this.tacticalCamera);
-      }
+      this.updateDustSystem(
+        this.targetX,
+        this.sampleSurfaceHeight(this.targetX, this.targetZ),
+        this.targetZ,
+        this.tacticalCamera
+      );
+      this.renderSceneWithCamera(this.tacticalCamera, false);
     }
   }
 
@@ -682,7 +1250,6 @@ export class WorldRenderer implements IWorldRenderer {
     const w = Math.max(1, rect.width || this.width);
     const h = Math.max(1, rect.height || this.height);
 
-    // Check camera view-space Z first so behind-camera points never mirror into positive NDC
     this.projVec.set(x, y, z).applyMatrix4(cam.matrixWorldInverse);
     const inFront = this.projVec.z < -0.1;
     this.projVec.applyMatrix4(cam.projectionMatrix);
@@ -756,7 +1323,6 @@ export class WorldRenderer implements IWorldRenderer {
     let hitWorldBuildingId: number | null = null;
     let hitBuildingId: number | null = null;
 
-    // 1. Check vehicles in screen space (generous pick radius for smooth trackpad clicks)
     let bestVehDist = 30;
     let bestVehId: number | null = null;
     for (const v of snapshot.vehicles) {
@@ -771,7 +1337,6 @@ export class WorldRenderer implements IWorldRenderer {
     }
     if (bestVehId !== null) hitVehicleIds.push(bestVehId);
 
-    // 2. Check squads by center badge and member proximity
     let bestSqDist = 30;
     let bestSqId: number | null = null;
     for (const sq of snapshot.squads) {
@@ -787,7 +1352,6 @@ export class WorldRenderer implements IWorldRenderer {
     }
     if (bestSqId !== null) hitSquadIds.push(bestSqId);
 
-    // Also allow clicking individual soldier within squad
     if (hitSquadIds.length === 0) {
       let bestSolDist = 20;
       for (const s of snapshot.soldiers) {
@@ -803,7 +1367,6 @@ export class WorldRenderer implements IWorldRenderer {
       if (bestSqId !== null) hitSquadIds.push(bestSqId);
     }
 
-    // 3. World & base building hit check (padded +2.5m for reliable clicking on HQ/Kaserne/Fabrik/etc.)
     if (worldPoint) {
       for (const wb of snapshot.worldBuildings) {
         if (wb.collapsed) continue;
@@ -830,7 +1393,6 @@ export class WorldRenderer implements IWorldRenderer {
       }
     }
 
-    // Screen-space fallback for base building roof/signpost clicks
     if (hitBuildingId === null) {
       let bestBldPx = 46;
       for (const b of snapshot.buildings) {
@@ -886,7 +1448,6 @@ export class WorldRenderer implements IWorldRenderer {
   }
 
   public panCamera(dx: number, dz: number): void {
-    // Rotate screen-space pan vector (dx=right, dz=down) by camera yaw so WASD & trackpad match screen axes
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
     const wx = dx * cosY + dz * sinY;
@@ -972,35 +1533,65 @@ export class WorldRenderer implements IWorldRenderer {
     return this.terrain.getTexturedPropModelsCount();
   }
 
-  public getDebugStats(): { webglActive: boolean; drawCalls: number; triangles: number; fpvActive: boolean } {
+  public getRenderStats(): RenderStats {
+    const infoRender = this.renderer?.info.render as
+      | { drawCalls?: number; calls?: number; triangles?: number }
+      | undefined;
+    const active = !this.rendererFailed && this.renderer !== null;
     return {
-      webglActive: !this.webglFailed && this.renderer !== null,
-      drawCalls: this.renderer?.info.render.calls ?? 0,
-      triangles: this.renderer?.info.render.triangles ?? 0,
+      backend: this.backend,
+      fps: Math.round(this.smoothedFps),
+      frameMs: Math.round(this.smoothedFrameMs * 10) / 10,
+      drawCalls: infoRender?.drawCalls ?? infoRender?.calls ?? 0,
+      triangles: infoRender?.triangles ?? 0,
+      renderWidth: this.canvas.width,
+      renderHeight: this.canvas.height,
+      webglActive: active,
+      rendererActive: active,
+    };
+  }
+
+  public getDebugStats(): RenderStats & { fpvActive: boolean } {
+    return {
+      ...this.getRenderStats(),
       fpvActive: this.activeFpvDroneId !== null,
     };
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.scene.environment = null;
+    this.scene.background = null;
+    this.disposeCsmShadow(true);
     this.postProcessing?.dispose();
     this.postProcessing = null;
     this.terrain.dispose();
     this.buildings.dispose();
     this.units.dispose();
     this.overlay.dispose();
-    this.skyDome.geometry.dispose();
-    this.skyDome.material.dispose();
-    this.apronMesh.geometry.dispose();
-    (this.apronMesh.material as THREE.Material).dispose();
-    this.apronMap.dispose();
-    this.apronBumpMap.dispose();
-    this.dustGeo.dispose();
-    this.dustMat.dispose();
+    if (this.fallbackSkyDome) {
+      this.scene.remove(this.fallbackSkyDome);
+      disposeObject3D(this.fallbackSkyDome);
+      this.fallbackSkyDome = null;
+    }
+    disposeObject3D(this.vistaMesh);
+    this.vistaMap?.dispose();
+    this.vistaMap = null;
+    this.dustSystem.geometry.dispose();
+    this.dustSystem.material.dispose();
+    this.cloudShadowTex?.dispose();
+    this.cloudShadowTex = null;
+    this.skyHdrTex?.dispose();
+    this.skyHdrTex = null;
     this.envRT?.dispose();
     this.envRT = null;
+    this.pmrem?.dispose();
+    this.pmrem = null;
+    this.flushDeferredDisposals();
     this.renderer?.dispose();
     this.renderer = null;
-    void this.lastSnapshot;
+    const win = window as unknown as { __scarplineStats?: () => RenderStats };
+    delete win.__scarplineStats;
   }
 }
 

@@ -1,4 +1,5 @@
 import { getTranslations } from '../i18n/translations';
+import { natoIcon } from './natoIcons';
 import type { Language, RenderSnapshot, Vec2 } from '../sim/types';
 import type { TutorialBeacon } from '../view/api';
 
@@ -416,8 +417,8 @@ export class TutorialController {
       this.container.innerHTML = `
         <section class="tutorial-done-card panel-glass interactive" data-testid="tutorial-complete-card">
           <div class="tutorial-badge-row">
-            <span class="badge badge-rescue">🎓 ${escapeHtml(t.tutorial.badge)}</span>
-            <span class="tutorial-step-count">6 / 6 ✓</span>
+            <span class="badge badge-rescue">${natoIcon('TARGET', 'badge-ico')}${escapeHtml(t.tutorial.badge)}</span>
+            <span class="tutorial-step-count icon-label-row">6 / 6 ${natoIcon('CHECK', 'btn-ico')}</span>
           </div>
           <h3>${escapeHtml(t.tutorial.doneTitle)}</h3>
           <p>${escapeHtml(t.tutorial.doneBody)}</p>
@@ -450,7 +451,7 @@ export class TutorialController {
     this.container.innerHTML = `
       <aside class="tutorial-card panel-glass interactive ${allDone ? 'step-done' : ''}" data-testid="tutorial-card">
         <div class="tutorial-badge-row">
-          <span class="badge badge-alert">🎓 ${escapeHtml(t.tutorial.badge)}</span>
+          <span class="badge badge-alert">${natoIcon('TARGET', 'badge-ico')}${escapeHtml(t.tutorial.badge)}</span>
           <span class="tutorial-step-count">${escapeHtml(t.tutorial.stepOf.replace('{n}', String(this.step + 1)))}</span>
         </div>
         <div class="tut-progress">${progressDots}</div>
@@ -458,11 +459,11 @@ export class TutorialController {
         <p class="tutorial-hint">${escapeHtml(stepData.hint)}</p>
         <ul class="tutorial-goals">
           <li class="${goals[0] ? 'done' : ''}">
-            <span class="goal-check">${goals[0] ? '✓' : '○'}</span>
+            <span class="goal-check">${natoIcon(goals[0] ? 'CHECK' : 'DOT', 'badge-ico-only')}</span>
             <span>${escapeHtml(stepData.goals[0])}</span>
           </li>
           <li class="${goals[1] ? 'done' : ''}">
-            <span class="goal-check">${goals[1] ? '✓' : '○'}</span>
+            <span class="goal-check">${natoIcon(goals[1] ? 'CHECK' : 'DOT', 'badge-ico-only')}</span>
             <span>${escapeHtml(stepData.goals[1])}</span>
           </li>
         </ul>

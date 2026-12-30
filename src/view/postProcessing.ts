@@ -1,13 +1,50 @@
 import * as THREE from 'three';
-import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
-import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
-import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ao } from 'three/examples/jsm/tsl/display/GTAONode.js';
+import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
+import { denoise } from 'three/examples/jsm/tsl/display/DenoiseNode.js';
+import { smaa } from 'three/examples/jsm/tsl/display/SMAANode.js';
+import {
+  float,
+  luminance,
+  max,
+  mix,
+  mrt,
+  normalView,
+  output,
+  pass,
+  smoothstep,
+  uniform,
+  uv,
+  vec2,
+  vec3,
+  vec4,
+  type ShaderNodeObject,
+} from 'three/tsl';
+import { PostProcessing, type Node, type TextureNode, type WebGPURenderer } from 'three/webgpu';
 import type { QualityPreset } from './api';
 
 export const QUALITY_STORAGE_KEY = 'scarpline_quality';
+
+// Unified late-afternoon aerial haze constants shared with scene.ts
+export const HAZE_COLOR_HEX = 0xaeb9be;
+export const HAZE_FOG_NEAR = 230;
+export const HAZE_FOG_FAR = 880;
+export const HAZE_FOG_DENSITY = 0.00058;
+export const HAZE_START = 230;
+export const HAZE_END = 880;
+export const HAZE_HEIGHT_FALLOFF = 0.032;
+
+const MAX_DPR_BY_PRESET: Record<QualityPreset, number> = {
+  AAA: 1.5,
+  STANDARD: 1.25,
+  KOMPAKT: 1.0,
+};
+
+const MAX_PIXELS_BY_PRESET: Record<QualityPreset, number> = {
+  AAA: 2_800_000,
+  STANDARD: 2_000_000,
+  KOMPAKT: 1_200_000,
+};
 
 export function parseQualityPreset(raw: string | null | undefined): QualityPreset | null {
   if (!raw) return null;
@@ -19,13 +56,84 @@ export function parseQualityPreset(raw: string | null | undefined): QualityPrese
 }
 
 /**
+ * Computes capped DPR keeping total rendered pixels within preset budget on Retina/5K displays.
+ */
+export function computeCappedPixelRatio(
+  width: number,
+  height: number,
+  baseDpr: number,
+  preset: QualityPreset
+): number {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const maxDpr = MAX_DPR_BY_PRESET[preset];
+  const maxPixels = MAX_PIXELS_BY_PRESET[preset];
+  const dprCapped = Math.min(Math.max(1, baseDpr), maxDpr);
+  const pixelBudgetDpr = Math.sqrt(maxPixels / (safeW * safeH));
+  return Math.max(0.5, Math.min(dprCapped, pixelBudgetDpr));
+}
+
+function isSoftwareGpuName(name: string): boolean {
+  return /swiftshader|llvmpipe|software|mesa offscreen|angle.*swiftshader|microsoft basic render/i.test(name);
+}
+
+function extractRendererLabel(probe: WebGLRenderingContext | WebGL2RenderingContext | WebGPURenderer | null): string {
+  if (!probe) return '';
+
+  // WebGPURenderer path (inspect WebGPU adapterInfo or underlying WebGL2 fallback context)
+  if ('backend' in probe && probe.backend && typeof probe.backend === 'object') {
+    const backend = probe.backend as {
+      isWebGPUBackend?: boolean;
+      device?: { adapterInfo?: { description?: string; vendor?: string; architecture?: string } };
+      gl?: WebGLRenderingContext | WebGL2RenderingContext;
+    };
+    const info = backend.device?.adapterInfo;
+    if (info) {
+      const label = [info.vendor, info.architecture, info.description].filter(Boolean).join(' ').trim();
+      if (label) return label;
+    }
+    if (backend.gl) {
+      return extractRendererLabel(backend.gl);
+    }
+    if (typeof probe.getContext === 'function') {
+      try {
+        const ctx = probe.getContext() as unknown as WebGLRenderingContext | WebGL2RenderingContext | null;
+        if (ctx && typeof ctx.getParameter === 'function') {
+          return extractRendererLabel(ctx);
+        }
+      } catch {
+        // ignore WebGPU non-GL context
+      }
+    }
+    return '';
+  }
+
+  // WebGL / WebGL2 context path
+  const gl = probe as WebGLRenderingContext | WebGL2RenderingContext;
+  if (typeof gl.getParameter !== 'function') return '';
+  let rendererStr = '';
+  try {
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    if (dbg) {
+      rendererStr = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+    }
+    if (!rendererStr) {
+      rendererStr = String(gl.getParameter(gl.RENDERER) || '');
+    }
+  } catch {
+    rendererStr = '';
+  }
+  return rendererStr;
+}
+
+/**
  * Detects the best initial rendering quality tier:
  * 1. Explicit URL param `?quality=aaa|standard|kompakt`
  * 2. Persisted `localStorage.getItem('scarpline_quality')`
- * 3. GPU renderer probe via `WEBGL_debug_renderer_info` (auto-KOMPAKT on SwiftShader / software GL)
+ * 3. GPU renderer probe via WebGPU adapterInfo or WebGL2 debug renderer info
  */
 export function detectDefaultQualityPreset(
-  gl: WebGLRenderingContext | WebGL2RenderingContext | null
+  probe: WebGLRenderingContext | WebGL2RenderingContext | WebGPURenderer | null
 ): QualityPreset {
   try {
     const params = new URLSearchParams(window.location.search);
@@ -42,22 +150,10 @@ export function detectDefaultQualityPreset(
     // ignore storage access errors in strict CSP iframes
   }
 
-  if (!gl) return 'KOMPAKT';
+  if (!probe) return 'KOMPAKT';
 
-  let rendererStr = '';
-  try {
-    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-    if (dbg) {
-      rendererStr = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
-    }
-    if (!rendererStr) {
-      rendererStr = String(gl.getParameter(gl.RENDERER) || '');
-    }
-  } catch {
-    rendererStr = '';
-  }
-
-  if (/swiftshader|llvmpipe|software|mesa offscreen|angle.*swiftshader|microsoft basic render/i.test(rendererStr)) {
+  const rendererStr = extractRendererLabel(probe);
+  if (rendererStr && isSoftwareGpuName(rendererStr)) {
     return 'KOMPAKT';
   }
   if (/intel/i.test(rendererStr) && !/\barc\b/i.test(rendererStr)) {
@@ -66,215 +162,21 @@ export function detectDefaultQualityPreset(
   return 'AAA';
 }
 
-function isTransparentNonAlphaTestMesh(obj: THREE.Object3D): boolean {
-  if (!(obj instanceof THREE.Mesh)) return false;
-  const mat = obj.material;
-  if (!mat) return false;
-  if (Array.isArray(mat)) {
-    return mat.length > 0 && mat.every((m) => m.transparent && !(m.alphaTest > 0));
-  }
-  return mat.transparent && !(mat.alphaTest > 0);
+interface DisposableNode {
+  dispose?: () => void;
 }
 
 /**
- * Half-resolution GTAOPass with strict non-occluder filtering:
- * Hides Sprite, Points, Line, `userData.noAO === true`, and transparent non-alphaTest meshes
- * during the internal MeshNormalMaterial GBuffer pass so smoke, fire, tracers, decals,
- * sky dome, and tactical overlays never stamp solid black AO boxes into the scene.
+ * Single-pass MRT WebGPU/TSL post-processing pipeline (`PostProcessing` in three@0.180.0):
+ * - AAA: MRT (color + normal + depth in 1 geometry pass) -> half-res GTAO + Denoise -> subtle Bloom -> SMAA -> late-afternoon grade + vignette
+ * - STANDARD: Single scenePass -> SMAA -> late-afternoon grade + vignette (NO GTAO, NO Bloom)
+ * - KOMPAKT: Single scenePass -> lightweight late-afternoon grade (NO GTAO, NO Bloom, NO SMAA)
+ *
+ * Unified distance fog is handled via native `scene.fog = new THREE.FogExp2(...)` so terrain,
+ * vegetation, vehicles, billboards, smoke, and outer vista hills always match identically.
  */
-class FilteredGTAOPass extends GTAOPass {
-  private readonly resolutionScale: number;
-  private readonly hiddenObjects: THREE.Object3D[] = [];
-
-  constructor(
-    scene: THREE.Scene,
-    camera: THREE.Camera,
-    width: number,
-    height: number,
-    resolutionScale = 0.5
-  ) {
-    const scaledW = Math.max(1, Math.floor(width * resolutionScale));
-    const scaledH = Math.max(1, Math.floor(height * resolutionScale));
-    super(scene, camera, scaledW, scaledH);
-    this.resolutionScale = resolutionScale;
-  }
-
-  public override setSize(width: number, height: number): void {
-    const scaledW = Math.max(1, Math.floor(width * this.resolutionScale));
-    const scaledH = Math.max(1, Math.floor(height * this.resolutionScale));
-    super.setSize(scaledW, scaledH);
-  }
-
-  private hideNonOccluders(): void {
-    this.hiddenObjects.length = 0;
-    const hideStack: THREE.Object3D[] = [this.scene];
-
-    while (hideStack.length > 0) {
-      const obj = hideStack.pop()!;
-      if (!obj.visible) continue;
-
-      if (
-        obj.userData?.noAO === true ||
-        obj instanceof THREE.Sprite ||
-        obj instanceof THREE.Points ||
-        obj instanceof THREE.Line ||
-        isTransparentNonAlphaTestMesh(obj)
-      ) {
-        obj.visible = false;
-        this.hiddenObjects.push(obj);
-        // Subtree is skipped while parent is hidden
-        continue;
-      }
-
-      const kids = obj.children;
-      for (let i = 0; i < kids.length; i++) {
-        hideStack.push(kids[i]);
-      }
-    }
-  }
-
-  private restoreNonOccluders(): void {
-    for (let i = 0; i < this.hiddenObjects.length; i++) {
-      this.hiddenObjects[i].visible = true;
-    }
-    this.hiddenObjects.length = 0;
-  }
-
-  public override render(
-    renderer: THREE.WebGLRenderer,
-    writeBuffer: THREE.WebGLRenderTarget,
-    readBuffer: THREE.WebGLRenderTarget,
-    deltaTime: number,
-    maskActive: boolean
-  ): void {
-    this.hideNonOccluders();
-    try {
-      super.render(renderer, writeBuffer, readBuffer, deltaTime, maskActive);
-    } finally {
-      this.restoreNonOccluders();
-    }
-  }
-}
-
-/**
- * Single-pass linear-HDR atmospheric finishing shader (runs right before OutputPass):
- * - Physical distance + world-height aerial haze matching sky horizon (only beyond foreground!)
- * - Subtle sun-aligned forward aerial in-scattering along far ridge/horizon
- * - Restrained micro-contrast sharpening on linear luma
- * - Tactical warm-highlight / cool-shadow split-tone
- * - Optical vignette
- */
-const CinematicGradeShader = {
-  name: 'CinematicGradeShader',
-  uniforms: {
-    tDiffuse: { value: null as THREE.Texture | null },
-    tDepth: { value: null as THREE.Texture | null },
-    uHasDepth: { value: 0.0 },
-    uIsFpv: { value: 0.0 },
-    uTexelSize: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
-    uCameraProjectionInverse: { value: new THREE.Matrix4() },
-    uCameraWorldMatrix: { value: new THREE.Matrix4() },
-    uCameraPos: { value: new THREE.Vector3() },
-    uSunDir: { value: new THREE.Vector3(0.75, 0.44, 0.49) },
-    uHorizonColor: { value: new THREE.Color(0x96a8b6) },
-    uSunHazeColor: { value: new THREE.Color(0xffdeb0) },
-    uSharpenAmount: { value: 0.11 },
-    uVignetteAmount: { value: 0.17 },
-  },
-  vertexShader: /* glsl */ `
-    varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: /* glsl */ `
-    uniform sampler2D tDiffuse;
-    uniform sampler2D tDepth;
-    uniform float uHasDepth;
-    uniform float uIsFpv;
-    uniform vec2 uTexelSize;
-    uniform mat4 uCameraProjectionInverse;
-    uniform mat4 uCameraWorldMatrix;
-    uniform vec3 uCameraPos;
-    uniform vec3 uSunDir;
-    uniform vec3 uHorizonColor;
-    uniform vec3 uSunHazeColor;
-    uniform float uSharpenAmount;
-    uniform float uVignetteAmount;
-    varying vec2 vUv;
-
-    float calcLuma(vec3 c) {
-      return dot(c, vec3(0.2126, 0.7152, 0.0722));
-    }
-
-    void main() {
-      vec4 baseSample = texture2D(tDiffuse, vUv);
-      vec3 col = max(baseSample.rgb, vec3(0.0));
-
-      // 1. Subtle 4-tap luma micro-contrast sharpening (keeps architectural masonry & armor crisp)
-      if (uSharpenAmount > 0.001) {
-        vec3 n = texture2D(tDiffuse, vUv + vec2(0.0, uTexelSize.y)).rgb;
-        vec3 s = texture2D(tDiffuse, vUv - vec2(0.0, uTexelSize.y)).rgb;
-        vec3 e = texture2D(tDiffuse, vUv + vec2(uTexelSize.x, 0.0)).rgb;
-        vec3 w = texture2D(tDiffuse, vUv - vec2(uTexelSize.x, 0.0)).rgb;
-        vec3 avg = (n + s + e + w) * 0.25;
-        float detail = clamp(calcLuma(col - avg), -0.14, 0.14);
-        col = max(col + col * (detail * uSharpenAmount * 2.2), vec3(0.0));
-      }
-
-      // 2. Depth + world-height atmospheric aerial perspective (starts BEYOND foreground units)
-      if (uHasDepth > 0.5) {
-        float depth = texture2D(tDepth, vUv).r;
-        if (depth < 0.9998) {
-          vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-          vec4 viewPos = uCameraProjectionInverse * ndc;
-          viewPos /= max(abs(viewPos.w), 0.0001);
-          vec3 worldPos = (uCameraWorldMatrix * viewPos).xyz;
-          vec3 toFrag = worldPos - uCameraPos;
-          float dist = length(toFrag);
-          vec3 viewDir = toFrag / max(dist, 0.001);
-
-          // Keep entire default tactical viewport (incl. upper corners) 100% crisp; subtle haze only on distant horizons
-          float distFactor = smoothstep(205.0, 475.0, dist);
-          float heightAtten = exp(-max(0.0, worldPos.y - 1.5) * 0.036);
-          float haze = clamp(distFactor * (0.55 + 0.45 * heightAtten) * 0.26, 0.0, 0.28);
-
-          float sunScatter = pow(max(dot(viewDir, normalize(uSunDir)), 0.0), 5.0);
-          vec3 hazeCol = mix(uHorizonColor, uSunHazeColor, sunScatter * 0.38);
-          col = mix(col, hazeCol, haze);
-        }
-      } else if (uIsFpv < 0.5) {
-        // Lightweight top-horizon atmospheric mist cue when GTAO depth is unavailable (STANDARD)
-        float topMist = smoothstep(0.78, 1.0, vUv.y) * 0.045;
-        col = mix(col, uHorizonColor, topMist);
-      }
-
-      // 3. Restrained tactical filmic split-tone (cool slate shadows, subtle golden sunlit peaks)
-      float luma = calcLuma(col);
-      float shadowW = 1.0 - smoothstep(0.02, 0.28, luma);
-      float hiW = smoothstep(0.32, 1.05, luma);
-      vec3 shadowTint = vec3(0.93, 0.97, 1.05);
-      vec3 hiTint = vec3(1.035, 1.005, 0.955);
-      col *= mix(vec3(1.0), shadowTint, shadowW * 0.32);
-      col *= mix(vec3(1.0), hiTint, hiW * 0.28);
-
-      // Gentle midtone contrast S-curve in linear HDR without crushing shadow detail
-      float midBoost = mix(0.985, 1.03, smoothstep(0.08, 0.65, luma));
-      col *= midBoost;
-
-      // 4. Subtle optical vignette framing the battlefield
-      vec2 centered = (vUv - 0.5) * vec2(1.18, 1.0);
-      float vig = smoothstep(0.46, 1.18, length(centered));
-      col *= (1.0 - vig * uVignetteAmount);
-
-      gl_FragColor = vec4(col, baseSample.a);
-    }
-  `,
-};
-
 export class PostProcessingPipeline {
-  private readonly renderer: THREE.WebGLRenderer;
+  private readonly renderer: WebGPURenderer;
   private readonly scene: THREE.Scene;
   private camera: THREE.Camera;
   private preset: QualityPreset;
@@ -283,18 +185,22 @@ export class PostProcessingPipeline {
   private height: number;
   private baseDpr: number;
 
-  private composer: EffectComposer | null = null;
-  private renderPass: RenderPass | null = null;
-  private gtaoPass: FilteredGTAOPass | null = null;
-  private bloomPass: UnrealBloomPass | null = null;
-  private gradePass: ShaderPass | null = null;
-  private outputPass: OutputPass | null = null;
+  private postProcessing: PostProcessing | null = null;
+  private scenePass: DisposableNode | null = null;
+  private aoNode: DisposableNode | null = null;
+  private bloomNode: DisposableNode | null = null;
+  private smaaNode: DisposableNode | null = null;
 
-  private readonly sunDir = new THREE.Vector3(0.75, 0.44, 0.49);
-  private readonly horizonColor = new THREE.Color(0x96a8b6);
+  private mrtFailed = false;
+  private pipelineFailed = false;
+
+  private readonly uHorizonColor = uniform(new THREE.Color(HAZE_COLOR_HEX));
+  private readonly uSunHazeColor = uniform(new THREE.Color(0xffdfb2));
+  private readonly uSunDir = uniform(new THREE.Vector3(0.75, 0.44, 0.49));
+  private readonly deferredDisposals = new Set<{ timer: ReturnType<typeof setTimeout>; fn: () => void }>();
 
   constructor(
-    renderer: THREE.WebGLRenderer,
+    renderer: WebGPURenderer,
     scene: THREE.Scene,
     camera: THREE.Camera,
     width: number,
@@ -317,25 +223,20 @@ export class PostProcessingPipeline {
   }
 
   public getEffectivePixelRatio(): number {
-    if (this.preset === 'KOMPAKT') return 1;
-    if (this.preset === 'STANDARD') return Math.min(this.baseDpr, 1.5);
-    return Math.min(this.baseDpr, 1.75);
+    return computeCappedPixelRatio(this.width, this.height, this.baseDpr, this.preset);
   }
 
   public setAtmosphere(sunDir: THREE.Vector3, horizonColor: THREE.Color): void {
-    this.sunDir.copy(sunDir).normalize();
-    this.horizonColor.copy(horizonColor);
-    if (this.gradePass) {
-      (this.gradePass.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
-      (this.gradePass.uniforms.uHorizonColor.value as THREE.Color).copy(this.horizonColor);
-    }
+    this.uSunDir.value.copy(sunDir).normalize();
+    this.uHorizonColor.value.copy(horizonColor);
   }
 
   public setPreset(preset: QualityPreset): void {
-    if (this.preset === preset && (preset === 'KOMPAKT' || this.composer !== null)) {
+    if (this.preset === preset && this.postProcessing !== null) {
       return;
     }
     this.preset = preset;
+    this.pipelineFailed = false;
     this.rebuild();
   }
 
@@ -347,146 +248,202 @@ export class PostProcessingPipeline {
     const effDpr = this.getEffectivePixelRatio();
     this.renderer.setPixelRatio(effDpr);
     this.renderer.setSize(this.width, this.height, false);
-
-    if (this.composer) {
-      this.composer.setPixelRatio(effDpr);
-      this.composer.setSize(this.width, this.height);
-    }
-    if (this.gradePass) {
-      const pw = Math.max(1, this.width * effDpr);
-      const ph = Math.max(1, this.height * effDpr);
-      (this.gradePass.uniforms.uTexelSize.value as THREE.Vector2).set(1 / pw, 1 / ph);
-    }
   }
 
-  private disposeComposer(): void {
-    this.gtaoPass?.dispose();
-    this.bloomPass?.dispose();
-    this.gradePass?.dispose();
-    this.outputPass?.dispose();
-    this.composer?.dispose();
+  private disposePipeline(immediate = false): void {
+    const smaa = this.smaaNode;
+    const bloom = this.bloomNode;
+    const ao = this.aoNode;
+    const scenePass = this.scenePass;
+    const pp = this.postProcessing;
 
-    this.gtaoPass = null;
-    this.bloomPass = null;
-    this.gradePass = null;
-    this.outputPass = null;
-    this.renderPass = null;
-    this.composer = null;
+    this.smaaNode = null;
+    this.bloomNode = null;
+    this.aoNode = null;
+    this.scenePass = null;
+    this.postProcessing = null;
+
+    if (!smaa && !bloom && !ao && !scenePass && !pp) return;
+
+    const cleanup = (): void => {
+      try { smaa?.dispose?.(); } catch { /* ignore */ }
+      try { bloom?.dispose?.(); } catch { /* ignore */ }
+      try { ao?.dispose?.(); } catch { /* ignore */ }
+      try { scenePass?.dispose?.(); } catch { /* ignore */ }
+      try { pp?.dispose(); } catch { /* ignore */ }
+    };
+
+    if (immediate) {
+      cleanup();
+      return;
+    }
+
+    const entry = {
+      timer: setTimeout(() => {
+        this.deferredDisposals.delete(entry);
+        cleanup();
+      }, 2000),
+      fn: cleanup,
+    };
+    this.deferredDisposals.add(entry);
+  }
+
+  private buildCompositeGrade(
+    colorNode: ShaderNodeObject<Node> | ShaderNodeObject<TextureNode> | ReturnType<typeof vec4>,
+    vignetteAmount: number,
+    mistAmount: number,
+    contrastBoost: number
+  ): ShaderNodeObject<Node> {
+    const src = colorNode as ShaderNodeObject<Node>;
+    const col = max(src.rgb, vec3(0.0));
+    const luma = luminance(col);
+
+    // Subtle late-afternoon AgX pre-grade: cool slate shadows, warm golden highlights
+    const shadowW = float(1.0).sub(smoothstep(float(0.02), float(0.28), luma));
+    const hiW = smoothstep(float(0.32), float(1.05), luma);
+    const toned = col
+      .mul(mix(vec3(1.0), vec3(0.94, 0.975, 1.045), shadowW.mul(float(0.28))))
+      .mul(mix(vec3(1.0), vec3(1.045, 1.008, 0.945), hiW.mul(float(0.28))));
+
+    // Gentle midtone contrast curve without crushing shadow detail
+    const midScale = mix(float(0.985), float(contrastBoost), smoothstep(float(0.08), float(0.65), luma));
+    let graded: ShaderNodeObject<Node> = toned.mul(midScale);
+
+    // Subtle upper-horizon warm valley mist accent (main distance fog comes from scene.fog)
+    const uvCoord = uv();
+    if (mistAmount > 0.001) {
+      const topBand = smoothstep(float(0.76), float(1.0), uvCoord.y).mul(float(mistAmount));
+      const mistColor = mix(this.uHorizonColor, this.uSunHazeColor, float(0.28));
+      graded = mix(graded, mistColor, topBand);
+    }
+
+    // Light optical vignette framing the battlefield
+    if (vignetteAmount > 0.001) {
+      const centered = uvCoord.sub(vec2(0.5)).mul(vec2(1.16, 1.0));
+      const vig = smoothstep(float(0.48), float(1.22), centered.length());
+      graded = graded.mul(float(1.0).sub(vig.mul(float(vignetteAmount))));
+    }
+
+    return vec4(max(graded, vec3(0.0)), src.a);
   }
 
   private rebuild(): void {
-    this.disposeComposer();
+    this.disposePipeline();
 
     const effDpr = this.getEffectivePixelRatio();
     this.renderer.setPixelRatio(effDpr);
     this.renderer.setSize(this.width, this.height, false);
     this.renderer.toneMapping = THREE.AgXToneMapping;
-    this.renderer.toneMappingExposure = this.preset === 'KOMPAKT' ? 1.08 : 1.06;
+    this.renderer.toneMappingExposure = this.preset === 'KOMPAKT' ? 1.04 : 1.02;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-    if (this.preset === 'KOMPAKT') {
-      // Direct single-pass hardware/SwiftShader render (zero composer overhead for headless E2E)
+    if (this.pipelineFailed) {
       return;
     }
 
-    const pw = Math.max(1, Math.floor(this.width * effDpr));
-    const ph = Math.max(1, Math.floor(this.height * effDpr));
-    const isWebGL2 = this.renderer.capabilities.isWebGL2;
-    const samples = this.preset === 'AAA' && isWebGL2 ? 2 : 0;
+    try {
+      const postProcessing = new PostProcessing(this.renderer);
+      postProcessing.outputColorTransform = true;
 
-    const rt = new THREE.WebGLRenderTarget(pw, ph, {
-      type: THREE.HalfFloatType,
-      samples,
-    });
-    rt.texture.name = 'ScarplineComposer.hdr';
+      const scenePass = pass(this.scene, this.camera);
+      this.scenePass = scenePass as unknown as DisposableNode;
 
-    const composer = new EffectComposer(this.renderer, rt);
-    // Normalize composer logical width/height & dpr before adding passes
-    composer.setPixelRatio(effDpr);
-    composer.setSize(this.width, this.height);
+      if (this.preset === 'AAA' && !this.mrtFailed) {
+        // Single-pass MRT: color + normal + depth in 1 geometry pass
+        scenePass.setMRT(
+          mrt({
+            output,
+            normal: normalView,
+          })
+        );
 
-    const renderPass = new RenderPass(this.scene, this.camera);
-    composer.addPass(renderPass);
-    this.renderPass = renderPass;
+        const sceneColor = scenePass.getTextureNode('output');
+        const sceneNormal = scenePass.getTextureNode('normal');
+        const sceneDepth = scenePass.getTextureNode('depth');
 
-    if (this.preset === 'AAA') {
-      const gtaoPass = new FilteredGTAOPass(this.scene, this.camera, pw, ph, 0.5);
-      gtaoPass.output = GTAOPass.OUTPUT.Default;
-      gtaoPass.blendIntensity = 0.78;
-      gtaoPass.updateGtaoMaterial({
-        radius: 1.6,
-        distanceExponent: 1.8,
-        thickness: 1.2,
-        scale: 1.05,
-        samples: 10,
-      });
-      gtaoPass.updatePdMaterial({
-        lumaPhi: 10,
-        depthPhi: 2,
-        normalPhi: 3,
-        radius: 6,
-        samples: 8,
-      });
-      composer.addPass(gtaoPass);
-      this.gtaoPass = gtaoPass;
+        const aoPass = ao(sceneDepth, sceneNormal, this.camera);
+        aoPass.resolutionScale = 0.5;
+        aoPass.samples.value = 8;
+        aoPass.radius.value = 1.4;
+        aoPass.distanceExponent.value = 1.65;
+        aoPass.distanceFallOff.value = 0.85;
+        aoPass.thickness.value = 1.0;
+        aoPass.scale.value = 0.9;
+        this.aoNode = aoPass as unknown as DisposableNode;
+
+        const denoisedAo = denoise(aoPass.getTextureNode(), sceneDepth, sceneNormal, this.camera);
+        denoisedAo.lumaPhi.value = 8;
+        denoisedAo.depthPhi.value = 2.0;
+        denoisedAo.normalPhi.value = 3.0;
+        denoisedAo.radius.value = 4;
+
+        const aoFactor = mix(float(1.0), denoisedAo.r.clamp(float(0.0), float(1.0)), float(0.6));
+        const aoApplied = vec4(sceneColor.rgb.mul(aoFactor), sceneColor.a);
+
+        // Subtle selective HDR bloom (strength 0.22, radius 0.38, threshold 1.15)
+        const bloomPass = bloom(sceneColor, 0.22, 0.38, 1.15);
+        this.bloomNode = bloomPass as unknown as DisposableNode;
+        const withBloom = vec4(aoApplied.rgb.add(bloomPass.rgb), sceneColor.a);
+
+        const aaNode = smaa(withBloom);
+        this.smaaNode = aaNode as unknown as DisposableNode;
+
+        postProcessing.outputNode = this.buildCompositeGrade(aaNode, 0.14, 0.025, 1.035);
+      } else if (this.preset === 'STANDARD' || (this.preset === 'AAA' && this.mrtFailed)) {
+        const sceneColor = scenePass.getTextureNode('output');
+        const aaNode = smaa(sceneColor);
+        this.smaaNode = aaNode as unknown as DisposableNode;
+        postProcessing.outputNode = this.buildCompositeGrade(aaNode, 0.12, 0.022, 1.03);
+      } else {
+        // KOMPAKT: direct scenePass + lightweight late-afternoon grade (no AO, no bloom, no SMAA)
+        const sceneColor = scenePass.getTextureNode('output');
+        postProcessing.outputNode = this.buildCompositeGrade(sceneColor, 0.08, 0.0, 1.02);
+      }
+
+      postProcessing.needsUpdate = true;
+      this.postProcessing = postProcessing;
+    } catch (err) {
+      console.warn('[PostProcessingPipeline] Failed to construct TSL pipeline, falling back to direct render:', err);
+      this.disposePipeline();
+      if (this.preset === 'AAA' && !this.mrtFailed) {
+        this.mrtFailed = true;
+        this.rebuild();
+      } else {
+        this.pipelineFailed = true;
+      }
     }
-
-    const bloomStrength = this.preset === 'AAA' ? 0.3 : 0.24;
-    const bloomRadius = this.preset === 'AAA' ? 0.45 : 0.4;
-    const bloomPass = new UnrealBloomPass(new THREE.Vector2(pw, ph), bloomStrength, bloomRadius, 1.05);
-    composer.addPass(bloomPass);
-    this.bloomPass = bloomPass;
-
-    const gradePass = new ShaderPass(CinematicGradeShader);
-    (gradePass.uniforms.uTexelSize.value as THREE.Vector2).set(1 / pw, 1 / ph);
-    (gradePass.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
-    (gradePass.uniforms.uHorizonColor.value as THREE.Color).copy(this.horizonColor);
-    gradePass.uniforms.uSharpenAmount.value = this.preset === 'AAA' ? 0.11 : 0.08;
-    gradePass.uniforms.uVignetteAmount.value = this.preset === 'AAA' ? 0.17 : 0.14;
-    composer.addPass(gradePass);
-    this.gradePass = gradePass;
-
-    const outputPass = new OutputPass();
-    composer.addPass(outputPass);
-    this.outputPass = outputPass;
-
-    this.composer = composer;
   }
 
   public render(camera: THREE.Camera, fpvActive: boolean): void {
     this.camera = camera;
 
-    if (!this.composer || this.preset === 'KOMPAKT') {
+    // Bypass tactical post-processing MRT/AO during high-speed FPV flight (zero matrix/near-plane artifacts)
+    if (fpvActive || !this.postProcessing || this.pipelineFailed) {
       this.renderer.render(this.scene, camera);
       return;
     }
 
-    if (this.renderPass) {
-      this.renderPass.camera = camera;
-    }
-    if (this.gtaoPass) {
-      this.gtaoPass.camera = camera;
-      // Disable GTAO during fast FPV flight to avoid camera-matrix/near-plane artifacts & maximize frame rate
-      this.gtaoPass.enabled = !fpvActive;
-    }
-    if (this.gradePass) {
-      const useDepth = Boolean(this.gtaoPass && this.gtaoPass.enabled && this.gtaoPass.depthTexture);
-      this.gradePass.uniforms.uHasDepth.value = useDepth ? 1.0 : 0.0;
-      this.gradePass.uniforms.uIsFpv.value = fpvActive ? 1.0 : 0.0;
-      if (useDepth && this.gtaoPass) {
-        this.gradePass.uniforms.tDepth.value = this.gtaoPass.depthTexture;
-        (this.gradePass.uniforms.uCameraProjectionInverse.value as THREE.Matrix4).copy(
-          camera.projectionMatrixInverse
-        );
-        (this.gradePass.uniforms.uCameraWorldMatrix.value as THREE.Matrix4).copy(camera.matrixWorld);
-        (this.gradePass.uniforms.uCameraPos.value as THREE.Vector3).copy(camera.position);
+    try {
+      this.postProcessing.render();
+    } catch (err) {
+      console.warn('[PostProcessingPipeline] PostProcessing render error, degrading gracefully:', err);
+      if (this.preset === 'AAA' && !this.mrtFailed) {
+        this.mrtFailed = true;
+        this.rebuild();
+      } else {
+        this.pipelineFailed = true;
+        this.disposePipeline();
       }
+      this.renderer.render(this.scene, camera);
     }
-
-    this.composer.render();
   }
 
   public dispose(): void {
-    this.disposeComposer();
+    this.disposePipeline(true);
+    for (const entry of this.deferredDisposals) {
+      clearTimeout(entry.timer);
+      entry.fn();
+    }
+    this.deferredDisposals.clear();
   }
 }

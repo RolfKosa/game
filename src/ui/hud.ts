@@ -15,16 +15,25 @@ import type {
   Language,
   RenderSnapshot,
   SoldierState,
-  SquadState,
   Stance,
   TrenchShape,
   TrenchType,
   UnitKind,
   Vec2,
-  VehicleState,
 } from '../sim/types';
+import { natoIcon, orderToIcon, unitKindToIcon } from './natoIcons';
 
 export type PaletteTab = 'units' | 'trenches' | 'base';
+
+export interface TelemetryStats {
+  backend: 'webgpu' | 'webgl2';
+  fps: number;
+  frameMs: number;
+  drawCalls: number;
+  triangles: number;
+  renderWidth: number;
+  renderHeight: number;
+}
 
 export interface OffscreenAlert {
   id: string;
@@ -150,6 +159,78 @@ const SANDBOX_UNITS: UnitKind[] = [
   'DIGGER',
 ];
 
+const MINIMAP_RES = 320; // 2x Retina offscreen + display backing store for 160px CSS square
+const TOPO_GRID = 128; // Elevation sample resolution for hillshade + contour baking
+const MINIMAP_BAKE_THROTTLE_MS = 450;
+const MINIMAP_DRAW_THROTTLE_MS = 80; // ~12.5 Hz dynamic overlay redraw
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Deterministic analytic relief matching Ostkamm ridge/saddle/pocket/pond macro geometry. */
+function sampleOstkammBaseRelief(x: number, z: number): number {
+  let h = 2.0;
+  const crestX = 192 + Math.sin(z * 0.022) * 5.5;
+  const dx = x - crestX;
+
+  const ridgeSigma = 56;
+  const ridgeBell = Math.exp(-(dx * dx) / (2 * ridgeSigma * ridgeSigma));
+  const saddleA = Math.exp(-((z - 86) * (z - 86)) / (2 * 26 * 26));
+  const saddleC = Math.exp(-((z - 298) * (z - 298)) / (2 * 26 * 26));
+  const knobN = Math.exp(-((z - 140) * (z - 140)) / (2 * 22 * 22));
+  const knobS = Math.exp(-((z - 244) * (z - 244)) / (2 * 22 * 22));
+  const ridgeAmp = 7.4 - 2.3 * saddleA - 2.1 * saddleC + 2.6 * knobN + 2.4 * knobS;
+  h += ridgeBell * ridgeAmp;
+
+  const westPocket =
+    Math.exp(-((x - (crestX - 24)) * (x - (crestX - 24))) / (2 * 14 * 14)) *
+    (0.55 + 0.45 * Math.sin(z * 0.045 + 0.8));
+  const eastPocket =
+    Math.exp(-((x - (crestX + 24)) * (x - (crestX + 24))) / (2 * 14 * 14)) *
+    (0.55 + 0.45 * Math.cos(z * 0.045 - 0.5));
+  const midMask = smoothstep(24, 64, z) * (1 - smoothstep(320, 360, z));
+  h -= (westPocket + eastPocket) * 1.55 * midMask;
+
+  const westValleyMask = smoothstep(30, 62, x) * (1 - smoothstep(126, 160, x));
+  const eastValleyMask = smoothstep(224, 258, x) * (1 - smoothstep(322, 354, x));
+  const valleyRolls = Math.sin(x * 0.055) * 0.85 + Math.cos(z * 0.042 + x * 0.015) * 0.95;
+  h += (westValleyMask + eastValleyMask) * valleyRolls;
+
+  const mudBasinNW = Math.exp(-(((x - 112) * (x - 112)) / (2 * 16 * 16) + ((z - 104) * (z - 104)) / (2 * 18 * 18)));
+  const mudBasinSE = Math.exp(-(((x - 274) * (x - 274)) / (2 * 16 * 16) + ((z - 280) * (z - 280)) / (2 * 18 * 18)));
+  h -= (mudBasinNW + mudBasinSE) * 1.35;
+
+  const pondN = Math.exp(-(((x - 92) * (x - 92)) / (2 * 10 * 10) + ((z - 46) * (z - 46)) / (2 * 9 * 9)));
+  const pondS = Math.exp(-(((x - 292) * (x - 292)) / (2 * 10 * 10) + ((z - 338) * (z - 338)) / (2 * 9 * 9)));
+  h -= (pondN + pondS) * 3.4;
+
+  // Smooth flat tactical pads so contour lines match village/HQ/flags
+  const pads: ReadonlyArray<[number, number, number, number, number]> = [
+    [14, 192, 12, 26, 2.0],
+    [52, 192, 22, 40, 2.1],
+    [332, 192, 22, 40, 2.1],
+    [370, 192, 12, 26, 2.0],
+    [192, 192, 24, 44, 7.4],
+    [192, 86, 14, 28, 6.2],
+    [192, 298, 14, 28, 6.3],
+  ];
+  for (let i = 0; i < pads.length; i++) {
+    const [px, pz, ir, or, ty] = pads[i];
+    const d = Math.hypot(x - px, z - pz);
+    if (d < or) {
+      const b = 1 - smoothstep(ir, or, d);
+      h += (ty - h) * b;
+    }
+  }
+  return h;
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -165,35 +246,27 @@ function formatClock(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-function orderGlyph(order: SquadState['order'] | VehicleState['order']): string {
-  switch (order) {
-    case 'MOVE': return '➔';
-    case 'ATTACK_MOVE': return '⚔';
-    case 'GARRISON': return '⌂';
-    case 'DIG': return '⛏';
-    case 'RESCUE': return '✚';
-    case 'RETREAT':
-    case 'RETURN_BASE': return '↩';
-    case 'SUPPLY_ROUTE':
-    case 'REARM_UNIT': return '⇄';
-    default: return '•';
-  }
+function formatTris(tris: number): string {
+  if (tris >= 1_000_000) return `${(tris / 1_000_000).toFixed(2)}M`;
+  if (tris >= 1_000) return `${(tris / 1_000).toFixed(1)}K`;
+  return String(Math.round(tris));
 }
 
-function unitGlyph(kind: UnitKind): string {
-  switch (kind) {
-    case 'RIFLE_SQUAD': return '▲';
-    case 'MG_TEAM': return '≡';
-    case 'AT_TEAM': return '◈';
-    case 'RECON_TEAM': return '◎';
-    case 'ENGINEER_TEAM': return '⛏';
-    case 'MEDEVAC_TEAM': return '✚';
-    case 'BRADLEY':
-    case 'BMP3': return '▰';
-    case 'LEOPARD_2A7V':
-    case 'T90': return '■';
-    default: return '▪';
+function formatBackendLabel(backend: 'webgpu' | 'webgl2', compact: boolean): string {
+  if (backend === 'webgl2') {
+    return compact ? 'WGL2' : 'WEBGL2';
   }
+  if (compact) return 'WGPU';
+  if (typeof navigator === 'undefined') return 'WEBGPU';
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const uaDataPlatform = nav.userAgentData?.platform ?? '';
+  const platform = navigator.platform ?? '';
+  const ua = navigator.userAgent ?? '';
+  const isAppleOs =
+    /^(macOS|Mac|iOS|iPhone|iPad|iPod)/i.test(uaDataPlatform) ||
+    /^(Mac|iPhone|iPad|iPod)/i.test(platform) ||
+    /\b(Macintosh|Mac OS X|iPhone|iPad|iPod)\b/i.test(ua);
+  return isAppleOs ? 'WEBGPU (METAL)' : 'WEBGPU';
 }
 
 function renderPortraitHtml(kind: UnitKind, cls: string, alt: string): string {
@@ -201,7 +274,7 @@ function renderPortraitHtml(kind: UnitKind, cls: string, alt: string): string {
   if (src) {
     return `<img class="${cls}" src="${src}" alt="${escapeHtml(alt)}" loading="eager" decoding="async" />`;
   }
-  return `<span class="${cls} fallback" aria-hidden="true">${unitGlyph(kind)}</span>`;
+  return `<span class="${cls} fallback" aria-hidden="true">${natoIcon(unitKindToIcon(kind), 'portrait-fallback-ico')}</span>`;
 }
 
 export class HudController {
@@ -209,6 +282,7 @@ export class HudController {
   private callbacks: HudCallbacks;
 
   private topEl: HTMLElement;
+  private utilityDrawerEl: HTMLElement;
   private statusEl: HTMLElement;
   private objectiveEl: HTMLElement;
   private legendEl: HTMLElement;
@@ -224,11 +298,29 @@ export class HudController {
   private minimapTitleEl: HTMLElement;
   private minimapCanvas: HTMLCanvasElement;
   private minimapCtx: CanvasRenderingContext2D | null;
+  private minimapTerrainCanvas: HTMLCanvasElement;
+  private minimapTerrainCtx: CanvasRenderingContext2D | null;
   private minimapLockEl: HTMLElement;
   private selectionEl: HTMLElement;
   private paletteEl: HTMLElement;
 
+  private utilityDrawerOpen = false;
+  private telemetry: TelemetryStats | null = null;
+  private cameraYaw = 0;
+
+  private minimapBaked = false;
+  private minimapTerrainDirty = true;
+  private lastMinimapBakeMs = 0;
+  private lastMinimapDrawMs = 0;
+  private lastMinimapTick = -1;
+  private lastMinimapStructSig = '';
+  private lastMinimapCamX = Number.NaN;
+  private lastMinimapCamZ = Number.NaN;
+  private lastMinimapZoom = Number.NaN;
+  private lastMinimapYaw = Number.NaN;
+
   private lastTopKey = '';
+  private lastUtilityKey = '';
   private lastStatusKey = '';
   private lastObjectiveKey = '';
   private lastRadioFeedKey = '';
@@ -250,6 +342,7 @@ export class HudController {
 
     this.root.innerHTML = `
       <header class="hud-topbar panel-glass interactive" data-testid="hud-topbar"></header>
+      <aside class="utility-drawer panel-glass interactive" data-testid="utility-drawer" hidden></aside>
       <div class="hud-status-strip"></div>
       <aside class="objective-banner panel-glass interactive" data-testid="objective-banner" hidden></aside>
       <div class="cover-lens-legend panel-glass" hidden></div>
@@ -267,7 +360,7 @@ export class HudController {
             <span data-mm="hint"></span>
           </div>
           <div class="minimap-wrap">
-            <canvas id="minimap-canvas" width="160" height="160"></canvas>
+            <canvas id="minimap-canvas" width="${MINIMAP_RES}" height="${MINIMAP_RES}"></canvas>
             <div class="minimap-lock" data-mm="lock" hidden></div>
           </div>
         </div>
@@ -277,6 +370,7 @@ export class HudController {
     `;
 
     this.topEl = this.root.querySelector('.hud-topbar') as HTMLElement;
+    this.utilityDrawerEl = this.root.querySelector('.utility-drawer') as HTMLElement;
     this.statusEl = this.root.querySelector('.hud-status-strip') as HTMLElement;
     this.objectiveEl = this.root.querySelector('.objective-banner') as HTMLElement;
     this.legendEl = this.root.querySelector('.cover-lens-legend') as HTMLElement;
@@ -296,6 +390,11 @@ export class HudController {
     this.selectionEl = this.root.querySelector('.selection-card') as HTMLElement;
     this.paletteEl = this.root.querySelector('.palette-card') as HTMLElement;
 
+    this.minimapTerrainCanvas = document.createElement('canvas');
+    this.minimapTerrainCanvas.width = MINIMAP_RES;
+    this.minimapTerrainCanvas.height = MINIMAP_RES;
+    this.minimapTerrainCtx = this.minimapTerrainCanvas.getContext('2d');
+
     this.minimapCanvas.addEventListener('click', (e) => {
       const rect = this.minimapCanvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
@@ -311,13 +410,28 @@ export class HudController {
 
   public invalidateRefresh(): void {
     this.lastHudRefreshMs = 0;
+    this.lastMinimapDrawMs = 0;
+  }
+
+  public setTelemetry(
+    stats: TelemetryStats,
+    cameraYaw: number,
+    terrainDirty = false
+  ): void {
+    this.telemetry = stats;
+    this.cameraYaw = cameraYaw;
+    if (terrainDirty) {
+      this.minimapTerrainDirty = true;
+    }
   }
 
   public update(snapshot: RenderSnapshot, state: HudViewState, force = false): void {
     const show = state.visible;
     this.root.classList.toggle('has-tutorial', show && state.tutorialActive);
     this.root.classList.toggle('has-trench-pill', show && state.activeTool.kind === 'TRENCH_DRAW');
+    this.root.classList.toggle('has-utility-drawer', show && this.utilityDrawerOpen);
     this.topEl.hidden = !show;
+    this.utilityDrawerEl.hidden = !show || !this.utilityDrawerOpen;
     this.rosterEl.hidden = !show;
     this.bottomEl.hidden = !show;
     this.minimapCardEl.hidden = !show;
@@ -339,6 +453,7 @@ export class HudController {
     if (shouldRefreshText) {
       this.lastHudRefreshMs = now;
       this.renderTopBar(snapshot, state);
+      this.renderUtilityDrawer(snapshot, state);
       this.renderStatusStrip(snapshot, state);
       this.renderObjectiveBanner(snapshot, state);
       this.renderTrenchFloatPill(state);
@@ -352,7 +467,7 @@ export class HudController {
     }
 
     this.renderOffscreenAlerts(state);
-    this.renderMinimap(snapshot, state);
+    this.renderMinimap(snapshot, state, now, force);
   }
 
   private renderTopBar(snapshot: RenderSnapshot, state: HudViewState): void {
@@ -366,6 +481,9 @@ export class HudController {
     const cutOff = snapshot.buildings.some(
       (b) => b.faction === snapshot.playerFaction && b.alive && b.complete && !b.connectedToDepot
     );
+
+    const liveFps = Math.round(this.telemetry ? this.telemetry.fps : state.fps);
+    const backendCompact = this.telemetry ? formatBackendLabel(this.telemetry.backend, true) : 'STD';
 
     const key = [
       state.lang,
@@ -383,10 +501,10 @@ export class HudController {
       snapshot.gameSpeed,
       state.coverLensActive ? 1 : 0,
       state.floorViewActive ? 1 : 0,
-      state.sandboxOpen ? 1 : 0,
       state.muted ? 1 : 0,
-      Math.round(state.fps),
-      snapshot.stats.lastTickMs.toFixed(1),
+      this.utilityDrawerOpen ? 1 : 0,
+      liveFps,
+      backendCompact,
       cutOff ? 1 : 0,
     ].join('|');
 
@@ -401,8 +519,9 @@ export class HudController {
       .join('');
 
     this.topEl.innerHTML = `
-      <div class="topbar-section">
+      <div class="topbar-section topbar-left">
         <div class="resource-chip">
+          ${natoIcon('SUPPLY', 'res-ico')}
           <span class="label">${escapeHtml(t.topBar.supply)}</span>
           <span class="value" data-testid="res-supply">${Math.round(econ.supply)}</span>
         </div>
@@ -418,7 +537,7 @@ export class HudController {
           <span class="label">${escapeHtml(t.topBar.ammo)}</span>
           <span class="value">${Math.round(econ.ammoCratesTotal)}</span>
         </div>
-        ${cutOff ? `<span class="badge badge-danger">${escapeHtml(t.topBar.cutOff)}</span>` : ''}
+        ${cutOff ? `<span class="badge badge-danger">${natoIcon('WARNING', 'badge-ico')}${escapeHtml(t.topBar.cutOff)}</span>` : ''}
       </div>
 
       <div class="topbar-center">
@@ -436,9 +555,10 @@ export class HudController {
         </div>
       </div>
 
-      <div class="topbar-section">
-        <button type="button" data-top="pause" data-testid="pause-btn" class="${snapshot.paused ? 'blue-active' : ''}">
-          ${escapeHtml(snapshot.paused ? t.topBar.resume : t.topBar.pause)}
+      <div class="topbar-section topbar-right">
+        <button type="button" data-top="pause" data-testid="pause-btn" class="icon-label-btn ${snapshot.paused ? 'blue-active' : ''}">
+          ${natoIcon(snapshot.paused ? 'PLAY' : 'PAUSE', 'btn-ico')}
+          <span>${escapeHtml(snapshot.paused ? t.topBar.resume : t.topBar.pause)}</span>
         </button>
         <div class="speed-group">
           ${[0.5, 1, 2]
@@ -447,22 +567,31 @@ export class HudController {
             )
             .join('')}
         </div>
-        <button type="button" data-top="lens" data-testid="cover-lens-btn" title="${escapeHtml(t.topBar.coverLensTip)}" class="${state.coverLensActive ? 'blue-active' : ''}">
-          ${escapeHtml(t.topBar.coverLens)}
+        <button type="button" data-top="lens" data-testid="cover-lens-btn" title="${escapeHtml(t.topBar.coverLensTip)}" class="icon-label-btn ${state.coverLensActive ? 'blue-active' : ''}">
+          ${natoIcon('COVER', 'btn-ico')}
+          <span>${escapeHtml(t.topBar.coverLens)}</span>
         </button>
-        <button type="button" data-top="floor" data-testid="floorview-btn" title="${escapeHtml(t.topBar.floorViewTip)}" class="${state.floorViewActive ? 'amber-active' : ''}">
-          ${escapeHtml(t.topBar.floorView)}
+        <button type="button" data-top="floor" data-testid="floorview-btn" title="${escapeHtml(t.topBar.floorViewTip)}" class="icon-label-btn ${state.floorViewActive ? 'amber-active' : ''}">
+          ${natoIcon('EYE', 'btn-ico')}
+          <span>${escapeHtml(t.topBar.floorView)}</span>
         </button>
-        <button type="button" data-top="sandbox" data-testid="sandbox-btn" class="${state.sandboxOpen ? 'amber-active' : ''}">
-          ${escapeHtml(t.topBar.sandbox)}
+        <button type="button" class="icon-only-btn" data-top="mute" title="${escapeHtml(state.muted ? t.topBar.unmute : t.topBar.mute)}" aria-label="${escapeHtml(state.muted ? t.topBar.unmute : t.topBar.mute)}">
+          ${natoIcon(state.muted ? 'AUDIO_OFF' : 'AUDIO_ON', 'btn-ico')}
         </button>
-        <button type="button" data-top="saveload" data-testid="saveload-btn">${escapeHtml(t.topBar.saveLoad)}</button>
-        <button type="button" data-top="aar" data-testid="aar-btn">${escapeHtml(t.topBar.analyse)}</button>
-        <button type="button" data-top="lang" data-testid="lang-toggle-btn">${state.lang.toUpperCase()}</button>
-        <button type="button" data-top="mute" title="${escapeHtml(state.muted ? t.topBar.unmute : t.topBar.mute)}">${state.muted ? '🔇' : '🔊'}</button>
-        <button type="button" data-top="help" data-testid="help-btn" title="${escapeHtml(t.topBar.help)}">?</button>
-        <button type="button" data-top="menu" title="${escapeHtml(t.topBar.menu)}">☰</button>
-        <span class="perf-readout" data-testid="perf-readout">${Math.round(state.fps)} ${escapeHtml(t.topBar.fps)} · ${snapshot.stats.lastTickMs.toFixed(1)}ms</span>
+        <span class="perf-readout" data-testid="perf-readout" title="${escapeHtml(t.topBar.fps)}">${natoIcon('PERF', 'perf-ico')}${liveFps} · ${backendCompact}</span>
+        <button
+          type="button"
+          class="icon-only-btn ${this.utilityDrawerOpen ? 'amber-active' : ''}"
+          data-top="utility"
+          data-testid="utility-drawer-btn"
+          title="${state.lang === 'de' ? 'Werkzeuge & Telemetrie' : 'Utilities & Telemetry'}"
+          aria-expanded="${this.utilityDrawerOpen}"
+        >
+          ${natoIcon('SETTINGS', 'btn-ico')}
+        </button>
+        <button type="button" class="icon-only-btn" data-top="menu" title="${escapeHtml(t.topBar.menu)}" aria-label="${escapeHtml(t.topBar.menu)}">
+          ${natoIcon('MENU', 'btn-ico')}
+        </button>
       </div>
     `;
 
@@ -473,13 +602,113 @@ export class HudController {
           case 'speed': this.callbacks.onSetSpeed(Number(btn.dataset.spd)); break;
           case 'lens': this.callbacks.onToggleCoverLens(); break;
           case 'floor': this.callbacks.onToggleFloorView(); break;
+          case 'mute': this.callbacks.onToggleMute(); break;
+          case 'utility':
+            this.utilityDrawerOpen = !this.utilityDrawerOpen;
+            this.root.classList.toggle('has-utility-drawer', state.visible && this.utilityDrawerOpen);
+            this.utilityDrawerEl.hidden = !state.visible || !this.utilityDrawerOpen;
+            this.lastTopKey = '';
+            this.lastUtilityKey = '';
+            this.renderTopBar(snapshot, state);
+            this.renderUtilityDrawer(snapshot, state);
+            break;
+          case 'menu': this.callbacks.onOpenMenu(); break;
+        }
+      });
+    });
+  }
+
+  private renderUtilityDrawer(snapshot: RenderSnapshot, state: HudViewState): void {
+    const t = getTranslations(state.lang);
+    const tel = this.telemetry;
+    const fpsVal = Math.round(tel ? tel.fps : state.fps);
+    const frameMs = tel ? tel.frameMs.toFixed(1) : '—';
+    const backendLabel = tel ? formatBackendLabel(tel.backend, false) : '—';
+    const drawCalls = tel ? tel.drawCalls : 0;
+    const tris = tel ? formatTris(tel.triangles) : '—';
+    const resStr = tel && tel.renderWidth > 0 ? `${tel.renderWidth}×${tel.renderHeight}` : '—';
+    const tickMs = snapshot.stats.lastTickMs.toFixed(1);
+
+    const key = [
+      state.lang,
+      state.muted ? 1 : 0,
+      state.sandboxOpen ? 1 : 0,
+      this.utilityDrawerOpen ? 1 : 0,
+      fpsVal,
+      frameMs,
+      backendLabel,
+      drawCalls,
+      tris,
+      resStr,
+      tickMs,
+    ].join('|');
+
+    if (key === this.lastUtilityKey) return;
+    this.lastUtilityKey = key;
+
+    const drawerTitle = state.lang === 'de' ? 'Kommando & Telemetrie' : 'Command & Telemetry';
+    const audioLabel = state.muted ? t.topBar.unmute : t.topBar.mute;
+
+    this.utilityDrawerEl.innerHTML = `
+      <div class="utility-drawer-head">
+        <span class="utility-drawer-title">${natoIcon('SETTINGS', 'btn-ico')}<span>${escapeHtml(drawerTitle)}</span></span>
+        <button type="button" class="icon-only-btn" data-util="close" aria-label="Close">${natoIcon('CLOSE', 'btn-ico')}</button>
+      </div>
+      <div class="telemetry-panel" data-testid="telemetry-panel">
+        <div class="telemetry-row telemetry-primary">
+          <span class="telemetry-badge">${natoIcon('PERF', 'btn-ico')}${fpsVal} ${escapeHtml(t.topBar.fps)}</span>
+          <span class="telemetry-backend">${escapeHtml(backendLabel)}</span>
+        </div>
+        <div class="telemetry-metrics tabular">
+          <span>${frameMs} ms</span>
+          <span>${drawCalls} dc</span>
+          <span>${tris} tris</span>
+          <span>${resStr}</span>
+        </div>
+        <div class="telemetry-sub tabular">
+          <span>${escapeHtml(t.topBar.tick)}: ${tickMs} ms</span>
+          <span>${escapeHtml(t.deck.alive)}: ${snapshot.stats.aliveSoldiers}</span>
+        </div>
+      </div>
+      <div class="utility-btn-grid">
+        <button type="button" data-util="sandbox" data-testid="sandbox-btn" class="icon-label-btn ${state.sandboxOpen ? 'amber-active' : ''}">
+          ${natoIcon('BOLT', 'btn-ico')}<span>${escapeHtml(t.topBar.sandbox)}</span>
+        </button>
+        <button type="button" data-util="saveload" data-testid="saveload-btn" class="icon-label-btn">
+          ${natoIcon('SAVE', 'btn-ico')}<span>${escapeHtml(t.topBar.saveLoad)}</span>
+        </button>
+        <button type="button" data-util="aar" data-testid="aar-btn" class="icon-label-btn">
+          ${natoIcon('PERF', 'btn-ico')}<span>${escapeHtml(t.topBar.analyse)}</span>
+        </button>
+        <button type="button" data-util="lang" data-testid="lang-toggle-btn" class="icon-label-btn">
+          ${natoIcon('FLAG', 'btn-ico')}<span>${state.lang.toUpperCase()}</span>
+        </button>
+        <button type="button" data-util="mute" class="icon-label-btn">
+          ${natoIcon(state.muted ? 'AUDIO_OFF' : 'AUDIO_ON', 'btn-ico')}<span>${escapeHtml(audioLabel)}</span>
+        </button>
+        <button type="button" data-util="help" data-testid="help-btn" class="icon-label-btn">
+          ${natoIcon('HELP', 'btn-ico')}<span>${escapeHtml(t.topBar.help)}</span>
+        </button>
+      </div>
+    `;
+
+    this.utilityDrawerEl.querySelectorAll<HTMLButtonElement>('button[data-util]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        switch (btn.dataset.util) {
+          case 'close':
+            this.utilityDrawerOpen = false;
+            this.root.classList.remove('has-utility-drawer');
+            this.utilityDrawerEl.hidden = true;
+            this.lastTopKey = '';
+            this.lastUtilityKey = '';
+            this.renderTopBar(snapshot, state);
+            break;
           case 'sandbox': this.callbacks.onToggleSandbox(); break;
           case 'saveload': this.callbacks.onOpenSaveLoad(); break;
           case 'aar': this.callbacks.onOpenAar(); break;
           case 'lang': this.callbacks.onToggleLang(); break;
           case 'mute': this.callbacks.onToggleMute(); break;
           case 'help': this.callbacks.onOpenHelp(); break;
-          case 'menu': this.callbacks.onOpenMenu(); break;
         }
       });
     });
@@ -496,72 +725,72 @@ export class HudController {
     if (showStartPause) {
       pills.push(`
         <div class="mode-pill start-pause-banner" data-testid="start-pause-banner">
-          <span>⏸ ${escapeHtml(t.deck.startPauseBanner)}</span>
+          <span class="pill-label">${natoIcon('PAUSE', 'btn-ico')}${escapeHtml(t.deck.startPauseBanner)}</span>
           <button type="button" data-strip="resume" class="primary">${escapeHtml(t.deck.startPauseBtn)}</button>
         </div>
       `);
     } else if (snapshot.paused) {
-      pills.push(`<div class="mode-pill pause">${escapeHtml(t.topBar.paused)}</div>`);
+      pills.push(`<div class="mode-pill pause">${natoIcon('PAUSE', 'btn-ico')}${escapeHtml(t.topBar.paused)}</div>`);
     }
 
     if (state.floorViewActive) {
-      pills.push(`<div class="mode-pill">${escapeHtml(t.deck.floorCutawayActive)} (F)</div>`);
+      pills.push(`<div class="mode-pill">${natoIcon('EYE', 'btn-ico')}${escapeHtml(t.deck.floorCutawayActive)} (F)</div>`);
     }
 
     if (state.activeTool.kind === 'PLACE_FORT' || state.activeTool.kind === 'BUILD_STRUCTURE') {
       const msg = state.activeTool.kind === 'PLACE_FORT' ? t.deck.placeHint : t.deck.buildHint;
       pills.push(`
         <div class="mode-pill">
-          <span>${escapeHtml(msg)}</span>
+          <span class="pill-label">${natoIcon('TRENCH', 'btn-ico')}${escapeHtml(msg)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'GARRISON' || state.activeTool.kind === 'FORTIFY') {
       pills.push(`
         <div class="mode-pill">
-          <span>${escapeHtml(t.deck.selectBuildingHint)}</span>
+          <span class="pill-label">${natoIcon('GARRISON', 'btn-ico')}${escapeHtml(t.deck.selectBuildingHint)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'SANDBOX_SPAWN') {
       pills.push(`
         <div class="mode-pill">
-          <span>${escapeHtml(t.sandbox.spawnHint)} (${escapeHtml(t.unitsShort[state.activeTool.unitKind])})</span>
+          <span class="pill-label">${natoIcon('BOLT', 'btn-ico')}${escapeHtml(t.sandbox.spawnHint)} (${escapeHtml(t.unitsShort[state.activeTool.unitKind])})</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'SANDBOX_ARTILLERY') {
       pills.push(`
-        <div class="mode-pill">
-          <span>${escapeHtml(t.sandbox.artilleryHint)}</span>
+        <div class="mode-pill artillery-pill">
+          <span class="pill-label">${natoIcon('ARTILLERY', 'btn-ico')}${escapeHtml(t.sandbox.artilleryHint)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'MOVE') {
       pills.push(`
         <div class="mode-pill">
-          <span>➔ ${escapeHtml(t.deck.moveClickHint)}</span>
+          <span class="pill-label">${natoIcon('MOVE', 'btn-ico')}${escapeHtml(t.deck.moveClickHint)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'ATTACK') {
       pills.push(`
         <div class="mode-pill attack-pill">
-          <span>⚔ ${escapeHtml(t.deck.attackClickHint)}</span>
+          <span class="pill-label">${natoIcon('ATTACK', 'btn-ico')}${escapeHtml(t.deck.attackClickHint)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'SMOKE') {
       pills.push(`
         <div class="mode-pill">
-          <span>💨 ${escapeHtml(t.deck.smokeClickHint)}</span>
+          <span class="pill-label">${natoIcon('SMOKE', 'btn-ico')}${escapeHtml(t.deck.smokeClickHint)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
     } else if (state.activeTool.kind === 'ARTILLERY') {
       pills.push(`
         <div class="mode-pill artillery-pill" data-testid="artillery-aim-pill">
-          <span>💥 ${escapeHtml(t.deck.artilleryHint)}</span>
+          <span class="pill-label">${natoIcon('ARTILLERY', 'btn-ico')}${escapeHtml(t.deck.artilleryHint)}</span>
           <button type="button" data-strip="cancel">${escapeHtml(t.deck.cancelTool)}</button>
         </div>
       `);
@@ -598,26 +827,30 @@ export class HudController {
     let mode: 'contested' | 'capture' | 'holding';
     let targetFlag = snapshot.flags.find((f) => f.id === 'B') ?? snapshot.flags[0];
     let text = '';
+    let iconName: 'WARNING' | 'TARGET' | 'TROPHY' = 'TARGET';
 
     if (contestedFlag) {
       mode = 'contested';
       targetFlag = contestedFlag;
-      text = `⚠ ${t.objective.defendFlag
+      iconName = 'WARNING';
+      text = t.objective.defendFlag
         .replace('{id}', contestedFlag.id)
-        .replace('{name}', contestedFlag.name)}`;
+        .replace('{name}', contestedFlag.name);
     } else if (held < 2) {
       mode = 'capture';
       const unownedB = snapshot.flags.find((f) => f.id === 'B' && f.owner !== fac);
       const nextFlag = unownedB ?? snapshot.flags.find((f) => f.owner !== fac) ?? targetFlag;
       targetFlag = nextFlag;
-      text = `🎯 ${t.objective.objectiveTitle}: ${t.objective.captureFlag
+      iconName = 'TARGET';
+      text = `${t.objective.objectiveTitle}: ${t.objective.captureFlag
         .replace('{id}', nextFlag.id)
         .replace('{name}', nextFlag.name)
         .replace('{held}', String(held))}`;
     } else {
       mode = 'holding';
       targetFlag = heldFlags.find((f) => f.id === 'B') ?? heldFlags[0] ?? targetFlag;
-      text = `🏆 ${t.objective.holdMajority.replace('{held}', String(held))}`;
+      iconName = 'TROPHY';
+      text = t.objective.holdMajority.replace('{held}', String(held));
     }
 
     const key = `${state.lang}|${mode}|${targetFlag.id}|${held}|${text}`;
@@ -626,9 +859,10 @@ export class HudController {
 
     this.objectiveEl.className = `objective-banner panel-glass interactive ${mode}`;
     this.objectiveEl.innerHTML = `
+      <span class="objective-ico">${natoIcon(iconName, 'obj-svg')}</span>
       <span class="objective-text">${escapeHtml(text)}</span>
-      <button type="button" class="objective-fly-btn" data-obj-fly="1" data-testid="objective-fly-btn">
-        ${escapeHtml(t.objective.flyThere)}
+      <button type="button" class="objective-fly-btn icon-label-btn" data-obj-fly="1" data-testid="objective-fly-btn">
+        ${natoIcon('CAMERA', 'btn-ico')}<span>${escapeHtml(t.objective.flyThere)}</span>
       </button>
     `;
     const tx = targetFlag.x;
@@ -666,7 +900,7 @@ export class HudController {
       .join('');
 
     this.radioFeedEl.innerHTML = `
-      <div class="radio-feed-head">📻 ${escapeHtml(t.deck.radioFeedTitle)}</div>
+      <div class="radio-feed-head">${natoIcon('RADIO', 'rf-ico')}<span>${escapeHtml(t.deck.radioFeedTitle)}</span></div>
       <div class="radio-feed-list">${rowsHtml}</div>
     `;
 
@@ -712,7 +946,7 @@ export class HudController {
           btn.className = `edge-alert interactive ${a.kind.toLowerCase()}`;
           btn.dataset.alertId = a.id;
           btn.innerHTML = `
-            <span class="edge-arrow" aria-hidden="true">▲</span>
+            <span class="edge-arrow" aria-hidden="true">${natoIcon('CHEVRON_UP', 'edge-arrow-ico')}</span>
             <span class="edge-label">${escapeHtml(a.label)}</span>
           `;
           btn.addEventListener('click', () => {
@@ -760,9 +994,9 @@ export class HudController {
     this.lastTrenchFloatKey = key;
 
     this.trenchFloatEl.innerHTML = `
-      <span class="trench-float-hint">${escapeHtml(t.deck.drawHint)} (${state.trenchPointCount})</span>
-      <button type="button" class="trench-finish-btn" data-trench="finish" data-testid="finish-trench-btn" ${state.trenchPointCount < 2 ? 'disabled' : ''}>
-        ${escapeHtml(t.deck.finishTrenchFloat)}
+      <span class="trench-float-hint">${natoIcon('TRENCH', 'btn-ico')}${escapeHtml(t.deck.drawHint)} (${state.trenchPointCount})</span>
+      <button type="button" class="trench-finish-btn icon-label-btn" data-trench="finish" data-testid="finish-trench-btn" ${state.trenchPointCount < 2 ? 'disabled' : ''}>
+        ${natoIcon('CHECK', 'btn-ico')}<span>${escapeHtml(t.deck.finishTrenchFloat)}</span>
       </button>
       <button type="button" data-trench="cancel">${escapeHtml(t.deck.cancelTool)}</button>
     `;
@@ -785,9 +1019,9 @@ export class HudController {
     this.lastLegendKey = key;
 
     this.legendEl.innerHTML = `
-      <span><span class="legend-swatch" style="background:#3a8ef6"></span>${escapeHtml(t.deck.coverLensLegend.blue)}</span>
-      <span><span class="legend-swatch" style="background:#f59e0b"></span>${escapeHtml(t.deck.coverLensLegend.orange)}</span>
-      <span><span class="legend-swatch" style="background:#ef4444"></span>${escapeHtml(t.deck.coverLensLegend.red)}</span>
+      <span><span class="legend-swatch" style="background:#4da3ff"></span>${escapeHtml(t.deck.coverLensLegend.blue)}</span>
+      <span><span class="legend-swatch" style="background:#e3b341"></span>${escapeHtml(t.deck.coverLensLegend.orange)}</span>
+      <span><span class="legend-swatch" style="background:#df5b4e"></span>${escapeHtml(t.deck.coverLensLegend.red)}</span>
     `;
   }
 
@@ -804,8 +1038,8 @@ export class HudController {
 
     this.sandboxEl.innerHTML = `
       <div class="sandbox-drawer-head">
-        <strong>${escapeHtml(t.sandbox.title)}</strong>
-        <button type="button" data-sb="close">✕</button>
+        <strong>${natoIcon('BOLT', 'btn-ico')}<span>${escapeHtml(t.sandbox.title)}</span></strong>
+        <button type="button" class="icon-only-btn" data-sb="close" aria-label="Close">${natoIcon('CLOSE', 'btn-ico')}</button>
       </div>
       <div class="sandbox-row">
         <button type="button" data-sb="fac" data-fac="WEST" class="${state.sandboxFaction === 'WEST' ? 'blue-active' : ''}">${escapeHtml(t.factions.WEST)}</button>
@@ -882,10 +1116,10 @@ export class HudController {
             title="${escapeHtml(t.units[sq.kind])} ${escapeHtml(sq.label)} · ${escapeHtml(t.orders[sq.order])}"
           >
             <span class="roster-pill-top">
-              <span class="roster-glyph">${unitGlyph(sq.kind)}</span>
+              <span class="roster-glyph">${natoIcon(unitKindToIcon(sq.kind), 'roster-ico')}</span>
               <span class="roster-name">${escapeHtml(t.unitsShort[sq.kind])}</span>
               <span class="roster-count tabular">${sq.aliveCount}/${maxCount}</span>
-              <span class="roster-order">${orderGlyph(sq.order)}</span>
+              <span class="roster-order">${natoIcon(orderToIcon(sq.order), 'roster-ord-ico')}</span>
             </span>
             <span class="roster-bar"><span class="roster-bar-fill ${low ? 'low' : ''}" style="width:${pct.toFixed(0)}%"></span></span>
           </button>
@@ -907,10 +1141,10 @@ export class HudController {
             title="${escapeHtml(t.units[vh.kind])} ${escapeHtml(vh.label)} · ${escapeHtml(t.orders[vh.order])}"
           >
             <span class="roster-pill-top">
-              <span class="roster-glyph">${unitGlyph(vh.kind)}</span>
+              <span class="roster-glyph">${natoIcon(unitKindToIcon(vh.kind), 'roster-ico')}</span>
               <span class="roster-name">${escapeHtml(t.unitsShort[vh.kind])}</span>
               <span class="roster-count tabular">${Math.round(pct)}%</span>
-              <span class="roster-order">${orderGlyph(vh.order)}</span>
+              <span class="roster-order">${natoIcon(orderToIcon(vh.order), 'roster-ord-ico')}</span>
             </span>
             <span class="roster-bar"><span class="roster-bar-fill ${low ? 'low' : ''}" style="width:${pct.toFixed(0)}%"></span></span>
           </button>
@@ -938,6 +1172,7 @@ export class HudController {
           title="${escapeHtml(t.deck.artilleryTooltip)}"
           ${artyDisabled ? 'disabled' : ''}
         >
+          ${natoIcon('ARTILLERY', 'btn-ico')}
           <span>${escapeHtml(t.deck.artilleryBtn)}</span>
           ${artyMeta}
         </button>
@@ -1044,7 +1279,7 @@ export class HudController {
       const headerBadge = `
         <span class="badge ${primarySquad.faction === 'WEST' ? 'badge-west' : 'badge-east'}">${escapeHtml(t.factions[primarySquad.faction])}</span>
         <span class="badge badge-stage" data-testid="drill-stage-badge">${escapeHtml(t.drillStages[primarySquad.drillStage])}</span>
-        <span class="badge" style="background:rgba(255,255,255,0.06);border-color:var(--border-subtle);color:var(--text-secondary)">${escapeHtml(t.orders[primarySquad.order])}</span>
+        <span class="badge badge-neutral">${escapeHtml(t.orders[primarySquad.order])}</span>
       `;
       const metricsHtml = `
         <span>${escapeHtml(t.deck.alive)}: <strong class="tabular">${primarySquad.aliveCount}</strong></span>
@@ -1072,7 +1307,7 @@ export class HudController {
               <div class="soldier-pill ${cls}">
                 <div class="soldier-top">
                   <span class="soldier-name" title="${escapeHtml(t.ranks[Math.max(0, Math.min(4, s.rank))])} ${escapeHtml(s.name)}">${escapeHtml(s.name)}</span>
-                  <span class="tabular" style="font-size:9px;color:${hpPct < 40 ? '#ff9489' : '#9ab36f'}">${Math.round(hpPct)}%</span>
+                  <span class="tabular" style="font-size:9px;color:${hpPct < 40 ? '#ff9489' : '#9fb476'}">${Math.round(hpPct)}%</span>
                 </div>
                 <div class="soldier-meta">
                   <span>${escapeHtml(t.roles[s.role])} · ${escapeHtml(t.postures[s.posture])}</span>
@@ -1131,13 +1366,13 @@ export class HudController {
               <div class="sel-metrics">${metricsHtml}</div>
             </div>
             <div class="quick-order-bar">
-              <button type="button" data-sel="move" data-testid="quick-order-move" title="${escapeHtml(t.deck.orderButtons.moveTip)}" class="${state.activeTool.kind === 'MOVE' ? 'blue-active' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.move)}</button>
-              <button type="button" data-sel="attack" data-testid="quick-order-attack" title="${escapeHtml(t.deck.orderButtons.attackTip)}" class="${state.activeTool.kind === 'ATTACK' ? 'danger' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.attack)}</button>
-              <button type="button" data-sel="garrison" data-testid="quick-order-garrison" title="${escapeHtml(t.deck.orderButtons.garrisonTip)}" class="${state.activeTool.kind === 'GARRISON' ? 'amber-active' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.garrison)}</button>
-              ${anyGarrisoned ? `<button type="button" data-sel="exit-garrison" title="${escapeHtml(t.deck.orderButtons.exitGarrisonTip)}" class="order-btn">${escapeHtml(t.deck.orderButtons.exitGarrison)}</button>` : ''}
-              <button type="button" data-sel="fortify" title="${escapeHtml(t.deck.orderButtons.fortifyTip)}" class="${state.activeTool.kind === 'FORTIFY' ? 'amber-active' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.fortify)}</button>
-              <button type="button" data-sel="smoke" title="${escapeHtml(t.deck.orderButtons.smokeTip)}" class="${state.activeTool.kind === 'SMOKE' ? 'amber-active' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.smoke)}</button>
-              <button type="button" data-sel="retreat" data-testid="quick-order-retreat" title="${escapeHtml(t.deck.orderButtons.retreatTip)}" class="order-btn">${escapeHtml(t.deck.orderButtons.retreat)}</button>
+              <button type="button" data-sel="move" data-testid="quick-order-move" title="${escapeHtml(t.deck.orderButtons.moveTip)}" class="icon-label-btn ${state.activeTool.kind === 'MOVE' ? 'blue-active' : 'order-btn'}">${natoIcon('MOVE', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.move)}</span></button>
+              <button type="button" data-sel="attack" data-testid="quick-order-attack" title="${escapeHtml(t.deck.orderButtons.attackTip)}" class="icon-label-btn ${state.activeTool.kind === 'ATTACK' ? 'danger' : 'order-btn'}">${natoIcon('ATTACK', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.attack)}</span></button>
+              <button type="button" data-sel="garrison" data-testid="quick-order-garrison" title="${escapeHtml(t.deck.orderButtons.garrisonTip)}" class="icon-label-btn ${state.activeTool.kind === 'GARRISON' ? 'amber-active' : 'order-btn'}">${natoIcon('GARRISON', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.garrison)}</span></button>
+              ${anyGarrisoned ? `<button type="button" data-sel="exit-garrison" title="${escapeHtml(t.deck.orderButtons.exitGarrisonTip)}" class="icon-label-btn order-btn">${natoIcon('MOVE', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.exitGarrison)}</span></button>` : ''}
+              <button type="button" data-sel="fortify" title="${escapeHtml(t.deck.orderButtons.fortifyTip)}" class="icon-label-btn ${state.activeTool.kind === 'FORTIFY' ? 'amber-active' : 'order-btn'}">${natoIcon('TRENCH', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.fortify)}</span></button>
+              <button type="button" data-sel="smoke" title="${escapeHtml(t.deck.orderButtons.smokeTip)}" class="icon-label-btn ${state.activeTool.kind === 'SMOKE' ? 'amber-active' : 'order-btn'}">${natoIcon('SMOKE', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.smoke)}</span></button>
+              <button type="button" data-sel="retreat" data-testid="quick-order-retreat" title="${escapeHtml(t.deck.orderButtons.retreatTip)}" class="icon-label-btn order-btn">${natoIcon('RETREAT', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.retreat)}</span></button>
             </div>
           </div>
         </div>
@@ -1146,8 +1381,8 @@ export class HudController {
         <div class="action-row">
           <div class="btn-group">${stanceBtns}</div>
           <div class="btn-group">
-            <button type="button" class="fpv-launch-btn" data-sel="fpv-manual" data-testid="fpv-manual-btn" title="${escapeHtml(t.deck.flyFpvTip)}" ${totalFpvCharges <= 0 ? 'disabled' : ''}>
-              ${escapeHtml(t.deck.flyFpv)}${totalFpvCharges > 0 ? ` (${totalFpvCharges})` : ''}
+            <button type="button" class="fpv-launch-btn icon-label-btn" data-sel="fpv-manual" data-testid="fpv-manual-btn" title="${escapeHtml(t.deck.flyFpvTip)}" ${totalFpvCharges <= 0 ? 'disabled' : ''}>
+              ${natoIcon('DRONE', 'btn-ico')}<span>${escapeHtml(t.deck.flyFpv)}${totalFpvCharges > 0 ? ` (${totalFpvCharges})` : ''}</span>
             </button>
             <button type="button" data-sel="fpv-auto" data-testid="fpv-auto-btn" title="${escapeHtml(t.deck.autoFpvTip)}" ${totalFpvCharges <= 0 ? 'disabled' : ''}>${escapeHtml(t.deck.autoFpv)}</button>
           </div>
@@ -1172,9 +1407,9 @@ export class HudController {
               </div>
             </div>
             <div class="quick-order-bar">
-              <button type="button" data-sel="move" data-testid="quick-order-move" title="${escapeHtml(t.deck.orderButtons.moveTip)}" class="${state.activeTool.kind === 'MOVE' ? 'blue-active' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.move)}</button>
-              <button type="button" data-sel="attack" data-testid="quick-order-attack" title="${escapeHtml(t.deck.orderButtons.attackTip)}" class="${state.activeTool.kind === 'ATTACK' ? 'danger' : 'order-btn'}">${escapeHtml(t.deck.orderButtons.attack)}</button>
-              <button type="button" data-sel="retreat" data-testid="quick-order-retreat" title="${escapeHtml(t.deck.orderButtons.retreatTip)}" class="order-btn">${escapeHtml(t.deck.orderButtons.retreat)}</button>
+              <button type="button" data-sel="move" data-testid="quick-order-move" title="${escapeHtml(t.deck.orderButtons.moveTip)}" class="icon-label-btn ${state.activeTool.kind === 'MOVE' ? 'blue-active' : 'order-btn'}">${natoIcon('MOVE', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.move)}</span></button>
+              <button type="button" data-sel="attack" data-testid="quick-order-attack" title="${escapeHtml(t.deck.orderButtons.attackTip)}" class="icon-label-btn ${state.activeTool.kind === 'ATTACK' ? 'danger' : 'order-btn'}">${natoIcon('ATTACK', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.attack)}</span></button>
+              <button type="button" data-sel="retreat" data-testid="quick-order-retreat" title="${escapeHtml(t.deck.orderButtons.retreatTip)}" class="icon-label-btn order-btn">${natoIcon('RETREAT', 'btn-ico')}<span>${escapeHtml(t.deck.orderButtons.retreat)}</span></button>
             </div>
           </div>
         </div>
@@ -1282,7 +1517,7 @@ export class HudController {
                   <div class="palette-item-info">
                     <div class="palette-item-top">
                       <span>${escapeHtml(t.unitsShort[u])}</span>
-                      ${needsResearch ? '<span class="badge badge-alert">🔒</span>' : ''}
+                      ${needsResearch ? `<span class="badge badge-alert">${natoIcon('LOCK', 'badge-ico-only')}</span>` : ''}
                     </div>
                     <div class="palette-item-sub">
                       <span>${escapeHtml(compactCost)}</span>
@@ -1383,16 +1618,275 @@ export class HudController {
     this.toastEl.hidden = false;
   }
 
-  private renderMinimap(snapshot: RenderSnapshot, state: HudViewState): void {
+  /**
+   * Bakes static topographic map (NW hillshade, hypsometric elevation ramp, contour lines,
+   * ponds, mud basins, standing tree canopies, roads, trenches, village & base buildings, depots)
+   * onto an offscreen Retina canvas. Called only on first load, map reset, or throttled dirty flag.
+   */
+  private bakeMinimapTerrain(snapshot: RenderSnapshot): void {
+    const bctx = this.minimapTerrainCtx;
+    if (!bctx) return;
+
+    const size = MINIMAP_RES;
+    const scale = size / MAP_SIZE;
+
+    // 1. Sample elevation grid (including crater depressions)
+    const heights = new Float32Array(TOPO_GRID * TOPO_GRID);
+    const cellWorld = MAP_SIZE / (TOPO_GRID - 1);
+    for (let gz = 0; gz < TOPO_GRID; gz++) {
+      const wz = gz * cellWorld;
+      for (let gx = 0; gx < TOPO_GRID; gx++) {
+        const wx = gx * cellWorld;
+        heights[gz * TOPO_GRID + gx] = sampleOstkammBaseRelief(wx, wz);
+      }
+    }
+
+    for (let i = 0; i < snapshot.craters.length; i++) {
+      const c = snapshot.craters[i];
+      const rad = Math.max(2.5, c.radius * 1.15);
+      const minGx = clamp(Math.floor((c.x - rad) / cellWorld), 0, TOPO_GRID - 1);
+      const maxGx = clamp(Math.ceil((c.x + rad) / cellWorld), 0, TOPO_GRID - 1);
+      const minGz = clamp(Math.floor((c.z - rad) / cellWorld), 0, TOPO_GRID - 1);
+      const maxGz = clamp(Math.ceil((c.z + rad) / cellWorld), 0, TOPO_GRID - 1);
+      for (let gz = minGz; gz <= maxGz; gz++) {
+        const wz = gz * cellWorld;
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          const wx = gx * cellWorld;
+          const d = Math.hypot(wx - c.x, wz - c.z);
+          if (d < rad) {
+            const f = 1 - d / rad;
+            heights[gz * TOPO_GRID + gx] -= c.depth * f * f;
+          }
+        }
+      }
+    }
+
+    // 2. Render NW hillshade + hypsometric elevation + minor/major contour lines
+    const raster = document.createElement('canvas');
+    raster.width = TOPO_GRID;
+    raster.height = TOPO_GRID;
+    const rctx = raster.getContext('2d');
+    if (rctx) {
+      const img = rctx.createImageData(TOPO_GRID, TOPO_GRID);
+      const data = img.data;
+      // Normalized NW sun direction (-X, +Y, -Z) for crisp cartographic relief shading
+      const lx = -0.62;
+      const ly = 0.69;
+      const lz = -0.37;
+      const reliefExaggeration = 2.6;
+
+      for (let gz = 0; gz < TOPO_GRID; gz++) {
+        const gzU = Math.max(0, gz - 1);
+        const gzD = Math.min(TOPO_GRID - 1, gz + 1);
+        const wz = gz * cellWorld;
+        for (let gx = 0; gx < TOPO_GRID; gx++) {
+          const gxL = Math.max(0, gx - 1);
+          const gxR = Math.min(TOPO_GRID - 1, gx + 1);
+          const wx = gx * cellWorld;
+
+          const h = heights[gz * TOPO_GRID + gx];
+          const dhx = ((heights[gz * TOPO_GRID + gxR] - heights[gz * TOPO_GRID + gxL]) / (2 * cellWorld)) * reliefExaggeration;
+          const dhz = ((heights[gzD * TOPO_GRID + gx] - heights[gzU * TOPO_GRID + gx]) / (2 * cellWorld)) * reliefExaggeration;
+
+          const nx = -dhx;
+          const ny = 1.0;
+          const nz = -dhz;
+          const invLen = 1 / Math.hypot(nx, ny, nz);
+          const ndotl = clamp((nx * lx + ny * ly + nz * lz) * invLen, 0, 1);
+          const shade = 0.68 + ndotl * 0.62;
+
+          let r: number;
+          let g: number;
+          let b: number;
+
+          const isPond =
+            h < 0.68 && (Math.hypot(wx - 92, wz - 46) < 15 || Math.hypot(wx - 292, wz - 338) < 15);
+          const isMud =
+            Math.hypot(wx - 112, wz - 104) < 16 || Math.hypot(wx - 274, wz - 280) < 16;
+
+          if (isPond) {
+            r = 38;
+            g = 72;
+            b = 96;
+          } else if (isMud) {
+            r = 58;
+            g = 56;
+            b = 42;
+          } else {
+            // Smooth hypsometric Central European olive -> khaki -> ridge ochre-sage ramp
+            const t = clamp((h - 0.8) / 9.2, 0, 1);
+            if (t < 0.5) {
+              const k = t * 2;
+              r = 42 + k * 28;
+              g = 56 + k * 23;
+              b = 40 + k * 14;
+            } else {
+              const k = (t - 0.5) * 2;
+              r = 70 + k * 34;
+              g = 79 + k * 24;
+              b = 54 + k * 18;
+            }
+          }
+
+          // Topographic contour lines: minor every 1.5m, major index every 3.0m
+          if (!isPond) {
+            const minorStep = 1.5;
+            const bIdx = Math.floor(h / minorStep);
+            const bR = Math.floor(heights[gz * TOPO_GRID + gxR] / minorStep);
+            const bD = Math.floor(heights[gzD * TOPO_GRID + gx] / minorStep);
+            if (bIdx !== bR || bIdx !== bD) {
+              const isMajor = Math.max(bIdx, bR, bD) % 2 === 0;
+              const darken = isMajor ? 0.66 : 0.84;
+              r *= darken;
+              g *= darken;
+              b *= darken;
+            }
+          }
+
+          const off = (gz * TOPO_GRID + gx) * 4;
+          data[off] = clamp(Math.round(r * shade), 0, 255);
+          data[off + 1] = clamp(Math.round(g * shade), 0, 255);
+          data[off + 2] = clamp(Math.round(b * shade), 0, 255);
+          data[off + 3] = 255;
+        }
+      }
+
+      rctx.putImageData(img, 0, 0);
+      bctx.imageSmoothingEnabled = true;
+      bctx.drawImage(raster, 0, 0, size, size);
+    } else {
+      bctx.fillStyle = '#263024';
+      bctx.fillRect(0, 0, size, size);
+    }
+
+    // 3. Standing forest & hedgerow canopy tint
+    bctx.fillStyle = 'rgba(28, 48, 28, 0.52)';
+    for (let i = 0; i < snapshot.trees.length; i++) {
+      const tr = snapshot.trees[i];
+      if (!tr.standing) continue;
+      const rad = Math.max(1.8, Math.min(4.6, tr.radius * scale * 2.1));
+      bctx.beginPath();
+      bctx.arc(tr.x * scale, tr.z * scale, rad, 0, Math.PI * 2);
+      bctx.fill();
+    }
+
+    // 4. Crater scorch pips
+    if (snapshot.craters.length > 0) {
+      bctx.fillStyle = 'rgba(22, 19, 15, 0.52)';
+      for (let i = 0; i < snapshot.craters.length; i++) {
+        const c = snapshot.craters[i];
+        bctx.beginPath();
+        bctx.arc(c.x * scale, c.z * scale, Math.max(1.5, c.radius * scale * 0.9), 0, Math.PI * 2);
+        bctx.fill();
+      }
+    }
+
+    // 5. Road network (cased dark outline + warm asphalt inner stroke)
+    bctx.lineCap = 'round';
+    bctx.lineJoin = 'round';
+    for (const poly of snapshot.roadPolylines) {
+      if (poly.length < 2) continue;
+      bctx.beginPath();
+      bctx.moveTo(poly[0].x * scale, poly[0].z * scale);
+      for (let i = 1; i < poly.length; i++) {
+        bctx.lineTo(poly[i].x * scale, poly[i].z * scale);
+      }
+      bctx.strokeStyle = 'rgba(18, 22, 20, 0.72)';
+      bctx.lineWidth = 6.2;
+      bctx.stroke();
+      bctx.strokeStyle = 'rgba(164, 157, 138, 0.82)';
+      bctx.lineWidth = 3.2;
+      bctx.stroke();
+    }
+
+    // 6. Intact trenches
+    bctx.strokeStyle = '#c9a15a';
+    bctx.lineWidth = 2.4;
+    for (let i = 0; i < snapshot.trenches.length; i++) {
+      const tr = snapshot.trenches[i];
+      if (tr.collapsed) continue;
+      bctx.beginPath();
+      bctx.moveTo(tr.x1 * scale, tr.z1 * scale);
+      bctx.lineTo(tr.x2 * scale, tr.z2 * scale);
+      bctx.stroke();
+    }
+
+    // 7. Village buildings (rotated footprints with subtle drop shadow)
+    for (let i = 0; i < snapshot.worldBuildings.length; i++) {
+      const wb = snapshot.worldBuildings[i];
+      if (wb.collapsed) continue;
+      const bw = Math.max(4.5, wb.width * scale);
+      const bd = Math.max(4.5, wb.depth * scale);
+      bctx.save();
+      bctx.translate(wb.x * scale, wb.z * scale);
+      bctx.rotate(-wb.rotation);
+      bctx.fillStyle = 'rgba(8, 12, 14, 0.55)';
+      bctx.fillRect(-bw / 2 + 1.4, -bd / 2 + 1.6, bw, bd);
+      bctx.fillStyle = wb.fortified ? '#d6c18f' : '#bcc2ba';
+      bctx.fillRect(-bw / 2, -bd / 2, bw, bd);
+      bctx.strokeStyle = 'rgba(18, 22, 26, 0.65)';
+      bctx.lineWidth = 1;
+      bctx.strokeRect(-bw / 2, -bd / 2, bw, bd);
+      bctx.restore();
+    }
+
+    // 8. Supply depots (diamond markers)
+    const depotPoints: ReadonlyArray<[Vec2, string]> = [
+      [snapshot.depots.WEST, '#4da3ff'],
+      [snapshot.depots.EAST, '#df5b4e'],
+    ];
+    for (const [dp, col] of depotPoints) {
+      bctx.save();
+      bctx.translate(dp.x * scale, dp.z * scale);
+      bctx.rotate(Math.PI * 0.25);
+      bctx.fillStyle = col;
+      bctx.fillRect(-4, -4, 8, 8);
+      bctx.strokeStyle = '#0d1216';
+      bctx.lineWidth = 1.4;
+      bctx.strokeRect(-4, -4, 8, 8);
+      bctx.restore();
+    }
+
+    // 9. Base structures
+    for (let i = 0; i < snapshot.buildings.length; i++) {
+      const b = snapshot.buildings[i];
+      if (!b.alive) continue;
+      const bx = b.x * scale;
+      const bz = b.z * scale;
+      const sz = b.kind === 'HQ' ? 9 : 6.5;
+      bctx.fillStyle = b.faction === 'WEST' ? '#4da3ff' : '#df5b4e';
+      bctx.fillRect(bx - sz / 2, bz - sz / 2, sz, sz);
+      bctx.strokeStyle = '#0c1115';
+      bctx.lineWidth = 1.3;
+      bctx.strokeRect(bx - sz / 2, bz - sz / 2, sz, sz);
+    }
+
+    // Subtle cartographic grid lines (every ~96m -> 4x4 grid)
+    bctx.strokeStyle = 'rgba(210, 224, 236, 0.09)';
+    bctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const p = (size * i) / 4;
+      bctx.beginPath();
+      bctx.moveTo(p, 0);
+      bctx.lineTo(p, size);
+      bctx.moveTo(0, p);
+      bctx.lineTo(size, p);
+      bctx.stroke();
+    }
+  }
+
+  private renderMinimap(snapshot: RenderSnapshot, state: HudViewState, now: number, force: boolean): void {
     const t = getTranslations(state.lang);
     const hasMap = snapshot.economy[snapshot.playerFaction].hasLiveMinimap;
     const lockKey = `${state.lang}|${hasMap}`;
-    if (lockKey !== this.lastMinimapLockKey) {
+    const lockChanged = lockKey !== this.lastMinimapLockKey;
+    if (lockChanged) {
       this.lastMinimapLockKey = lockKey;
       this.minimapTitleEl.textContent = t.minimap.title;
       this.minimapLockEl.hidden = hasMap;
       if (!hasMap) {
         this.minimapLockEl.innerHTML = `
+          <span class="minimap-lock-ico">${natoIcon('LOCK', 'lock-svg')}</span>
           <strong>${escapeHtml(t.minimap.lockedTitle)}</strong>
           <span>${escapeHtml(t.minimap.lockedSub)}</span>
         `;
@@ -1402,93 +1896,163 @@ export class HudController {
     const ctx = this.minimapCtx;
     if (!ctx) return;
 
+    const structSig = `${snapshot.buildings.filter((b) => b.alive).length}|${snapshot.trenches.length}|${snapshot.worldBuildings.filter((w) => !w.collapsed).length}|${snapshot.craters.length}|${snapshot.trees.filter((tr) => tr.standing).length}`;
+    const mapReset = snapshot.tick < this.lastMinimapTick;
+    this.lastMinimapTick = snapshot.tick;
+
+    let justBaked = false;
+    if (structSig !== this.lastMinimapStructSig) {
+      this.lastMinimapStructSig = structSig;
+      this.minimapTerrainDirty = true;
+    }
+
+    if (
+      !this.minimapBaked ||
+      mapReset ||
+      (this.minimapTerrainDirty && now - this.lastMinimapBakeMs >= MINIMAP_BAKE_THROTTLE_MS)
+    ) {
+      this.bakeMinimapTerrain(snapshot);
+      this.minimapBaked = true;
+      this.minimapTerrainDirty = false;
+      this.lastMinimapBakeMs = now;
+      justBaked = true;
+    }
+
+    // Immediate redraw on camera move/zoom/yaw, map bake, lock toggle, or force; otherwise ~12 Hz throttle
+    const camMoved =
+      !Number.isFinite(this.lastMinimapCamX) ||
+      Math.hypot(state.cameraTarget.x - this.lastMinimapCamX, state.cameraTarget.z - this.lastMinimapCamZ) > 0.25 ||
+      Math.abs(state.cameraZoom - this.lastMinimapZoom) > 0.008 ||
+      Math.abs(this.cameraYaw - this.lastMinimapYaw) > 0.008;
+
+    if (!force && !lockChanged && !justBaked && !camMoved && now - this.lastMinimapDrawMs < MINIMAP_DRAW_THROTTLE_MS) {
+      return;
+    }
+
+    this.lastMinimapDrawMs = now;
+    this.lastMinimapCamX = state.cameraTarget.x;
+    this.lastMinimapCamZ = state.cameraTarget.z;
+    this.lastMinimapZoom = state.cameraZoom;
+    this.lastMinimapYaw = this.cameraYaw;
+
     const size = this.minimapCanvas.width;
     const scale = size / MAP_SIZE;
 
-    ctx.fillStyle = '#252e23';
-    ctx.fillRect(0, 0, size, size);
-
-    const ridgeGrad = ctx.createLinearGradient(size * 0.36, 0, size * 0.64, 0);
-    ridgeGrad.addColorStop(0, 'rgba(130, 128, 92, 0)');
-    ridgeGrad.addColorStop(0.5, 'rgba(155, 145, 102, 0.36)');
-    ridgeGrad.addColorStop(1, 'rgba(130, 128, 92, 0)');
-    ctx.fillStyle = ridgeGrad;
-    ctx.fillRect(size * 0.34, 0, size * 0.32, size);
+    // 1. Blit cached topographic terrain relief layer in one fast drawImage call
+    ctx.drawImage(this.minimapTerrainCanvas, 0, 0, size, size);
 
     if (!hasMap) return;
 
-    ctx.strokeStyle = 'rgba(165, 160, 144, 0.52)';
-    ctx.lineWidth = 2;
-    for (const poly of snapshot.roadPolylines) {
-      if (poly.length < 2) continue;
-      ctx.beginPath();
-      ctx.moveTo(poly[0].x * scale, poly[0].z * scale);
-      for (let i = 1; i < poly.length; i++) {
-        ctx.lineTo(poly[i].x * scale, poly[i].z * scale);
+    // 2. Active artillery strike warning rings
+    if (snapshot.artilleryStrikes.length > 0) {
+      for (let i = 0; i < snapshot.artilleryStrikes.length; i++) {
+        const s = snapshot.artilleryStrikes[i];
+        ctx.beginPath();
+        ctx.arc(s.x * scale, s.z * scale, Math.max(8, s.radius * scale), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 140, 42, 0.24)';
+        ctx.fill();
+        ctx.strokeStyle = '#ff9c3b';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
       }
-      ctx.stroke();
     }
 
-    ctx.strokeStyle = '#9b8356';
-    ctx.lineWidth = 1.6;
-    for (const tr of snapshot.trenches) {
-      if (tr.collapsed) continue;
-      ctx.beginPath();
-      ctx.moveTo(tr.x1 * scale, tr.z1 * scale);
-      ctx.lineTo(tr.x2 * scale, tr.z2 * scale);
-      ctx.stroke();
-    }
-
-    ctx.fillStyle = 'rgba(195, 198, 186, 0.55)';
-    for (const wb of snapshot.worldBuildings) {
-      if (wb.collapsed) continue;
-      const bw = Math.max(3, wb.width * scale);
-      const bd = Math.max(3, wb.depth * scale);
-      ctx.fillRect(wb.x * scale - bw / 2, wb.z * scale - bd / 2, bw, bd);
-    }
-
-    for (const b of snapshot.buildings) {
-      if (!b.alive) continue;
-      ctx.fillStyle = b.faction === 'WEST' ? '#4f94ea' : '#df5b4e';
-      ctx.fillRect(b.x * scale - 2.5, b.z * scale - 2.5, 5, 5);
-    }
-
-    for (const f of snapshot.flags) {
+    // 3. Flag sector markers with progress arcs
+    for (let i = 0; i < snapshot.flags.length; i++) {
+      const f = snapshot.flags[i];
       const fx = f.x * scale;
       const fz = f.z * scale;
       ctx.beginPath();
-      ctx.arc(fx, fz, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = f.owner === 'WEST' ? '#4f94ea' : f.owner === 'EAST' ? '#df5b4e' : '#9aa095';
+      ctx.arc(fx, fz, 10.5, 0, Math.PI * 2);
+      ctx.fillStyle = f.owner === 'WEST' ? '#245896' : f.owner === 'EAST' ? '#8f2923' : '#3a444d';
       ctx.fill();
-      ctx.strokeStyle = '#f2f5ec';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = f.owner === 'WEST' ? '#6eb4ff' : f.owner === 'EAST' ? '#ff857a' : '#e3b341';
+      ctx.lineWidth = 2;
       ctx.stroke();
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 7px ui-monospace, monospace';
+
+      const absP = Math.abs(Math.max(-1, Math.min(1, f.captureProgress)));
+      if (absP > 0.02 && absP < 0.99) {
+        ctx.beginPath();
+        ctx.arc(fx, fz, 13, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * absP);
+        ctx.strokeStyle = f.captureProgress > 0 ? '#4da3ff' : '#df5b4e';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#f5f8fc';
+      ctx.font = 'bold 12px ui-monospace, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(f.id, fx, fz + 0.5);
     }
 
-    for (const s of snapshot.soldiers) {
+    // 4. Living soldiers
+    for (let i = 0; i < snapshot.soldiers.length; i++) {
+      const s = snapshot.soldiers[i];
       if (!s.alive) continue;
-      ctx.fillStyle = s.faction === 'WEST' ? '#85beff' : '#ff8c82';
-      ctx.fillRect(s.x * scale - 1, s.z * scale - 1, 2, 2);
+      ctx.fillStyle = s.faction === 'WEST' ? '#82c0ff' : '#ff8c82';
+      ctx.fillRect(s.x * scale - 1.5, s.z * scale - 1.5, 3, 3);
     }
 
-    for (const v of snapshot.vehicles) {
+    // 5. Rotated directional vehicles
+    for (let i = 0; i < snapshot.vehicles.length; i++) {
+      const v = snapshot.vehicles[i];
       if (!v.alive) continue;
-      ctx.fillStyle = v.faction === 'WEST' ? '#b8d9ff' : '#ffb8b1';
-      ctx.fillRect(v.x * scale - 2.2, v.z * scale - 2.2, 4.4, 4.4);
+      ctx.save();
+      ctx.translate(v.x * scale, v.z * scale);
+      ctx.rotate(-v.facing);
+      ctx.fillStyle = v.faction === 'WEST' ? '#cfe6ff' : '#ffc8c2';
+      ctx.strokeStyle = v.faction === 'WEST' ? '#1c4d87' : '#7a1f1b';
+      ctx.lineWidth = 1.2;
+      const w = COMBAT_VEHICLE_KINDS.has(v.kind) ? 6.5 : 5;
+      const h = COMBAT_VEHICLE_KINDS.has(v.kind) ? 9 : 7;
+      ctx.fillRect(-w / 2, -h / 2, w, h);
+      ctx.strokeRect(-w / 2, -h / 2, w, h);
+      ctx.restore();
     }
 
-    const halfH = 68 / Math.max(0.55, state.cameraZoom);
-    const viewW = halfH * 2 * (16 / 9);
-    const viewH = halfH * 2;
-    const bx = (state.cameraTarget.x - viewW * 0.5) * scale;
-    const bz = (state.cameraTarget.z - viewH * 0.5) * scale;
-    ctx.strokeStyle = 'rgba(242, 248, 224, 0.85)';
-    ctx.lineWidth = 1.2;
-    ctx.strokeRect(bx, bz, viewW * scale, viewH * scale);
+    // 6. Accurate rotated camera frustum trapezoid (matches scene.ts orbit yaw convention!)
+    const yaw = this.cameraYaw;
+    const zoom = Math.max(0.55, state.cameraZoom);
+    const fwdX = -Math.sin(yaw);
+    const fwdZ = -Math.cos(yaw);
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+
+    const aspect = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerWidth / window.innerHeight : 16 / 9;
+    const halfSpan = 56 / zoom;
+    const nearDist = halfSpan * 0.72;
+    const farDist = halfSpan * 1.18;
+    const nearHalfW = halfSpan * aspect * 0.62;
+    const farHalfW = halfSpan * aspect * 1.05;
+
+    const tx = state.cameraTarget.x;
+    const tz = state.cameraTarget.z;
+    const nlx = (tx - fwdX * nearDist - rightX * nearHalfW) * scale;
+    const nlz = (tz - fwdZ * nearDist - rightZ * nearHalfW) * scale;
+    const nrx = (tx - fwdX * nearDist + rightX * nearHalfW) * scale;
+    const nrz = (tz - fwdZ * nearDist + rightZ * nearHalfW) * scale;
+    const frx = (tx + fwdX * farDist + rightX * farHalfW) * scale;
+    const frz = (tz + fwdZ * farDist + rightZ * farHalfW) * scale;
+    const flx = (tx + fwdX * farDist - rightX * farHalfW) * scale;
+    const flz = (tz + fwdZ * farDist - rightZ * farHalfW) * scale;
+
+    ctx.beginPath();
+    ctx.moveTo(nlx, nlz);
+    ctx.lineTo(nrx, nrz);
+    ctx.lineTo(frx, frz);
+    ctx.lineTo(flx, flz);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(232, 240, 248, 0.08)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(238, 244, 250, 0.88)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Subtle target center crosshair dot
+    ctx.fillStyle = '#e3b341';
+    ctx.beginPath();
+    ctx.arc(tx * scale, tz * scale, 2.2, 0, Math.PI * 2);
+    ctx.fill();
   }
 }
