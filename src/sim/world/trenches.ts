@@ -48,13 +48,20 @@ export interface SerializedTrenchState {
   nextFortId: number;
 }
 
+const TRENCH_GRID_DIM = 16;
+const TRENCH_BUCKET_SIZE = MAP_SIZE / TRENCH_GRID_DIM; // 24m (matches 16x16 chunk grid)
+
 export class TrenchSystem {
   private heightmap: TerrainHeightmap;
   private isInsideBuilding: (x: number, z: number, pad: number) => boolean;
   private onTerrainModified: () => void;
+  private onDirtyChunkRect?: (minGx: number, minGz: number, maxGx: number, maxGz: number) => void;
 
   private trenches: TrenchSegment[] = [];
   private trenchById = new Map<number, TrenchSegment>();
+  private buckets: TrenchSegment[][];
+  private queryStamp = 0;
+  private seenStamp = new Uint32Array(256);
   private fortifications: FortificationState[] = [];
   private nextTrenchId = 1;
   private nextFortId = 1;
@@ -62,11 +69,103 @@ export class TrenchSystem {
   constructor(
     heightmap: TerrainHeightmap,
     isInsideBuilding: (x: number, z: number, pad: number) => boolean,
-    onTerrainModified: () => void
+    onTerrainModified: () => void,
+    onDirtyChunkRect?: (minGx: number, minGz: number, maxGx: number, maxGz: number) => void
   ) {
     this.heightmap = heightmap;
     this.isInsideBuilding = isInsideBuilding;
     this.onTerrainModified = onTerrainModified;
+    this.onDirtyChunkRect = onDirtyChunkRect;
+    this.buckets = new Array(TRENCH_GRID_DIM * TRENCH_GRID_DIM);
+    for (let i = 0; i < this.buckets.length; i++) {
+      this.buckets[i] = [];
+    }
+  }
+
+  private bucketCoord(v: number): number {
+    const c = Math.floor(v / TRENCH_BUCKET_SIZE);
+    return c < 0 ? 0 : c >= TRENCH_GRID_DIM ? TRENCH_GRID_DIM - 1 : c;
+  }
+
+  private bucketIndex(x: number, z: number): number {
+    return this.bucketCoord(z) * TRENCH_GRID_DIM + this.bucketCoord(x);
+  }
+
+  private insertSegmentIntoBuckets(seg: TrenchSegment): void {
+    // Covers getTrenchAt (0.65*w + 0.35), damageTrenchInRadius (0.6*w), and anti-FPV canopy (0.75*w + 1.4).
+    const pad = seg.width * 0.75 + 1.5;
+    const minBx = this.bucketCoord(Math.min(seg.x1, seg.x2) - pad);
+    const maxBx = this.bucketCoord(Math.max(seg.x1, seg.x2) + pad);
+    const minBz = this.bucketCoord(Math.min(seg.z1, seg.z2) - pad);
+    const maxBz = this.bucketCoord(Math.max(seg.z1, seg.z2) + pad);
+    for (let bz = minBz; bz <= maxBz; bz++) {
+      const row = bz * TRENCH_GRID_DIM;
+      for (let bx = minBx; bx <= maxBx; bx++) {
+        this.buckets[row + bx].push(seg);
+      }
+    }
+  }
+
+  private rebuildBuckets(): void {
+    for (let i = 0; i < this.buckets.length; i++) {
+      this.buckets[i].length = 0;
+    }
+    for (let i = 0; i < this.trenches.length; i++) {
+      this.insertSegmentIntoBuckets(this.trenches[i]);
+    }
+  }
+
+  private nextQueryStamp(): number {
+    this.queryStamp = (this.queryStamp + 1) >>> 0;
+    if (this.queryStamp === 0) {
+      this.seenStamp.fill(0);
+      this.queryStamp = 1;
+    }
+    return this.queryStamp;
+  }
+
+  private markSeen(id: number, stamp: number): boolean {
+    if (id >= this.seenStamp.length) {
+      const next = new Uint32Array(Math.max(this.seenStamp.length * 2, id + 64));
+      next.set(this.seenStamp);
+      this.seenStamp = next;
+    }
+    if (this.seenStamp[id] === stamp) return false;
+    this.seenStamp[id] = stamp;
+    return true;
+  }
+
+  private forEachSegmentInRect(
+    minX: number,
+    minZ: number,
+    maxX: number,
+    maxZ: number,
+    visitor: (seg: TrenchSegment) => void
+  ): void {
+    const minBx = this.bucketCoord(minX);
+    const maxBx = this.bucketCoord(maxX);
+    const minBz = this.bucketCoord(minZ);
+    const maxBz = this.bucketCoord(maxZ);
+    if (minBx === maxBx && minBz === maxBz) {
+      const bucket = this.buckets[minBz * TRENCH_GRID_DIM + minBx];
+      for (let i = 0; i < bucket.length; i++) {
+        visitor(bucket[i]);
+      }
+      return;
+    }
+    const stamp = this.nextQueryStamp();
+    for (let bz = minBz; bz <= maxBz; bz++) {
+      const row = bz * TRENCH_GRID_DIM;
+      for (let bx = minBx; bx <= maxBx; bx++) {
+        const bucket = this.buckets[row + bx];
+        for (let i = 0; i < bucket.length; i++) {
+          const seg = bucket[i];
+          if (this.markSeen(seg.id, stamp)) {
+            visitor(seg);
+          }
+        }
+      }
+    }
   }
 
   getTrenches(): TrenchSegment[] {
@@ -89,10 +188,11 @@ export class TrenchSystem {
   }
 
   getTrenchAt(x: number, z: number): TrenchSegment | null {
+    const bucket = this.buckets[this.bucketIndex(x, z)];
     let best: TrenchSegment | null = null;
     let bestDistSq = Infinity;
-    for (let i = 0; i < this.trenches.length; i++) {
-      const seg = this.trenches[i];
+    for (let i = 0; i < bucket.length; i++) {
+      const seg = bucket[i];
       if (seg.progress < 0.25) continue;
       const hitRadius = seg.width * 0.65 + 0.35;
       const res = pointToSegmentDistSq(x, z, seg.x1, seg.z1, seg.x2, seg.z2);
@@ -359,12 +459,18 @@ export class TrenchSystem {
       }
     }
 
-    this.heightmap.markDirtyRect(minGx - 1, minGz - 1, maxGx + 1, maxGz + 1);
+    const dMinGx = minGx - 1;
+    const dMinGz = minGz - 1;
+    const dMaxGx = maxGx + 1;
+    const dMaxGz = maxGz + 1;
+    this.heightmap.markDirtyRect(dMinGx, dMinGz, dMaxGx, dMaxGz);
+    this.onDirtyChunkRect?.(dMinGx, dMinGz, dMaxGx, dMaxGz);
   }
 
   private isPointInOtherIntactTrench(x: number, z: number, excludeId: number): boolean {
-    for (let i = 0; i < this.trenches.length; i++) {
-      const seg = this.trenches[i];
+    const bucket = this.buckets[this.bucketIndex(x, z)];
+    for (let i = 0; i < bucket.length; i++) {
+      const seg = bucket[i];
       if (seg.id === excludeId || seg.collapsed || seg.progress < 0.25) continue;
       const hw = seg.width * 0.45;
       if (pointToSegmentDistSq(x, z, seg.x1, seg.z1, seg.x2, seg.z2).distSq <= hw * hw) {
@@ -417,15 +523,21 @@ export class TrenchSystem {
         };
         this.trenches.push(seg);
         this.trenchById.set(seg.id, seg);
+        this.insertSegmentIntoBuckets(seg);
         created.push(seg);
       }
     }
 
     // Link adjacent segments within endpoint tolerance (network graph)
-    const linkTolSq = 4.0 * 4.0;
+    const linkTol = 4.0;
+    const linkTolSq = linkTol * linkTol;
     for (const seg of created) {
-      for (const other of this.trenches) {
-        if (other.id === seg.id || other.faction !== seg.faction) continue;
+      const minX = Math.min(seg.x1, seg.x2) - linkTol;
+      const maxX = Math.max(seg.x1, seg.x2) + linkTol;
+      const minZ = Math.min(seg.z1, seg.z2) - linkTol;
+      const maxZ = Math.max(seg.z1, seg.z2) + linkTol;
+      this.forEachSegmentInRect(minX, minZ, maxX, maxZ, (other) => {
+        if (other.id === seg.id || other.faction !== seg.faction) return;
         const near =
           Math.hypot(seg.x1 - other.x1, seg.z1 - other.z1) ** 2 <= linkTolSq ||
           Math.hypot(seg.x1 - other.x2, seg.z1 - other.z2) ** 2 <= linkTolSq ||
@@ -439,7 +551,7 @@ export class TrenchSystem {
             other.connectedSegmentIds.push(seg.id);
           }
         }
-      }
+      });
       if (instant) {
         this.carveSegmentIntoHeightmap(seg);
       }
@@ -479,13 +591,12 @@ export class TrenchSystem {
     let collapsedCount = 0;
     let modified = false;
 
-    for (let i = 0; i < this.trenches.length; i++) {
-      const seg = this.trenches[i];
-      if (seg.collapsed) continue;
+    this.forEachSegmentInRect(x - radius, z - radius, x + radius, z + radius, (seg) => {
+      if (seg.collapsed) return;
       const res = pointToSegmentDistSq(x, z, seg.x1, seg.z1, seg.x2, seg.z2);
       const dist = Math.sqrt(res.distSq);
       const reach = radius + seg.width * 0.6;
-      if (dist > reach) continue;
+      if (dist > reach) return;
 
       const falloff = 1 - clamp(dist / reach, 0, 1) * 0.45;
       seg.hp = Math.max(0, seg.hp - damage * falloff);
@@ -498,7 +609,7 @@ export class TrenchSystem {
         collapsedCount++;
         modified = true;
       }
-    }
+    });
 
     if (modified) {
       this.onTerrainModified();
@@ -523,14 +634,14 @@ export class TrenchSystem {
     let linkedTrench: TrenchSegment | null = null;
     if (kind === 'ANTI_FPV_NET' || kind === 'BUNKER' || kind === 'MG_NEST') {
       let bestDistSq = 4.2 * 4.2;
-      for (const seg of this.trenches) {
-        if (seg.collapsed) continue;
+      this.forEachSegmentInRect(cx - 4.2, cz - 4.2, cx + 4.2, cz + 4.2, (seg) => {
+        if (seg.collapsed) return;
         const res = pointToSegmentDistSq(cx, cz, seg.x1, seg.z1, seg.x2, seg.z2);
         if (res.distSq < bestDistSq) {
           bestDistSq = res.distSq;
           linkedTrench = seg;
         }
-      }
+      });
     }
 
     const charges = kind === 'ANTI_FPV_NET' ? 3 : 0;
@@ -551,17 +662,18 @@ export class TrenchSystem {
       crewSoldierId: null,
       fireCooldown: 0,
       charges,
-      trenchSegmentId: linkedTrench ? linkedTrench.id : null,
+      trenchSegmentId: linkedTrench ? (linkedTrench as TrenchSegment).id : null,
     };
 
     this.fortifications.push(fort);
 
     if (linkedTrench) {
+      const target = linkedTrench as TrenchSegment;
       if (kind === 'BUNKER') {
-        linkedTrench.hasRoof = true;
+        target.hasRoof = true;
       } else if (kind === 'ANTI_FPV_NET') {
-        linkedTrench.hasAntiFpvNet = true;
-        linkedTrench.antiFpvCharges += charges;
+        target.hasAntiFpvNet = true;
+        target.antiFpvCharges += charges;
       }
     }
 
@@ -634,9 +746,10 @@ export class TrenchSystem {
       }
     }
 
-    // 2. Check netted trench segments directly
-    for (let i = 0; i < this.trenches.length; i++) {
-      const seg = this.trenches[i];
+    // 2. Check netted trench segments directly (spatial bucket lookup)
+    const bucket = this.buckets[this.bucketIndex(x, z)];
+    for (let i = 0; i < bucket.length; i++) {
+      const seg = bucket[i];
       if (seg.collapsed || !seg.hasAntiFpvNet || seg.antiFpvCharges <= 0) continue;
       const res = pointToSegmentDistSq(x, z, seg.x1, seg.z1, seg.x2, seg.z2);
       const canopyR = seg.width * 0.75 + 1.4;
@@ -678,5 +791,6 @@ export class TrenchSystem {
     for (const seg of this.trenches) {
       this.trenchById.set(seg.id, seg);
     }
+    this.rebuildBuckets();
   }
 }

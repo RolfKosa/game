@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSimulation, Simulation } from '../src/sim/simulation';
-import { BUILDING_FLOOR_HEIGHT, createWorldEngine } from '../src/sim/world/index';
+import { BUILDING_FLOOR_HEIGHT, createWorldEngine, WorldEngine } from '../src/sim/world/index';
 import { ROAD_HALF_WIDTH } from '../src/sim/world/heightmap';
 import {
   ARMOR_MULT,
@@ -19,6 +19,7 @@ import {
   UNIT_SPECS,
 } from '../src/sim/constants';
 import {
+  applyExplosion,
   downOrKillSoldier,
   getArmorSideAndMult,
   getSoldierBlastMultiplier,
@@ -1267,6 +1268,101 @@ describe('11. AAA Phase 1 Roadbed Grading, Grounding, Kinematics, Buildings & Co
     expect(snap2.worldBuildings.find((b) => b.id === 1)?.landmarkKind).toBe('CHURCH');
   });
 });
+
+describe('12. Sim-Perf Decals, Coalesced Rebuilds & Read-Only Snapshot', () => {
+  it('emits a SCORCH decal for autocannon hits (craterDepth <= 0.15) without dirtying terrain chunks or rebuilding navgrid', () => {
+    const sim = createSimulation(baseConfig());
+    const ctx = getCtx(sim);
+    const world = sim.getWorldEngine() as WorldEngine;
+
+    // Clear initial chunks, craters, and decals
+    sim.consumeDirtyChunks();
+    sim.drainImpactDecals();
+    const cratersBefore = world.getCraters().length;
+    const rebuildsBefore = world.dynamicRebuildCount;
+    const x = 140;
+    const z = 250;
+    const hBefore = sim.getWorldHeightAt(x, z);
+
+    applyExplosion(ctx, x, z, 2.8, 28, 'FRAG', 'WEST', null, null, false, 0.12);
+    expect(world.getCraters().length).toBe(cratersBefore);
+    expect(sim.getWorldHeightAt(x, z)).toBe(hBefore);
+    expect(sim.consumeDirtyChunks()).toEqual([]);
+    expect(world.flushDynamicStructures()).toBe(false);
+    expect(world.dynamicRebuildCount).toBe(rebuildsBefore);
+
+    const decals = sim.drainImpactDecals();
+    expect(decals.length).toBe(1);
+    expect(decals[0].kind).toBe('SCORCH');
+    expect(decals[0].x).toBe(x);
+    expect(decals[0].z).toBe(z);
+    expect(decals[0].radius).toBeGreaterThan(0);
+    expect(sim.drainImpactDecals()).toEqual([]);
+
+    // Confirm heavy impact (> 0.15) still carves crater AND emits CRATER decal
+    applyExplosion(ctx, x + 20, z, 5.0, 120, 'SHELL', 'WEST', null, null, false, 0.52);
+    expect(world.getCraters().length).toBe(cratersBefore + 1);
+    const heavyDecals = sim.drainImpactDecals();
+    expect(heavyDecals.length).toBe(1);
+    expect(heavyDecals[0].kind).toBe('CRATER');
+    expect(sim.consumeDirtyChunks().length).toBeGreaterThan(0);
+  });
+
+  it('coalesces multiple heavy craters in one tick into exactly 1 rebuildDynamicStructures flush', () => {
+    const sim = createSimulation(baseConfig());
+    const world = sim.getWorldEngine() as WorldEngine;
+    const ctx = getCtx(sim);
+
+    // Silence any AI-driven terrain edits during this single tick
+    ctx.soldiers.forEach((s) => {
+      s.alive = false;
+      s.deathTimer = 0;
+    });
+    ctx.vehicles.forEach((v) => {
+      v.alive = false;
+    });
+
+    const rebuildsBefore = world.dynamicRebuildCount;
+    world.addCrater(120, 230, 3.0, 0.6);
+    world.addCrater(130, 235, 3.2, 0.7);
+    world.addCrater(140, 240, 3.5, 0.8);
+    expect(world.dynamicRebuildCount).toBe(rebuildsBefore); // deferred until end of tick
+
+    sim.stepFixedTick();
+    expect(world.dynamicRebuildCount).toBe(rebuildsBefore + 1);
+
+    const lastBounds = world.getLastDirtyStructureBounds();
+    expect(lastBounds).not.toBeNull();
+    expect(lastBounds!.minX).toBeLessThan(120);
+    expect(lastBounds!.maxX).toBeGreaterThan(140);
+  });
+
+  it('keeps getSnapshot() read-only across repeated calls while consumeDirtyChunks() returns dirty chunks accurately', () => {
+    const sim = createSimulation(baseConfig());
+    const world = sim.getWorldEngine() as WorldEngine;
+
+    // Drain initial full-map dirty chunks
+    const initialChunks = sim.consumeDirtyChunks();
+    expect(initialChunks.length).toBeGreaterThan(0);
+    expect(sim.consumeDirtyChunks()).toEqual([]);
+
+    // Dirty a localized region with a crater
+    world.addCrater(140, 192, 3.2, 0.7);
+
+    // Calling getSnapshot() twice must NOT consume or drop dirty chunks
+    const snap1 = sim.getSnapshot();
+    const snap2 = sim.getSnapshot();
+    expect(snap1.dirtyChunkIndices).toEqual([]);
+    expect(snap2.dirtyChunkIndices).toEqual([]);
+    expect(sim.getActiveFpvDroneId()).toBe(snap1.activeFpvDroneId);
+
+    const consumed = sim.consumeDirtyChunks();
+    expect(consumed.length).toBeGreaterThan(0);
+    expect(world.getLastDirtyChunkBounds()).not.toBeNull();
+    expect(sim.consumeDirtyChunks()).toEqual([]);
+  });
+});
+
 
 
 

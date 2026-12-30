@@ -541,6 +541,14 @@ export interface ImpactEvent {
   maxTtl: number;
 }
 
+export interface ImpactDecalEvent {
+  x: number;
+  z: number;
+  kind: 'SCORCH' | 'CRATER';
+  radius: number;
+  rotation: number;
+}
+
 export interface FactionEconomyState {
   faction: Faction;
   supply: number;

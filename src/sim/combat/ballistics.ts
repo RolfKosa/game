@@ -25,6 +25,12 @@ import {
   oppositeFaction,
   stepAngleToward,
 } from './context';
+import { recordImpactDecal } from '../world/index';
+
+function deterministicDecalRotation(x: number, z: number): number {
+  const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+  return (s - Math.floor(s)) * Math.PI * 2;
+}
 
 export type ArmorSide = 'FRONT' | 'SIDE' | 'REAR' | 'TOP';
 
@@ -288,6 +294,13 @@ export function damageVehicle(
     ctx.addImpact(vehicle.x + ctx.rng.range(-2.0, 2.0), vehicle.y + 0.2, vehicle.z + ctx.rng.range(-2.0, 2.0), 'DIRT', 0.75);
     ctx.emitAudio('EXPLOSION', vehicle.x, vehicle.y, vehicle.z, 1.35);
     ctx.world.addCrater(vehicle.x, vehicle.z, 3.2, 0.55);
+    recordImpactDecal(ctx.world, {
+      x: vehicle.x,
+      z: vehicle.z,
+      kind: 'CRATER',
+      radius: 3.2,
+      rotation: deterministicDecalRotation(vehicle.x, vehicle.z),
+    });
     ctx.world.knockDownTreesInRadius(vehicle.x, vehicle.z, 7.0);
     ctx.world.addDangerHeat(vehicle.x, vehicle.z, 5.0);
 
@@ -344,7 +357,15 @@ export function damageBuildingEntity(
     building.complete = false;
     ctx.addExplosion(building.x, building.y + 2.0, building.z, building.radius + 4, 'COLLAPSE', 1.2);
     ctx.emitAudio('EXPLOSION', building.x, building.y, building.z, 1.4);
-    ctx.world.addCrater(building.x, building.z, building.radius * 0.85, 0.9);
+    const craterR = building.radius * 0.85;
+    ctx.world.addCrater(building.x, building.z, craterR, 0.9);
+    recordImpactDecal(ctx.world, {
+      x: building.x,
+      z: building.z,
+      kind: 'CRATER',
+      radius: craterR,
+      rotation: deterministicDecalRotation(building.x, building.z),
+    });
     if (building.kind === 'HQ') {
       ctx.economy[building.faction].tickets = Math.max(0, ctx.economy[building.faction].tickets - 100);
       ctx.logCommander(
@@ -398,11 +419,31 @@ export function applyExplosion(
   }
 
   if (craterDepth > 0 && kind !== 'NET_INTERCEPT') {
-    ctx.world.addCrater(x, z, Math.max(1.8, radius * 0.48), craterDepth);
-    ctx.world.knockDownTreesInRadius(x, z, radius * 1.15);
-    ctx.world.damageTrenchInRadius(x, z, radius * 0.95, maxDamage * 0.75);
-    ctx.world.damageFortificationsInRadius(x, z, radius, maxDamage * 0.8);
-    ctx.world.addDangerHeat(x, z, 3.2);
+    if (craterDepth <= 0.15) {
+      // Light impacts (e.g. Bradley/BMP-3 autocannon): emit scorch decal without deforming heightmap/navgrid.
+      recordImpactDecal(ctx.world, {
+        x,
+        z,
+        kind: 'SCORCH',
+        radius: Math.max(1.2, radius * 0.45),
+        rotation: deterministicDecalRotation(x, z),
+      });
+      ctx.world.addDangerHeat(x, z, 1.2);
+    } else {
+      const craterRadius = Math.max(1.8, radius * 0.48);
+      ctx.world.addCrater(x, z, craterRadius, craterDepth);
+      recordImpactDecal(ctx.world, {
+        x,
+        z,
+        kind: 'CRATER',
+        radius: craterRadius,
+        rotation: deterministicDecalRotation(x, z),
+      });
+      ctx.world.knockDownTreesInRadius(x, z, radius * 1.15);
+      ctx.world.damageTrenchInRadius(x, z, radius * 0.95, maxDamage * 0.75);
+      ctx.world.damageFortificationsInRadius(x, z, radius, maxDamage * 0.8);
+      ctx.world.addDangerHeat(x, z, 3.2);
+    }
   }
 
   // Damage world multi-story buildings & handle crushed occupants
@@ -817,6 +858,24 @@ export function stepSoldierCombat(ctx: SimContext, soldier: SoldierState, dt: nu
   }
 }
 
+interface VehicleCachedTarget {
+  kind: 'NONE' | 'VEHICLE' | 'SOLDIER' | 'BUILDING';
+  id: number;
+}
+
+interface VehiclePoseSnapshot {
+  x: number;
+  z: number;
+  facing: number;
+}
+
+const vehicleTargetCache = new WeakMap<VehicleState, VehicleCachedTarget>();
+const mobileCoverCache = new WeakMap<SimContext, Map<number, VehiclePoseSnapshot>>();
+const smokeEmptyCache = new WeakMap<SimContext, boolean>();
+
+const MOBILE_COVER_MOVE_EPS_SQ = 0.15 * 0.15;
+const MOBILE_COVER_TURN_EPS = 0.05;
+
 export function stepVehicleCombat(ctx: SimContext, vehicle: VehicleState, dt: number): void {
   if (!vehicle.alive || !isVehicleCombat(vehicle.kind)) return;
 
@@ -836,48 +895,123 @@ export function stepVehicleCombat(ctx: SimContext, vehicle: VehicleState, dt: nu
   const spec = UNIT_SPECS[vehicle.kind];
   const enemy = oppositeFaction(vehicle.faction);
   const muzzleY = vehicle.y + 1.85;
+  const cached = vehicleTargetCache.get(vehicle);
+  const canFireMain = vehicle.fireCooldown <= 0 && vehicle.ammo > 0;
+  const canFireMg = vehicle.mgCooldown <= 0;
+
+  // Skip full enemy checkLOS() sweeps while both main gun and coaxial MG are on cooldown.
+  if (!canFireMain && !canFireMg) {
+    if (cached && cached.kind !== 'NONE') {
+      let cx: number | undefined;
+      let cz: number | undefined;
+      if (cached.kind === 'VEHICLE') {
+        const cv = ctx.getVehicleById(cached.id);
+        if (cv && cv.alive) {
+          cx = cv.x;
+          cz = cv.z;
+        }
+      } else if (cached.kind === 'SOLDIER') {
+        const cs = ctx.getSoldierById(cached.id);
+        if (cs && cs.alive && !cs.downed) {
+          cx = cs.x;
+          cz = cs.z;
+        }
+      } else {
+        const cb = ctx.getBuildingById(cached.id);
+        if (cb && cb.alive) {
+          cx = cb.x;
+          cz = cb.z;
+        }
+      }
+      if (cx !== undefined && cz !== undefined) {
+        const desiredTurret = Math.atan2(cx - vehicle.x, cz - vehicle.z);
+        const turnRate = vehicle.kind === 'LEOPARD_2A7V' || vehicle.kind === 'T90' ? 1.55 : 2.3;
+        vehicle.turretFacing = stepAngleToward(vehicle.turretFacing, desiredTurret, turnRate * dt);
+      }
+    }
+    return;
+  }
 
   // Pick best target (armor -> light vehicle -> infantry -> building)
   let targetV: VehicleState | undefined;
   let targetS: SoldierState | undefined;
   let targetB: BuildingState | undefined;
-  let bestScore = Infinity;
 
-  for (const ev of ctx.vehicles) {
-    if (!ev.alive || ev.faction !== enemy) continue;
-    const d = dist2D(vehicle.x, vehicle.z, ev.x, ev.z);
-    if (d > spec.weaponRange) continue;
-    const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, ev.x, ev.z, ev.y + 1.0, 'STAND');
-    if (los.status === 'FULL_COVER') continue;
-    const score = d - (isVehicleCombat(ev.kind) ? 45 : 15);
-    if (score < bestScore) {
-      bestScore = score;
-      targetV = ev;
-    }
-  }
+  const shouldScan = !cached || (ctx.tick + vehicle.id) % 4 === 0;
 
-  if (!targetV) {
-    for (const es of ctx.soldiers) {
-      if (!es.alive || es.downed || es.faction !== enemy) continue;
-      const d = dist2D(vehicle.x, vehicle.z, es.x, es.z);
-      if (d > spec.weaponRange * 0.92) continue;
-      const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, es.x, es.z, es.y, es.posture);
-      if (los.status === 'FULL_COVER') continue;
-      if (d < bestScore) {
-        bestScore = d;
-        targetS = es;
+  if (!shouldScan && cached) {
+    // Re-validate cached target only (at most 1 LOS check).
+    if (cached.kind === 'VEHICLE') {
+      const ev = ctx.getVehicleById(cached.id);
+      if (ev && ev.alive && ev.faction === enemy && dist2D(vehicle.x, vehicle.z, ev.x, ev.z) <= spec.weaponRange) {
+        const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, ev.x, ev.z, ev.y + 1.0, 'STAND');
+        if (los.status !== 'FULL_COVER') targetV = ev;
       }
-    }
-  }
-
-  if (!targetV && !targetS) {
-    for (const eb of ctx.buildings) {
-      if (!eb.alive || eb.faction !== enemy) continue;
-      const d = dist2D(vehicle.x, vehicle.z, eb.x, eb.z);
-      if (d <= spec.weaponRange) {
+    } else if (cached.kind === 'SOLDIER') {
+      const es = ctx.getSoldierById(cached.id);
+      if (es && es.alive && !es.downed && es.faction === enemy && dist2D(vehicle.x, vehicle.z, es.x, es.z) <= spec.weaponRange * 0.92) {
+        const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, es.x, es.z, es.y, es.posture);
+        if (los.status !== 'FULL_COVER') targetS = es;
+      }
+    } else if (cached.kind === 'BUILDING') {
+      const eb = ctx.getBuildingById(cached.id);
+      if (eb && eb.alive && eb.faction === enemy && dist2D(vehicle.x, vehicle.z, eb.x, eb.z) <= spec.weaponRange) {
         targetB = eb;
-        break;
       }
+    }
+    if (!targetV && !targetS && !targetB && cached.kind !== 'NONE') {
+      vehicleTargetCache.set(vehicle, { kind: 'NONE', id: 0 });
+    }
+  } else {
+    // Full staggered scan (5 Hz at 20 Hz tick rate)
+    let bestScore = Infinity;
+
+    for (const ev of ctx.vehicles) {
+      if (!ev.alive || ev.faction !== enemy) continue;
+      const d = dist2D(vehicle.x, vehicle.z, ev.x, ev.z);
+      if (d > spec.weaponRange) continue;
+      const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, ev.x, ev.z, ev.y + 1.0, 'STAND');
+      if (los.status === 'FULL_COVER') continue;
+      const score = d - (isVehicleCombat(ev.kind) ? 45 : 15);
+      if (score < bestScore) {
+        bestScore = score;
+        targetV = ev;
+      }
+    }
+
+    if (!targetV) {
+      for (const es of ctx.soldiers) {
+        if (!es.alive || es.downed || es.faction !== enemy) continue;
+        const d = dist2D(vehicle.x, vehicle.z, es.x, es.z);
+        if (d > spec.weaponRange * 0.92) continue;
+        const los = ctx.world.checkLOS(vehicle.x, muzzleY, vehicle.z, es.x, es.z, es.y, es.posture);
+        if (los.status === 'FULL_COVER') continue;
+        if (d < bestScore) {
+          bestScore = d;
+          targetS = es;
+        }
+      }
+    }
+
+    if (!targetV && !targetS) {
+      for (const eb of ctx.buildings) {
+        if (!eb.alive || eb.faction !== enemy) continue;
+        const d = dist2D(vehicle.x, vehicle.z, eb.x, eb.z);
+        if (d <= spec.weaponRange) {
+          targetB = eb;
+          break;
+        }
+      }
+    }
+
+    if (targetV) {
+      vehicleTargetCache.set(vehicle, { kind: 'VEHICLE', id: targetV.id });
+    } else if (targetS) {
+      vehicleTargetCache.set(vehicle, { kind: 'SOLDIER', id: targetS.id });
+    } else if (targetB) {
+      vehicleTargetCache.set(vehicle, { kind: 'BUILDING', id: targetB.id });
+    } else {
+      vehicleTargetCache.set(vehicle, { kind: 'NONE', id: 0 });
     }
   }
 
@@ -899,7 +1033,7 @@ export function stepVehicleCombat(ctx: SimContext, vehicle: VehicleState, dt: nu
 
   const isTank = vehicle.kind === 'LEOPARD_2A7V' || vehicle.kind === 'T90';
 
-  if (vehicle.fireCooldown <= 0 && vehicle.ammo > 0) {
+  if (canFireMain) {
     vehicle.ammo -= 1;
     vehicle.fireCooldown = spec.fireInterval;
     notifyContact(ctx, vehicle.faction, enemy, tx, tz);
@@ -928,7 +1062,7 @@ export function stepVehicleCombat(ctx: SimContext, vehicle: VehicleState, dt: nu
         damageBuildingEntity(ctx, targetB, spec.damage * 0.7, vehicle.faction);
       }
     }
-  } else if (vehicle.mgCooldown <= 0 && targetS) {
+  } else if (canFireMg && targetS) {
     // Coaxial MG fallback
     vehicle.mgCooldown = 0.28;
     ctx.emitAudio('MG', vehicle.x, muzzleY, vehicle.z, 0.55);
@@ -1020,12 +1154,58 @@ export function stepBallistics(ctx: SimContext, dt: number): void {
     if (ctx.impacts[i].ttl <= 0) ctx.impacts.splice(i, 1);
   }
 
-  // Sync mobile cover & active smoke clouds into world engine before LOS checks
-  ctx.world.setActiveSmokes(ctx.smokes.map((sm) => ({ x: sm.x, z: sm.z, radius: sm.radius })));
-  ctx.world.setMobileCovers(
-    ctx.vehicles
-      .filter((v) => v.alive)
-      .map((v) => ({
+  // Sync active smoke clouds into world engine before LOS checks
+  if (ctx.smokes.length === 0) {
+    if (!smokeEmptyCache.get(ctx)) {
+      ctx.world.setActiveSmokes([]);
+      smokeEmptyCache.set(ctx, true);
+    }
+  } else {
+    smokeEmptyCache.set(ctx, false);
+    ctx.world.setActiveSmokes(ctx.smokes.map((sm) => ({ x: sm.x, z: sm.z, radius: sm.radius })));
+  }
+
+  // Rebuild mobile vehicle cover slots only when roster changes or any vehicle moved >0.15m / turned >0.05 rad.
+  let poseCache = mobileCoverCache.get(ctx);
+  let mobileDirty = poseCache === undefined;
+  let aliveVehCount = 0;
+  for (let i = 0; i < ctx.vehicles.length; i++) {
+    const v = ctx.vehicles[i];
+    if (!v.alive) continue;
+    aliveVehCount++;
+    if (mobileDirty || !poseCache) continue;
+    const prev = poseCache.get(v.id);
+    if (!prev) {
+      mobileDirty = true;
+      continue;
+    }
+    const dx = v.x - prev.x;
+    const dz = v.z - prev.z;
+    if (dx * dx + dz * dz > MOBILE_COVER_MOVE_EPS_SQ || Math.abs(normalizeAngle(v.facing - prev.facing)) > MOBILE_COVER_TURN_EPS) {
+      mobileDirty = true;
+    }
+  }
+  if (!mobileDirty && poseCache && aliveVehCount !== poseCache.size) {
+    mobileDirty = true;
+  }
+
+  if (mobileDirty) {
+    const nextCache = new Map<number, VehiclePoseSnapshot>();
+    const covers: {
+      id: number;
+      x: number;
+      y: number;
+      z: number;
+      facing: number;
+      halfLength: number;
+      halfWidth: number;
+      height: number;
+    }[] = [];
+    for (let i = 0; i < ctx.vehicles.length; i++) {
+      const v = ctx.vehicles[i];
+      if (!v.alive) continue;
+      nextCache.set(v.id, { x: v.x, z: v.z, facing: v.facing });
+      covers.push({
         id: v.id,
         x: v.x,
         y: v.y,
@@ -1034,8 +1214,11 @@ export function stepBallistics(ctx: SimContext, dt: number): void {
         halfLength: isVehicleCombat(v.kind) ? 3.2 : 2.8,
         halfWidth: 1.5,
         height: 2.1,
-      }))
-  );
+      });
+    }
+    mobileCoverCache.set(ctx, nextCache);
+    ctx.world.setMobileCovers(covers);
+  }
 
   for (const s of ctx.soldiers) {
     stepSoldierCombat(ctx, s, dt);

@@ -546,6 +546,49 @@ const SOLDIER_ACCEL = 14.0; // m/s^2
 const SOLDIER_DECEL = 18.0; // m/s^2
 const SOLDIER_TURN_RATE = 10.0; // rad/s
 const SEP_RADIUS = 1.15;
+const SEP_CELL_SIZE = 2.0; // >= SEP_RADIUS so 3x3 cells guarantee full neighbor coverage
+const SEP_INV_CELL = 1 / SEP_CELL_SIZE;
+const SEP_GRID_DIM = 192; // covers 384m map cleanly; grows clamp-safely if mapSize differs
+const SEP_HEAD = new Int32Array(SEP_GRID_DIM * SEP_GRID_DIM).fill(-1);
+let sepTouched = new Int32Array(512);
+let sepTouchedCount = 0;
+let sepNext = new Int32Array(512);
+let activeSepGridCtx: SimContext | null = null;
+
+function buildSoldierSepGrid(ctx: SimContext): void {
+  for (let i = 0; i < sepTouchedCount; i++) {
+    SEP_HEAD[sepTouched[i]] = -1;
+  }
+  sepTouchedCount = 0;
+
+  const soldiers = ctx.soldiers;
+  const n = soldiers.length;
+  if (n > sepNext.length) {
+    sepNext = new Int32Array(Math.max(sepNext.length * 2, n));
+  }
+  if (n > sepTouched.length) {
+    sepTouched = new Int32Array(Math.max(sepTouched.length * 2, n));
+  }
+
+  const maxCoord = SEP_GRID_DIM - 1;
+  for (let i = 0; i < n; i++) {
+    const s = soldiers[i];
+    if (!s.alive || s.downed || s.inBuildingId !== null) continue;
+    let cx = Math.floor(s.x * SEP_INV_CELL);
+    let cz = Math.floor(s.z * SEP_INV_CELL);
+    if (cx < 0) cx = 0;
+    else if (cx > maxCoord) cx = maxCoord;
+    if (cz < 0) cz = 0;
+    else if (cz > maxCoord) cz = maxCoord;
+    const cellIdx = cz * SEP_GRID_DIM + cx;
+    const prev = SEP_HEAD[cellIdx];
+    if (prev === -1) {
+      sepTouched[sepTouchedCount++] = cellIdx;
+    }
+    sepNext[i] = prev;
+    SEP_HEAD[cellIdx] = i;
+  }
+}
 
 export function stepSoldierMovement(ctx: SimContext, soldier: SoldierState, dt: number): void {
   if (!soldier.alive || soldier.downed) return;
@@ -608,29 +651,48 @@ export function stepSoldierMovement(ctx: SimContext, soldier: SoldierState, dt: 
     }
   }
 
-  // Soft separation steering force against nearby alive allies (replaces hard position teleports)
+  // Soft separation steering via spatial cell grid (replaces O(N^2) sweep)
+  if (activeSepGridCtx !== ctx) {
+    buildSoldierSepGrid(ctx);
+  }
   let sepX = 0;
   let sepZ = 0;
   const sepRadiusSq = SEP_RADIUS * SEP_RADIUS;
-  for (let i = 0; i < ctx.soldiers.length; i++) {
-    const other = ctx.soldiers[i];
-    if (other.id === soldier.id || !other.alive || other.downed || other.inBuildingId !== null) continue;
-    if (other.squadId !== soldier.squadId && oppositeFaction(other.faction) === soldier.faction) continue;
-    const odx = soldier.x - other.x;
-    if (odx > SEP_RADIUS || odx < -SEP_RADIUS) continue;
-    const odz = soldier.z - other.z;
-    if (odz > SEP_RADIUS || odz < -SEP_RADIUS) continue;
-    const odSq = odx * odx + odz * odz;
-    if (odSq >= sepRadiusSq) continue;
-    if (odSq > 1e-4) {
-      const od = Math.sqrt(odSq);
-      const strength = ((SEP_RADIUS - od) / SEP_RADIUS) * 2.5;
-      sepX += (odx / od) * strength;
-      sepZ += (odz / od) * strength;
-    } else {
-      const angle = ((soldier.id * 2.39996) % (Math.PI * 2));
-      sepX += Math.cos(angle) * 1.8;
-      sepZ += Math.sin(angle) * 1.8;
+  const maxCoord = SEP_GRID_DIM - 1;
+  const scx = clamp(Math.floor(soldier.x * SEP_INV_CELL), 0, maxCoord);
+  const scz = clamp(Math.floor(soldier.z * SEP_INV_CELL), 0, maxCoord);
+  const minCx = scx > 0 ? scx - 1 : 0;
+  const maxCx = scx < maxCoord ? scx + 1 : maxCoord;
+  const minCz = scz > 0 ? scz - 1 : 0;
+  const maxCz = scz < maxCoord ? scz + 1 : maxCoord;
+  const soldiers = ctx.soldiers;
+
+  for (let cz = minCz; cz <= maxCz; cz++) {
+    const row = cz * SEP_GRID_DIM;
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      let idx = SEP_HEAD[row + cx];
+      while (idx !== -1) {
+        const other = soldiers[idx];
+        idx = sepNext[idx];
+        if (other.id === soldier.id || !other.alive || other.downed || other.inBuildingId !== null) continue;
+        if (other.squadId !== soldier.squadId && oppositeFaction(other.faction) === soldier.faction) continue;
+        const odx = soldier.x - other.x;
+        if (odx > SEP_RADIUS || odx < -SEP_RADIUS) continue;
+        const odz = soldier.z - other.z;
+        if (odz > SEP_RADIUS || odz < -SEP_RADIUS) continue;
+        const odSq = odx * odx + odz * odz;
+        if (odSq >= sepRadiusSq) continue;
+        if (odSq > 1e-4) {
+          const od = Math.sqrt(odSq);
+          const strength = ((SEP_RADIUS - od) / SEP_RADIUS) * 2.5;
+          sepX += (odx / od) * strength;
+          sepZ += (odz / od) * strength;
+        } else {
+          const angle = ((soldier.id * 2.39996) % (Math.PI * 2));
+          sepX += Math.cos(angle) * 1.8;
+          sepZ += Math.sin(angle) * 1.8;
+        }
+      }
     }
   }
 
@@ -675,7 +737,7 @@ export function stepSoldierMovement(ctx: SimContext, soldier: SoldierState, dt: 
     soldier.z = clamp(soldier.z + soldier.vz * dt, 3, ctx.world.mapSize - 3);
   }
 
-  // Always refresh terrain elevation & trench status (covers separation, craters & trenches under stationary units!)
+  // Always refresh terrain elevation & trench status via spatial bucket getTrenchAt
   soldier.y = ctx.world.getHeightAt(soldier.x, soldier.z);
   soldier.inTrenchId = ctx.world.getTrenchAt(soldier.x, soldier.z)?.id ?? null;
 
@@ -703,20 +765,26 @@ export function stepAllSoldierAI(ctx: SimContext, dt: number): void {
     }
   }
 
-  // Tier 2: Individual Soldier Utility Brain at staggered 4 Hz buckets (id % 5 === tick % 5)
-  const bucket = ctx.tick % 5;
-  for (const s of ctx.soldiers) {
-    if (!s.alive) continue;
-    if (s.downed) {
-      // Keep grounded downed casualties aligned with deformed terrain (craters/trenches)
-      if (s.posture !== 'CARRIED' && s.inBuildingId === null) {
-        s.y = ctx.world.getHeightAt(s.x, s.z);
+  // Tier 2: Build soldier spatial separation grid once per tick for staggered AI + movement
+  buildSoldierSepGrid(ctx);
+  activeSepGridCtx = ctx;
+  try {
+    const bucket = ctx.tick % 5;
+    for (const s of ctx.soldiers) {
+      if (!s.alive) continue;
+      if (s.downed) {
+        // Keep grounded downed casualties aligned with deformed terrain (craters/trenches)
+        if (s.posture !== 'CARRIED' && s.inBuildingId === null) {
+          s.y = ctx.world.getHeightAt(s.x, s.z);
+        }
+        continue;
       }
-      continue;
+      if (s.id % 5 === bucket) {
+        stepSoldierUtilityBrain(ctx, s);
+      }
+      stepSoldierMovement(ctx, s, dt);
     }
-    if (s.id % 5 === bucket) {
-      stepSoldierUtilityBrain(ctx, s);
-    }
-    stepSoldierMovement(ctx, s, dt);
+  } finally {
+    activeSepGridCtx = null;
   }
 }

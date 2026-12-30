@@ -1,4 +1,4 @@
-import { createWorldEngine } from './world/index';
+import { drainWorldImpactDecals, flushWorldDynamicStructures, createWorldEngine } from './world/index';
 import type { IWorldEngine } from './world/api';
 import { SeededPRNG } from './prng';
 import type { SimCommand } from './commands';
@@ -34,6 +34,7 @@ import type {
   FactionEconomyState,
   FallenEntry,
   FlagPoint,
+  ImpactDecalEvent,
   ImpactEvent,
   MatchConfig,
   ProjectileVisual,
@@ -180,9 +181,50 @@ export class Simulation implements ISimulation {
   private avgTickMs = 0;
   private raycastsLastTick = 0;
   private pendingCommands: { cmd: SimCommand; faction: Faction }[] = [];
+  private soldierById = new Map<number, SoldierState>();
+  private squadById = new Map<number, SquadState>();
+  private vehicleById = new Map<number, VehicleState>();
+  private buildingById = new Map<number, BuildingState>();
 
   constructor(config: MatchConfig) {
     this.reset(config);
+  }
+
+  private getBuildingByIdIndexed(id: number): BuildingState | undefined {
+    const hit = this.buildingById.get(id);
+    if (hit) return hit;
+    // Sync fallback if external AI modules push directly to ctx.buildings.
+    if (this.buildingById.size !== this.ctx.buildings.length) {
+      for (let i = 0; i < this.ctx.buildings.length; i++) {
+        const b = this.ctx.buildings[i];
+        this.buildingById.set(b.id, b);
+      }
+      return this.buildingById.get(id);
+    }
+    return undefined;
+  }
+
+  private rebuildEntityIndices(): void {
+    this.soldierById.clear();
+    this.squadById.clear();
+    this.vehicleById.clear();
+    this.buildingById.clear();
+    for (let i = 0; i < this.ctx.soldiers.length; i++) {
+      const s = this.ctx.soldiers[i];
+      this.soldierById.set(s.id, s);
+    }
+    for (let i = 0; i < this.ctx.squads.length; i++) {
+      const sq = this.ctx.squads[i];
+      this.squadById.set(sq.id, sq);
+    }
+    for (let i = 0; i < this.ctx.vehicles.length; i++) {
+      const v = this.ctx.vehicles[i];
+      this.vehicleById.set(v.id, v);
+    }
+    for (let i = 0; i < this.ctx.buildings.length; i++) {
+      const b = this.ctx.buildings[i];
+      this.buildingById.set(b.id, b);
+    }
   }
 
   public getWorldEngine(): IWorldEngine {
@@ -198,6 +240,11 @@ export class Simulation implements ISimulation {
     };
     const world = createWorldEngine(safeConfig.seed);
     const rng = new SeededPRNG(safeConfig.seed ^ 0x9e3779b9);
+
+    this.soldierById.clear();
+    this.squadById.clear();
+    this.vehicleById.clear();
+    this.buildingById.clear();
 
     const ctx: SimContext = {
       world,
@@ -275,10 +322,10 @@ export class Simulation implements ISimulation {
         return ex;
       },
       addImpact: (x, y, z, kind, ttl) => addImpactEvent(ctx, x, y, z, kind, ttl),
-      getSoldierById: (id) => ctx.soldiers.find((s) => s.id === id),
-      getSquadById: (id) => ctx.squads.find((s) => s.id === id),
-      getVehicleById: (id) => ctx.vehicles.find((v) => v.id === id),
-      getBuildingById: (id) => ctx.buildings.find((b) => b.id === id),
+      getSoldierById: (id) => this.soldierById.get(id),
+      getSquadById: (id) => this.squadById.get(id),
+      getVehicleById: (id) => this.vehicleById.get(id),
+      getBuildingById: (id) => this.getBuildingByIdIndexed(id),
       getFactionBuildings: (faction, kind, completeOnly = false) =>
         ctx.buildings.filter(
           (b) =>
@@ -337,6 +384,7 @@ export class Simulation implements ISimulation {
     this.raycastsLastTick = 0;
 
     this.setupBattlefield();
+    flushWorldDynamicStructures(this.ctx.world);
     if (isTutorial) {
       this.ctx.economy.WEST.supply = 1200;
       this.ctx.paused = false;
@@ -431,6 +479,7 @@ export class Simulation implements ISimulation {
       lastHitTime: -10,
     };
     this.ctx.soldiers.push(soldier);
+    this.soldierById.set(soldier.id, soldier);
     this.ctx.updateRosterEntry(soldier, 'ACTIVE');
     return soldier;
   }
@@ -486,6 +535,7 @@ export class Simulation implements ISimulation {
         inTrenchId: null,
       };
       this.ctx.vehicles.push(v);
+      this.vehicleById.set(v.id, v);
       return { vehicle: v };
     }
 
@@ -522,6 +572,7 @@ export class Simulation implements ISimulation {
       downedCount: 0,
     };
     this.ctx.squads.push(squad);
+    this.squadById.set(squad.id, squad);
 
     for (let i = 0; i < spec.squadSize; i++) {
       const a = (i / Math.max(1, spec.squadSize)) * Math.PI * 2;
@@ -557,6 +608,7 @@ export class Simulation implements ISimulation {
       healTimer: 0,
     };
     this.ctx.buildings.push(b);
+    this.buildingById.set(b.id, b);
     return b;
   }
 
@@ -569,6 +621,7 @@ export class Simulation implements ISimulation {
       if (removedIds.has(s.id)) {
         this.ctx.releaseSoldierResources(s);
         this.ctx.roster.delete(s.id);
+        this.soldierById.delete(s.id);
       } else if (keepSet.has(s.id)) {
         s.hp = 65;
         s.maxHp = 65;
@@ -1066,6 +1119,7 @@ export class Simulation implements ISimulation {
       'SANDBOX_HEAL_ALL',
       'SANDBOX_ARTILLERY',
     ]);
+    let processedPaused = false;
     for (let i = 0; i < this.pendingCommands.length; i++) {
       if (!this.ctx.paused) break;
       const entry = this.pendingCommands[i];
@@ -1073,6 +1127,10 @@ export class Simulation implements ISimulation {
       this.pendingCommands.splice(i, 1);
       i--;
       this.processCommand(entry.cmd, entry.faction);
+      processedPaused = true;
+    }
+    if (processedPaused) {
+      flushWorldDynamicStructures(this.ctx.world);
     }
 
     if (this.ctx.paused) return;
@@ -1111,6 +1169,9 @@ export class Simulation implements ISimulation {
     this.stepDeadCorpses(TICK_DT);
     stepEconomy(this.ctx, TICK_DT);
     stepCommanderAI(this.ctx);
+
+    // Flush coalesced dynamic cover/navgrid rebuilds at most once per simulation tick
+    flushWorldDynamicStructures(this.ctx.world);
 
     // Periodic AAR timeline sample (every 10s)
     this.ctx.timelineSampleTimer -= TICK_DT;
@@ -1160,6 +1221,7 @@ export class Simulation implements ISimulation {
           const idx = sq.soldierIds.indexOf(s.id);
           if (idx !== -1) sq.soldierIds.splice(idx, 1);
         }
+        this.soldierById.delete(s.id);
         this.ctx.soldiers.splice(i, 1);
       }
     }
@@ -1268,7 +1330,8 @@ export class Simulation implements ISimulation {
       explosions: this.ctx.explosions,
       roadPolylines: this.ctx.world.getRoadPolylines(),
       depots: this.ctx.world.getDepots(),
-      dirtyChunkIndices: this.ctx.world.consumeDirtyChunks(),
+      // Strictly read-only snapshot: call consumeDirtyChunks() explicitly to avoid dropping terrain updates.
+      dirtyChunkIndices: [],
       stats: {
         lastTickMs: this.lastTickMs,
         avgTickMs: this.avgTickMs,
@@ -1276,6 +1339,18 @@ export class Simulation implements ISimulation {
         raycastsLastTick: this.raycastsLastTick,
       },
     };
+  }
+
+  public getActiveFpvDroneId(): number | null {
+    return this.ctx.activeFpvDroneId;
+  }
+
+  public consumeDirtyChunks(): number[] {
+    return this.ctx.world.consumeDirtyChunks();
+  }
+
+  public drainImpactDecals(): ImpactDecalEvent[] {
+    return drainWorldImpactDecals(this.ctx.world);
   }
 
   public drainAudioEvents(): AudioEvent[] {
@@ -1475,10 +1550,10 @@ export class Simulation implements ISimulation {
         return ex;
       },
       addImpact: (x, y, z, kind, ttl) => addImpactEvent(ctx, x, y, z, kind, ttl),
-      getSoldierById: (id) => ctx.soldiers.find((s) => s.id === id),
-      getSquadById: (id) => ctx.squads.find((s) => s.id === id),
-      getVehicleById: (id) => ctx.vehicles.find((v) => v.id === id),
-      getBuildingById: (id) => ctx.buildings.find((b) => b.id === id),
+      getSoldierById: (id) => this.soldierById.get(id),
+      getSquadById: (id) => this.squadById.get(id),
+      getVehicleById: (id) => this.vehicleById.get(id),
+      getBuildingById: (id) => this.getBuildingByIdIndexed(id),
       getFactionBuildings: (faction, kind, completeOnly = false) =>
         ctx.buildings.filter(
           (b) =>
@@ -1525,6 +1600,7 @@ export class Simulation implements ISimulation {
     };
 
     this.ctx = ctx;
+    this.rebuildEntityIndices();
     this.pendingCommands = [];
     this.accumulator = 0;
     world.markAllChunksDirty();

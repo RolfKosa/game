@@ -3,6 +3,7 @@ import type {
   AfterActionReport,
   AudioEvent,
   CoverLensData,
+  ImpactDecalEvent,
   MatchConfig,
   RadioEvent,
   RenderSnapshot,
@@ -16,6 +17,9 @@ export interface ISimulation {
   getSnapshot(): RenderSnapshot;
   drainAudioEvents(): AudioEvent[];
   drainRadioEvents(): RadioEvent[];
+  drainImpactDecals(): ImpactDecalEvent[];
+  getActiveFpvDroneId(): number | null;
+  consumeDirtyChunks(): number[];
   computeCoverOverlay(originX: number, originZ: number, size: number, resolution?: number): CoverLensData;
   serializeSave(label: string): SaveGamePayload;
   loadSave(payload: SaveGamePayload): void;
